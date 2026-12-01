@@ -11,6 +11,7 @@ from datasets import Dataset, load_from_disk
 from huggingface_hub.errors import EntryNotFoundError
 
 from halo.data.chat_render import resolve_final_turn_closers
+from halo.data.pipeline.text_rows import TEXT_ROW_FEATURES
 from halo.data.preprocessed import metadata as mod
 from halo.data.preprocessed.metadata import (
     _RENDER_CHECKED_FIELDS,
@@ -206,6 +207,35 @@ def test_never_matching_template_raises_at_preprocessing_time():
 
     with pytest.raises(ValueError, match="ignore index"):
         tokenize_dataset(dataset, tokenizer, config)
+
+
+@pytest.mark.parametrize("pack_sequences", [False, True], ids=["truncated", "packed"])
+def test_a_text_bake_keeps_each_documents_ids_in_order(pack_sequences):
+    """The batched text map yields the ids a lone call gives each document, EOS appended and, unpacked, the document
+    cut to leave it room; empty and non-string texts yield no row. The first map worker's rows all drop, so its file
+    holds only the fixed column types."""
+    tokenizer = load_cached_tokenizer("Qwen/Qwen3-0.6B")
+    documents = ["Hello, world.", "  spaced\n\ttext ", "<|im_start|>user", "Ünïcodé — “quotes” 🚀", "word " * 40]
+    texts = ["", None] * 3 + [documents[0], "", *documents[1:], None, " "]
+    config = PreprocessingConfig(
+        model_name_or_path="Qwen/Qwen3-0.6B", mode="text", max_length=16, pack_sequences=pack_sequences, num_proc=2
+    )
+    tokenized = tokenize_dataset(Dataset.from_dict({"text": texts}), tokenizer, config)
+
+    expected = []
+    for text in [*documents, " "]:
+        ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+        expected.append((ids if pack_sequences else ids[: config.max_length - 1]) + [tokenizer.eos_token_id])
+    assert list(tokenized["input_ids"]) == expected
+    assert list(tokenized["attention_mask"]) == [[1] * len(ids) for ids in expected]
+    assert tokenized.features == TEXT_ROW_FEATURES
+
+
+def test_a_text_bake_of_empty_texts_names_the_field():
+    tokenizer = load_cached_tokenizer("Qwen/Qwen3-0.6B")
+    config = PreprocessingConfig(model_name_or_path="Qwen/Qwen3-0.6B", mode="text", max_length=16)
+    with pytest.raises(ValueError, match=r"Every example in the 'train' split was dropped.*text_field"):
+        tokenize_dataset(Dataset.from_dict({"text": ["", None, ""]}), tokenizer, config)
 
 
 @pytest.mark.parametrize("knob", ["min_pixels", "max_pixels"])
