@@ -180,7 +180,10 @@ def _text_row_value_types(source: Features, tokenizer: PreTrainedTokenizer) -> d
 
 
 def _row_processor(
-    config: PreprocessingConfig, tokenizer: PreTrainedTokenizer, eos_token_ids: frozenset[int] | None
+    config: PreprocessingConfig,
+    tokenizer: PreTrainedTokenizer,
+    eos_token_ids: frozenset[int] | None,
+    text_value_types: dict[str, str] | None = None,
 ) -> Callable:
     """A packed raw-text artifact leaves the overflow to the strategy. The text map is batched."""
     if config.mode == "text":
@@ -190,6 +193,7 @@ def _row_processor(
             text_field=config.text_field,
             append_eos=config.append_eos,
             truncate=not config.pack_sequences,
+            value_types=text_value_types,
         )
     return build_chat_row_processor(
         tokenizer=tokenizer,
@@ -263,7 +267,7 @@ def tokenize_dataset(
     text_map = {"batched": True, "features": text_row_features(text_value_types)} if text_value_types else {}
     tokenized = coordinated_map(
         dataset,
-        _row_processor(config, tokenizer, eos_token_ids),
+        _row_processor(config, tokenizer, eos_token_ids, text_value_types),
         desc=f"tokenizing {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
         # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.

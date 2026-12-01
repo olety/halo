@@ -5,6 +5,8 @@ import functools
 from collections.abc import Callable, Iterator
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
 from datasets import Features, List, Value
 from transformers import PreTrainedTokenizer
 
@@ -180,14 +182,24 @@ def _character_bounded_chunks(texts: list[str], budget: int) -> Iterator[list[st
 
 
 def _tokenize_text_batch(
-    batch: dict[str, list], tokenizer: PreTrainedTokenizer, text_field: str, eos: list[int], cap: int | None
-) -> dict[str, list]:
-    """The batch's kept rows. A batch without ``text_field`` keeps no row."""
+    batch: dict[str, list],
+    tokenizer: PreTrainedTokenizer,
+    text_field: str,
+    eos: list[int],
+    cap: int | None,
+    value_types: dict[str, str],
+) -> pa.Table:
+    """The batch's kept rows as an Arrow table; the all-ones mask shares the ids' offsets and never passes through
+    Python. A batch without ``text_field`` keeps no row."""
     texts = [text for text in batch.get(text_field) or () if isinstance(text, str) and text]
     rows = []
     for chunk in _character_bounded_chunks(texts, _ENCODE_CHARACTER_BUDGET):
         rows.extend(row for ids in encode_texts(tokenizer, chunk) if (row := ids[:cap] + eos))
-    return {"input_ids": rows, "attention_mask": [[1] * len(row) for row in rows]}
+    schema = text_row_features(value_types).arrow_schema
+    input_ids = pa.array(rows, type=schema.field("input_ids").type)
+    mask_values = np.ones(len(input_ids.values), np.dtype(value_types["attention_mask"]))
+    attention_mask = pa.ListArray.from_arrays(input_ids.offsets, pa.array(mask_values))
+    return pa.Table.from_arrays([input_ids, attention_mask], schema=schema)
 
 
 def build_text_batch_processor(
@@ -196,12 +208,21 @@ def build_text_batch_processor(
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-) -> Callable[[dict[str, list]], dict[str, list]]:
+    value_types: dict[str, str] | None = None,
+) -> Callable[[dict[str, list]], pa.Table]:
     """Batched map for raw-text (pretraining) documents: each text encoded as the tokenizer's call on it alone, a
     trailing EOS per document so packing keeps boundaries. A non-string or empty text, or one left with no token, yields
     no row, so the map needs no filter after it. ``truncate=False`` when packing leaves the overflow to the strategy
-    (``bfd_split`` keeps it, ``bfd`` drops it). The map takes :func:`text_row_features` for its column types."""
+    (``bfd_split`` keeps it, ``bfd`` drops it). ``value_types`` (default :data:`TEXT_ROW_VALUE_TYPES`) gives the
+    columns' integer types; the map takes :func:`text_row_features` of the same dict."""
     eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max_length - len(eos) if truncate else None
-    return functools.partial(_tokenize_text_batch, tokenizer=tokenizer, text_field=text_field, eos=eos, cap=cap)
+    return functools.partial(
+        _tokenize_text_batch,
+        tokenizer=tokenizer,
+        text_field=text_field,
+        eos=eos,
+        cap=cap,
+        value_types=dict(value_types or TEXT_ROW_VALUE_TYPES),
+    )
