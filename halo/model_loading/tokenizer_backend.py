@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
 if TYPE_CHECKING:
+    from tokenizers import Tokenizer
     from transformers import PreTrainedTokenizer
 
 try:
@@ -167,13 +168,25 @@ def _is_stock_fast(tokenizer: PreTrainedTokenizer) -> bool:
     return all(getattr(kind, step) is getattr(owner, step) for owner, steps in _FAST_ENCODE_STEPS for step in steps)
 
 
+def _untruncated_backend(tokenizer: PreTrainedTokenizerFast) -> Tokenizer:
+    """The Rust backend, set up as the tokenizer's call sets it up for untruncated, unpadded text."""
+    backend = tokenizer.backend_tokenizer
+    if backend.truncation is not None:
+        backend.no_truncation()
+    if backend.padding is not None:
+        backend.no_padding()
+    backend.encode_special_tokens = tokenizer.split_special_tokens
+    return backend
+
+
 def encode_texts(tokenizer: PreTrainedTokenizer, texts: list[str]) -> list[list[int]]:
     """Each text's ids as ``tokenizer(text, add_special_tokens=False, truncation=False)`` gives them; no tokenizer call
-    for no text. A stock fast tokenizer encodes all the texts in one call, a Rust batch with each text's ids. Any other
-    tokenizer gets the call once per text: on a list it may take another path (a custom ``__call__``, gigatoken's
-    parallel splitter)."""
+    for no text. A stock fast tokenizer encodes all the texts in one ``encode_batch_fast`` of its Rust backend, which
+    skips the character offsets that call computes and drops. Any other tokenizer gets the call once per text: on a
+    list it may take another path (a custom ``__call__``, gigatoken's parallel splitter)."""
     if not texts:
         return []
     if not _is_stock_fast(tokenizer):
         return [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
-    return tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]
+    batch = _untruncated_backend(tokenizer).encode_batch_fast(texts, add_special_tokens=False)
+    return [encoding.ids for encoding in batch]

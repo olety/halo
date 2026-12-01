@@ -79,7 +79,8 @@ truncates each document to `--max_length` (reserving the last slot for the appen
 
 `--mode text` maps batches of documents and leaves out an empty document in the same pass, so no filter pass follows
 it. Each document gets the ids of `tokenizer(text, add_special_tokens=False)` on it alone (`encode_texts`,
-`halo/model_loading/tokenizer_backend.py`). A stock fast tokenizer encodes a batch in one call; a class that overrides a step
+`halo/model_loading/tokenizer_backend.py`). A stock fast tokenizer encodes a batch in one call of its Rust backend's
+`encode_batch_fast`, which skips the character offsets the transformers call computes; a class that overrides a step
 of that call, a slow or custom tokenizer and the gigatoken proxy get the call once per document. The baked lists are
 `int32` ids and an `int8` mask, the types datasets infers for these names, unless the source carries an integer list
 column of the same name (see `_text_row_value_types`).
