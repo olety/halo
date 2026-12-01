@@ -6,6 +6,7 @@ bare callable, so ranks at different worker counts name one file."""
 import functools
 import json
 import os
+import pickle
 
 import pytest
 from accelerate import PartialState
@@ -138,6 +139,17 @@ def test_workers_write_the_single_process_rows_under_its_cache_name(
     (single_rows, single_names), (pooled_rows, pooled_names) = runs
     assert pooled_rows == single_rows
     assert pooled_names == single_names
+
+
+def test_a_callable_without_a_closure_takes_the_c_pickler_and_a_closure_takes_dill():
+    """The C pickler runs about ten times faster than dill on a captured tokenizer's vocabulary; dill alone pickles a
+    closure, and the pool's unpickler reads both."""
+    by_reference = functools.partial(_below, bound=3)
+    payload = coordination._pickle_map_callable(by_reference)
+    assert payload == pickle.dumps(by_reference, protocol=pickle.HIGHEST_PROTOCOL)
+    assert coordination._load_map_callable(payload, "key")(2) is True
+    closure = coordination._load_map_callable(coordination._pickle_map_callable(_closure_adding(5)), "key")
+    assert closure({"x": 1}) == {"y": 6}
 
 
 def test_the_cache_name_keys_the_bare_callable_not_its_wrapper():

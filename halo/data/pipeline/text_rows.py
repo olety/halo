@@ -157,6 +157,16 @@ def build_chat_row_processor(
     return process_row
 
 
+def _tokenize_text_batch(
+    batch: dict[str, list], tokenizer: PreTrainedTokenizer, text_field: str, eos: list[int], cap: int | None
+) -> dict[str, list]:
+    texts = [text for text in batch[text_field] if isinstance(text, str) and text]
+    encoded = tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"] if texts else []
+    input_ids = [ids[:cap] + eos for ids in encoded]
+    input_ids = [ids for ids in input_ids if ids]
+    return {"input_ids": input_ids, "attention_mask": [[1] * len(ids) for ids in input_ids]}
+
+
 def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -167,16 +177,8 @@ def build_text_batch_processor(
     """Batched map for raw-text (pretraining) documents: one tokenizer call per batch, a trailing EOS per document so
     packing keeps boundaries. A non-string or empty text, or one left with no token, yields no row, so the map needs no
     filter after it. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split`` keeps it, ``bfd``
-    drops it)."""
+    drops it). A partial of a module function, so the map's workers get it through the C pickler."""
     eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max_length - len(eos) if truncate else None
-
-    def process_batch(batch: dict[str, list]) -> dict[str, list]:
-        texts = [text for text in batch[text_field] if isinstance(text, str) and text]
-        encoded = tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"] if texts else []
-        input_ids = [ids[:cap] + eos for ids in encoded]
-        input_ids = [ids for ids in input_ids if ids]
-        return {"input_ids": input_ids, "attention_mask": [[1] * len(ids) for ids in input_ids]}
-
-    return process_batch
+    return functools.partial(_tokenize_text_batch, tokenizer=tokenizer, text_field=text_field, eos=eos, cap=cap)
