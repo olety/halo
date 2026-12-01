@@ -11,6 +11,7 @@ import pickle
 import pytest
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
+from multiprocess.reduction import ForkingPickler
 
 import halo.data.pipeline.coordinated_map as coordination
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map
@@ -61,6 +62,20 @@ def _closure_adding(offset: int):
 
 def _copied(row):
     return {"z": row["y"]}
+
+
+class _SelfZeroing:
+    """Its own reduction drops its value; a reducer registered with the pool pickler keeps it."""
+
+    def __init__(self, value: int):
+        self.value = value
+
+    def __reduce__(self):
+        return _SelfZeroing, (0,)
+
+
+def _plus(x, state):
+    return x + state.value
 
 
 async def _even(row):
@@ -146,10 +161,20 @@ def test_a_callable_without_a_closure_takes_the_c_pickler_and_a_closure_takes_di
     closure, and the pool's unpickler reads both."""
     by_reference = functools.partial(_below, bound=3)
     payload = coordination._pickle_map_callable(by_reference)
-    assert payload == pickle.dumps(by_reference, protocol=pickle.HIGHEST_PROTOCOL)
+    assert b"dill" not in payload
+    assert pickle.loads(payload)(2) is True
     assert coordination._load_map_callable(payload, "key")(2) is True
-    closure = coordination._load_map_callable(coordination._pickle_map_callable(_closure_adding(5)), "key")
-    assert closure({"x": 1}) == {"y": 6}
+    closure_payload = coordination._pickle_map_callable(_closure_adding(5))
+    assert b"dill" in closure_payload
+    assert coordination._load_map_callable(closure_payload, "key")({"x": 1}) == {"y": 6}
+
+
+def test_a_reducer_registered_with_the_pool_pickler_holds_under_the_c_pickler(monkeypatch):
+    """``ForkingPickler.register`` gives a type the reduction every pool task uses; the C pickler takes it too."""
+    monkeypatch.setitem(ForkingPickler._extra_reducers, _SelfZeroing, lambda state: (_SelfZeroing, (state.value,)))
+    payload = coordination._pickle_map_callable(functools.partial(_plus, state=_SelfZeroing(7)))
+    assert b"dill" not in payload
+    assert coordination._load_map_callable(payload, "key")(1) == 8
 
 
 def test_the_cache_name_keys_the_bare_callable_not_its_wrapper():

@@ -4,6 +4,7 @@ deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` 
 import contextlib
 import functools
 import inspect
+import io
 import logging
 import os
 import pickle
@@ -133,13 +134,18 @@ def reject_self_capturing_fn(func: Callable, num_proc: int | None, operation: st
 
 
 def _pickle_map_callable(fn: Callable) -> bytes:
-    """``fn`` as the bytes every map task carries: the C pickler's where ``fn`` holds no closure or lambda, about ten
-    times faster than dill on a captured tokenizer's vocabulary; else dill's, which pickles those by value. The pool's
-    unpickler reads both."""
+    """``fn`` as the bytes every map task carries: the C pickler's, under the pool pickler's protocol and reducers
+    (``ForkingPickler.register``), where it can pickle ``fn``; else the pool pickler's own, dill, which also pickles a
+    closure or lambda by value. The pool's unpickler reads both."""
+    pool_pickler = ForkingPickler(io.BytesIO())
+    buffer = io.BytesIO()
+    pickler = pickle.Pickler(buffer, protocol=pool_pickler.proto)
+    pickler.dispatch_table = pool_pickler.dispatch_table
     try:
-        return pickle.dumps(fn, protocol=pickle.HIGHEST_PROTOCOL)
+        pickler.dump(fn)
     except (pickle.PicklingError, AttributeError, TypeError):
         return bytes(ForkingPickler.dumps(fn))
+    return buffer.getvalue()
 
 
 def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
