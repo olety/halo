@@ -77,6 +77,13 @@ Over-length rows are dropped in `chat` and `--is_vlm` mode. `--mode text` instea
 truncates each document to `--max_length` (reserving the last slot for the appended EOS), unless
 `--pack_sequences` is set.
 
+`--mode text` maps batches of documents and leaves out an empty document in the same pass, so no filter pass follows
+it. Each document gets the ids of `tokenizer(text, add_special_tokens=False)` on it alone (`encode_texts`,
+`halo/model_loading/tokenizer_backend.py`). A stock fast tokenizer encodes a batch in one call; a class that overrides a step
+of that call, a slow or custom tokenizer and the gigatoken proxy get the call once per document. The baked lists are
+`int32` ids and an `int8` mask, the types datasets infers for these names, unless the source carries an integer list
+column of the same name (see `_text_row_value_types`).
+
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered
 assistant turn. The same two causes are caught again after the label bake, where a probe of the first
@@ -265,7 +272,7 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
-Each tokenize, filter, label and pack step writes a full copy of the corpus. The tool writes them to a
+Each tokenize, filter (chat and VLM bakes), label and pack step writes a full copy of the corpus. The tool writes them to a
 scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak disk there is those
 copies, plus the baked dataset for an S3 or Hub output. The directory is named after `--output`, so a rerun to the same
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer

@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""encode_texts: each text's ids as ``tokenizer(text, add_special_tokens=False, truncation=False)`` gives them, in one
+batch for a stock fast tokenizer and one call per text for any other."""
+
+import pytest
+
+from halo.model_loading.tokenizer_backend import _is_stock_fast, encode_texts
+from tests.common.models import QWEN3_0_6B
+from tests.common.tokenizers import load_cached_tokenizer
+
+TEXTS = [
+    "Hello, world.",
+    "  spaced\n\ttext \r\n",
+    "<|im_start|>user\nHi<|im_end|>",
+    "Ünïcodé — “quotes” and emoji 🚀🔥 漢字かな",
+    "word " * 300,
+    " ",
+]
+
+
+def _called(tokenizer, texts):
+    return [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
+
+
+@pytest.fixture
+def tokenizer():
+    return load_cached_tokenizer(QWEN3_0_6B)
+
+
+def test_a_stock_fast_tokenizer_encodes_a_batch_with_the_ids_of_its_call(tokenizer):
+    assert _is_stock_fast(tokenizer)
+    assert encode_texts(tokenizer, TEXTS) == _called(tokenizer, TEXTS)
+    assert encode_texts(tokenizer, []) == []
+
+
+def test_backend_truncation_and_padding_are_dropped_as_the_call_drops_them(tokenizer):
+    expected = _called(tokenizer, TEXTS)
+    tokenizer.backend_tokenizer.enable_truncation(max_length=4)
+    tokenizer.backend_tokenizer.enable_padding(length=4096)
+    assert encode_texts(tokenizer, TEXTS) == expected
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_special_tokens_split_as_the_call_splits_them(tokenizer, split):
+    tokenizer.split_special_tokens = split
+    special = ["<|im_start|>user<|im_end|>"]
+    assert encode_texts(tokenizer, special) == _called(tokenizer, special)
+    assert (len(encode_texts(tokenizer, special)[0]) > 3) is split
+
+
+def test_a_tokenizer_overriding_its_call_gets_it_once_per_text(tokenizer):
+    class MarkedTokenizer(type(tokenizer)):
+        def __call__(self, text=None, **kwargs):
+            assert isinstance(text, str)
+            encoded = super().__call__(text, **kwargs)
+            encoded["input_ids"] = [7, *encoded["input_ids"]]
+            return encoded
+
+    tokenizer.__class__ = MarkedTokenizer
+    assert not _is_stock_fast(tokenizer)
+    assert [ids[0] for ids in encode_texts(tokenizer, ["a b", "c"])] == [7, 7]
+
+
+@pytest.mark.parametrize(
+    "step", ["_encode_plus", "set_truncation_and_padding", "_convert_encoding", "_switch_to_input_mode"]
+)
+def test_a_fast_tokenizer_overriding_an_encode_step_encodes_through_its_call(tokenizer, step):
+    """An override may change ids (an input-mode switch may install a normalizer): the stock batch is not taken."""
+    tokenizer.__class__ = type("SteppedTokenizer", (type(tokenizer),), {step: lambda self, *args, **kwargs: None})
+    assert not _is_stock_fast(tokenizer)
+
+
+def test_a_custom_tokenizer_gets_one_call_per_text_and_none_for_no_text():
+    calls = []
+
+    class ScalarTokenizer:
+        def __call__(self, text, add_special_tokens=True, truncation=False):
+            calls.append(text)
+            return {"input_ids": [len(word) for word in text.split()]}
+
+    assert encode_texts(ScalarTokenizer(), ["ab c", "def"]) == [[2, 1], [3]]
+    assert encode_texts(ScalarTokenizer(), []) == []
+    assert calls == ["ab c", "def"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

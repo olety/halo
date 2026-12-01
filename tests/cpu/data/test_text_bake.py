@@ -1,0 +1,145 @@
+#!/usr/bin/env python
+"""The batched text bake against the per-row rule it replaced, written out here: a non-string or empty text yields no
+row; any other text gets ``tokenizer(text, add_special_tokens=False, truncation=False)`` alone, cut to leave the EOS
+its slot unless packed, then the EOS, and no row when that leaves no id. Rows, order and column types match at one and
+several map workers, and through packing across its 1,000-row batches."""
+
+import pytest
+from datasets import Dataset, Features, List, Value
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
+
+from halo.data.pipeline.coordinated_map import coordinated_pack
+from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.tokenization import tokenize_dataset
+
+_WORDS = [f"w{i}" for i in range(50)]
+# The types datasets inferred for the per-row map's lists.
+_ROW_FEATURES = Features({"input_ids": List(Value("int32")), "attention_mask": List(Value("int8"))})
+
+
+@pytest.fixture(autouse=True)
+def _isolated_datasets_cache(tmp_path, monkeypatch):
+    """A fresh coordinated-op cache: a stale hit would skip the map under test."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
+
+
+def _word_level_tokenizer(with_eos: bool = True) -> PreTrainedTokenizerFast:
+    """A stock fast tokenizer over ``_WORDS``: whitespace splits, so blank text has no id."""
+    vocab = {"[UNK]": 0, "</s>": 1, **{word: index + 2 for index, word in enumerate(_WORDS)}}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    return PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]", eos_token="</s>" if with_eos else None)
+
+
+class _ScalarTokenizer:
+    """A custom tokenizer whose call takes one string, as a remote-code tokenizer may."""
+
+    name_or_path = "test/scalar-tokenizer"
+    vocab_size = 64
+    bos_token = None
+    bos_token_id = None
+    eos_token_id = 1
+    chat_template = None
+
+    def __len__(self):
+        return self.vocab_size
+
+    def __call__(self, text, add_special_tokens=True, truncation=False, **kwargs):
+        ids = [2 + len(word) for word in text.split()]
+        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+
+def _texts() -> list[str | None]:
+    """The first third only empty or None, so the first of three map workers keeps nothing; then every rejected shape
+    among documents of 0 to 11 words, past 1,000 kept rows."""
+    mixed = []
+    for index in range(2000):
+        if index % 7 == 0:
+            mixed.append("")
+        elif index % 11 == 0:
+            mixed.append(None)
+        elif index % 13 == 0:
+            mixed.append(" \n\t")
+        else:
+            mixed.append(" ".join(_WORDS[(index * position) % len(_WORDS)] for position in range(index % 12)))
+    return ["", None] * 500 + mixed
+
+
+def _per_row_rows(tokenizer, texts, max_length: int, append_eos: bool, packed: bool) -> list[list[int]]:
+    eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
+    rows = []
+    for text in texts:
+        if not isinstance(text, str) or not text:
+            continue
+        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
+        row = (ids if packed else ids[: max_length - len(eos)]) + eos
+        if row:
+            rows.append(row)
+    return rows
+
+
+_CASES = {
+    "fast": (_word_level_tokenizer, True, 4, False),
+    "fast-without-eos-appended": (_word_level_tokenizer, False, 4, False),
+    "fast-eos-only-rows": (_word_level_tokenizer, True, 1, False),
+    "fast-tokenizer-without-eos": (lambda: _word_level_tokenizer(with_eos=False), True, 1, False),
+    "scalar": (_ScalarTokenizer, True, 4, False),
+    "fast-packed": (_word_level_tokenizer, True, 8, True),
+    "scalar-packed": (_ScalarTokenizer, True, 8, True),
+}
+
+
+@pytest.mark.parametrize("num_proc", [1, 3])
+@pytest.mark.parametrize(("build_tokenizer", "append_eos", "max_length", "packed"), _CASES.values(), ids=_CASES.keys())
+def test_the_text_bake_writes_the_per_row_rows(
+    monkeypatch, tmp_path, num_proc, build_tokenizer, append_eos, max_length, packed
+):
+    tokenizer = build_tokenizer()
+    texts = _texts()
+    config = PreprocessingConfig(
+        model_name_or_path="test/model",
+        mode="text",
+        max_length=max_length,
+        append_eos=append_eos,
+        pack_sequences=packed,
+        num_proc=num_proc,
+    )
+    tokenized = tokenize_dataset(Dataset.from_dict({"text": texts}), tokenizer, config)
+
+    expected = _per_row_rows(tokenizer, texts, max_length, append_eos, packed)
+    assert tokenized.features == _ROW_FEATURES
+    assert list(tokenized["input_ids"]) == expected
+    assert list(tokenized["attention_mask"]) == [[1] * len(row) for row in expected]
+    if packed:
+        assert len(expected) > 1000
+        reference = Dataset.from_dict(
+            {"input_ids": expected, "attention_mask": [[1] * len(row) for row in expected]}, features=_ROW_FEATURES
+        )
+        baked = coordinated_pack(tokenized, seq_length=max_length, num_proc=num_proc).with_format("arrow")[:]
+        monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "reference"))
+        assert baked == coordinated_pack(reference, seq_length=max_length, num_proc=num_proc).with_format("arrow")[:]
+
+
+def test_a_source_column_of_the_same_name_lends_the_baked_column_its_integer_type():
+    """The per-row writer tried a source column's type first, though the map removes that column."""
+    source = Dataset.from_dict(
+        {"text": ["w1 w2", "w3"], "input_ids": [[5], [6]], "attention_mask": [[1], [1]]},
+        features=Features(
+            {"text": Value("string"), "input_ids": List(Value("int64")), "attention_mask": List(Value("int64"))}
+        ),
+    )
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=8)
+    tokenized = tokenize_dataset(source, _word_level_tokenizer(), config)
+    assert tokenized.features == Features({"input_ids": List(Value("int64")), "attention_mask": List(Value("int64"))})
+    assert list(tokenized["input_ids"]) == [[3, 4, 1], [5, 1]]
+
+
+def test_a_text_bake_without_its_text_field_names_the_field():
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=8)
+    with pytest.raises(ValueError, match=r"Every example in the 'train' split was dropped.*text_field"):
+        tokenize_dataset(Dataset.from_dict({"body": ["w1 w2"]}), _word_level_tokenizer(), config)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -2,7 +2,7 @@
 batch."""
 
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from datasets import Features, List, Value
@@ -21,10 +21,15 @@ from halo.data.conversation import (
     resolve_json_value,
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row
+from halo.model_loading.tokenizer_backend import encode_texts
 from halo.models.introspection.context_window import is_bounded_length
 
-# The column types datasets infers for a text batch's lists, fixed so a map worker whose rows all drop writes them too.
-TEXT_ROW_FEATURES = Features({"input_ids": List(Value("int32")), "attention_mask": List(Value("int8"))})
+# The integer types datasets gives a text row's lists when the source has no column of the same name, its narrow
+# defaults for these names. Fixed, so a map worker whose rows all drop writes them too.
+TEXT_ROW_VALUE_TYPES = {"input_ids": "int32", "attention_mask": "int8"}
+# At most this many characters per tokenizer call, so a batch of long documents holds a bounded number of ids before
+# its rows are cut to length.
+_ENCODE_CHARACTER_BUDGET = 1 << 20
 
 _TEXT_RENDER_KNOBS = (
     "conversation_field",
@@ -157,14 +162,32 @@ def build_chat_row_processor(
     return process_row
 
 
+def text_row_features(value_types: dict[str, str]) -> Features:
+    """The text batch map's features: each column a list of its integer type in ``value_types``."""
+    return Features({name: List(Value(dtype)) for name, dtype in value_types.items()})
+
+
+def _character_bounded_chunks(texts: list[str], budget: int) -> Iterator[list[str]]:
+    """Consecutive runs of ``texts``, each of at most ``budget`` characters or a single longer text."""
+    start, size = 0, 0
+    for end, text in enumerate(texts):
+        if end > start and size + len(text) > budget:
+            yield texts[start:end]
+            start, size = end, 0
+        size += len(text)
+    if start < len(texts):
+        yield texts[start:]
+
+
 def _tokenize_text_batch(
     batch: dict[str, list], tokenizer: PreTrainedTokenizer, text_field: str, eos: list[int], cap: int | None
 ) -> dict[str, list]:
-    texts = [text for text in batch[text_field] if isinstance(text, str) and text]
-    encoded = tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"] if texts else []
-    input_ids = [ids[:cap] + eos for ids in encoded]
-    input_ids = [ids for ids in input_ids if ids]
-    return {"input_ids": input_ids, "attention_mask": [[1] * len(ids) for ids in input_ids]}
+    """The batch's kept rows. A batch without ``text_field`` keeps no row."""
+    texts = [text for text in batch.get(text_field) or () if isinstance(text, str) and text]
+    rows = []
+    for chunk in _character_bounded_chunks(texts, _ENCODE_CHARACTER_BUDGET):
+        rows.extend(row for ids in encode_texts(tokenizer, chunk) if (row := ids[:cap] + eos))
+    return {"input_ids": rows, "attention_mask": [[1] * len(row) for row in rows]}
 
 
 def build_text_batch_processor(
@@ -174,10 +197,10 @@ def build_text_batch_processor(
     append_eos: bool = True,
     truncate: bool = True,
 ) -> Callable[[dict[str, list]], dict[str, list]]:
-    """Batched map for raw-text (pretraining) documents: one tokenizer call per batch, a trailing EOS per document so
-    packing keeps boundaries. A non-string or empty text, or one left with no token, yields no row, so the map needs no
-    filter after it. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split`` keeps it, ``bfd``
-    drops it). A partial of a module function, so the map's workers get it through the C pickler."""
+    """Batched map for raw-text (pretraining) documents: each text encoded as the tokenizer's call on it alone, a
+    trailing EOS per document so packing keeps boundaries. A non-string or empty text, or one left with no token, yields
+    no row, so the map needs no filter after it. ``truncate=False`` when packing leaves the overflow to the strategy
+    (``bfd_split`` keeps it, ``bfd`` drops it). The map takes :func:`text_row_features` for its column types."""
     eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max_length - len(eos) if truncate else None

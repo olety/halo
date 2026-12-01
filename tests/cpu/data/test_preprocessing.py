@@ -7,11 +7,10 @@ import tempfile
 from dataclasses import asdict
 
 import pytest
-from datasets import Dataset, load_from_disk
+from datasets import Dataset, Features, List, Value, load_from_disk
 from huggingface_hub.errors import EntryNotFoundError
 
 from halo.data.chat_render import resolve_final_turn_closers
-from halo.data.pipeline.text_rows import TEXT_ROW_FEATURES
 from halo.data.preprocessed import metadata as mod
 from halo.data.preprocessed.metadata import (
     _RENDER_CHECKED_FIELDS,
@@ -216,7 +215,7 @@ def test_a_text_bake_keeps_each_documents_ids_in_order(pack_sequences):
     holds only the fixed column types."""
     tokenizer = load_cached_tokenizer("Qwen/Qwen3-0.6B")
     documents = ["Hello, world.", "  spaced\n\ttext ", "<|im_start|>user", "Ünïcodé — “quotes” 🚀", "word " * 40]
-    texts = ["", None] * 3 + [documents[0], "", *documents[1:], None, " "]
+    texts = ["", None] * 4 + [documents[0], "", *documents[1:], None, " "]
     config = PreprocessingConfig(
         model_name_or_path="Qwen/Qwen3-0.6B", mode="text", max_length=16, pack_sequences=pack_sequences, num_proc=2
     )
@@ -228,7 +227,8 @@ def test_a_text_bake_keeps_each_documents_ids_in_order(pack_sequences):
         expected.append((ids if pack_sequences else ids[: config.max_length - 1]) + [tokenizer.eos_token_id])
     assert list(tokenized["input_ids"]) == expected
     assert list(tokenized["attention_mask"]) == [[1] * len(ids) for ids in expected]
-    assert tokenized.features == TEXT_ROW_FEATURES
+    # The types datasets inferred for the per-row map's lists.
+    assert tokenized.features == Features({"input_ids": List(Value("int32")), "attention_mask": List(Value("int8"))})
 
 
 def test_a_text_bake_of_empty_texts_names_the_field():
