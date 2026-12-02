@@ -3,11 +3,13 @@
 batch for a stock fast tokenizer and one call per text for any other."""
 
 import copyreg
+import sys
 
 import dill
 import pytest
 from multiprocess.reduction import ForkingPickler
 
+from halo.model_loading import tokenizer_backend
 from halo.model_loading.tokenizer_backend import encode_texts, is_stock_fast_tokenizer
 from tests.common.models import QWEN3_0_6B
 from tests.common.tokenizers import load_cached_tokenizer
@@ -141,6 +143,25 @@ def test_a_fast_tokenizer_overriding_an_encode_step_encodes_through_its_call(ste
     assert is_stock_fast_tokenizer(tokenizer)
     tokenizer.__class__ = type("SteppedTokenizer", (type(tokenizer),), {step: lambda self, *args, **kwargs: None})
     assert not is_stock_fast_tokenizer(tokenizer)
+
+
+def test_the_call_enters_no_tokenizer_method_but_the_steps_the_stock_check_compares():
+    """A transformers release that adds a step to the call fails here, until the check compares that step too."""
+    tokenizer = build_word_level_tokenizer(["a"])
+    entered = set()
+
+    def record(frame, event, arg):
+        if event == "call" and frame.f_locals.get("self") is tokenizer:
+            entered.add((frame.f_code.co_name, frame.f_locals.get("key")))
+
+    sys.setprofile(record)
+    try:
+        tokenizer("a a", add_special_tokens=False, truncation=False)
+    finally:
+        sys.setprofile(None)
+    compared = {name for _, names in tokenizer_backend._FAST_ENCODE_STEPS for name in names}
+    # The call's lookup of an input-mode switch, which the stock check makes too.
+    assert {(name, key) for name, key in entered if name not in compared} == {("__getattr__", "_switch_to_input_mode")}
 
 
 def test_an_encode_step_set_on_the_instance_keeps_the_call():
