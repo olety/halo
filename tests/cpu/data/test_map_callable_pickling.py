@@ -150,6 +150,29 @@ def test_a_forked_worker_takes_a_lent_callable_and_unpickles_any_other(monkeypat
     assert not coordination._lent_map_callables
 
 
+@pytest.mark.parametrize("lend", [False, True], ids=["unpickled", "lent"])
+def test_only_a_lending_map_takes_the_c_pickler(monkeypatch, tmp_path, lend):
+    """dill and the C pickler rebuild some callables differently, so a map that does not lend keeps dill's bytes."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    c_pickled = []
+    pickle_map_callable = coordination._pickle_map_callable
+
+    def recording(fn):
+        c_pickled.append(fn)
+        return pickle_map_callable(fn)
+
+    monkeypatch.setattr(coordination, "_pickle_map_callable", recording)
+    coordinated_map(
+        _ROWS,
+        _marked,
+        desc="marked",
+        num_proc=_WORKERS,
+        fn_kwargs={"state": _UnpickledMark()},
+        lend_to_forked_workers=lend,
+    )
+    assert len(c_pickled) == lend
+
+
 def test_a_failing_lent_map_withdraws_its_callable(monkeypatch, tmp_path):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
     with pytest.raises(ValueError, match="a row the map refuses"):

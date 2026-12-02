@@ -285,13 +285,14 @@ width of `input_ids` (`int32`).
 
 A map's callable is pickled once per map, not per worker task (`_PickledOnceCallable`,
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
-rows and 50 s as packed text. The callable goes through the C pickler, with the pool pickler's protocol and registered
-reducers, about ten times faster than dill on a tokenizer's vocabulary; what the C pickler refuses, a closure or a
-lambda, goes through dill, logged at INFO with the callable's name. The text batch map lends its callable to the
-workers it forks (`lend_to_forked_workers`): a forked worker takes the callable itself and leaves the bytes unread, as
+rows and 50 s as packed text. The text batch map lends its callable to the workers it forks
+(`lend_to_forked_workers`): a forked worker takes the callable itself and leaves the bytes unread, as
 a stock fast tokenizer that a worker unpickles encodes slower than the one built in the mapping process (one Qwen3
-worker's shard: 9.5 s against 7.7 s). Any other map unpickles its callable in every task, so a callable whose pickling
-resets its state behaves as in a single-process run.
+worker's shard: 9.5 s against 7.7 s). Its bytes come from the C pickler, with the pool pickler's protocol and
+registered reducers, about ten times faster than dill on a tokenizer's vocabulary; what the C pickler refuses, a
+closure or a lambda, goes through dill, logged at INFO with the callable's name. Any other map pickles its callable
+with dill, as `datasets` does, and unpickles it in every task, so a callable whose pickling resets its state behaves as
+in a single-process run.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
 packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no

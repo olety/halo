@@ -136,9 +136,9 @@ def reject_self_capturing_fn(func: Callable, num_proc: int | None, operation: st
 
 
 def _pickle_map_callable(fn: Callable) -> bytes:
-    """``fn`` as the bytes every map task carries: the C pickler's, under the pool pickler's protocol and reducers
-    (``ForkingPickler.register``), where it can pickle ``fn``; else the pool pickler's own, dill, which also pickles a
-    closure or lambda by value. The pool's unpickler reads both."""
+    """``fn`` as the bytes every task of a lending map carries: the C pickler's, under the pool pickler's protocol and
+    reducers (``ForkingPickler.register``), where it can pickle ``fn``; else the pool pickler's own, dill, which also
+    pickles a closure or lambda by value. The pool's unpickler reads both."""
     pool_pickler = ForkingPickler(io.BytesIO())
     buffer = io.BytesIO()
     pickler = pickle.Pickler(buffer, protocol=pool_pickler.proto)
@@ -165,9 +165,10 @@ class _PickledOnceCallable:
     about a second each for a captured tokenizer. ``cache_key`` rides along so the fingerprint ``datasets`` takes of
     the bytes, which hold no helper's source, changes with the cache name."""
 
-    def __init__(self, fn: Callable, fn_kwargs: dict | None, cache_key: str):
+    def __init__(self, fn: Callable, fn_kwargs: dict | None, cache_key: str, lendable: bool = False):
         self._fn = functools.partial(fn, **fn_kwargs) if fn_kwargs else fn
         self._cache_key = cache_key
+        self._lendable = lendable
         self._payload: bytes | None = None
 
     def __call__(self, *args, **kwargs):
@@ -175,7 +176,10 @@ class _PickledOnceCallable:
 
     def __reduce__(self):
         if self._payload is None:
-            self._payload = _pickle_map_callable(self._fn)
+            # dill and the C pickler rebuild some callables differently (an ndarray subclass's attributes, a class
+            # defined in __main__): only a callable whose state survives a fork, which a lending map holds, takes the
+            # faster C pickler; any other keeps the bytes of the pickler the pool's task queue uses.
+            self._payload = _pickle_map_callable(self._fn) if self._lendable else bytes(ForkingPickler.dumps(self._fn))
         return _load_map_callable, (self._payload, self._cache_key)
 
     @contextlib.contextmanager
@@ -255,7 +259,7 @@ def _cached_map_or_filter(
     # datasets' map and filter pick their async path off the callable they are handed.
     lending = contextlib.nullcontext()
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
-        fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
+        fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name, lend_to_forked_workers)
         if lend_to_forked_workers:
             lending = fn.lent_to_forked_workers()
 
@@ -288,8 +292,9 @@ def coordinated_map(
 ) -> Dataset | DatasetDict:
     """COLLECTIVE: a deterministically-cached ``dataset.map``; ``cache_key_extras`` keys the output-affecting tunables
     the function's source and closure do not show. ``lend_to_forked_workers`` hands a forked worker the callable
-    itself, not an unpickled copy, for a callable whose state survives a fork, keeps no state from one batch to the
-    next, and whose cache name fixes its output: a map running alongside under the same name lends its own."""
+    itself, not an unpickled copy, and pickles it with the C pickler, for a callable whose state survives a fork, keeps
+    no state from one batch to the next, and whose cache name fixes its output: a map running alongside under the same
+    name lends its own."""
     return _cached_map_or_filter(
         "map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras, lend_to_forked_workers
     )
