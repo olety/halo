@@ -42,6 +42,8 @@ logger = logging.getLogger(__name__)
 
 # Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
 _scratch_cache_dir: str | None = None
+# The callables that running multi-worker maps lend to the workers this process forks, by cache name.
+_lent_map_callables: dict[str, Callable] = {}
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
@@ -152,8 +154,10 @@ def _pickle_map_callable(fn: Callable) -> bytes:
 
 
 def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
-    """The bare callable a :class:`_PickledOnceCallable` pickled; ``cache_key`` only enters the fingerprint."""
-    return ForkingPickler.loads(payload)
+    """The bare callable a :class:`_PickledOnceCallable` pickled: in a worker forked while a map lends its callable
+    under ``cache_key``, that callable; else ``payload``'s."""
+    lent = _lent_map_callables.get(cache_key)
+    return lent if lent is not None else ForkingPickler.loads(payload)
 
 
 class _PickledOnceCallable:
@@ -173,6 +177,19 @@ class _PickledOnceCallable:
         if self._payload is None:
             self._payload = _pickle_map_callable(self._fn)
         return _load_map_callable, (self._payload, self._cache_key)
+
+    @contextlib.contextmanager
+    def lent_to_forked_workers(self):
+        """For its block, a worker forked from this process takes this callable instead of unpickling it, unless a
+        map running alongside already lends one under the same cache name."""
+        if self._cache_key in _lent_map_callables:
+            yield
+            return
+        _lent_map_callables[self._cache_key] = self._fn
+        try:
+            yield
+        finally:
+            del _lent_map_callables[self._cache_key]
 
 
 def _remove_columns_by_split(
@@ -219,6 +236,7 @@ def _cached_map_or_filter(
     num_proc: int,
     op_kwargs: dict,
     cache_key_extras: dict | None = None,
+    lend_to_forked_workers: bool = False,
 ) -> Dataset | DatasetDict:
     """Shared body of the map and filter seams, so they cannot drift on which kwargs they refuse, which callables they
     reject or what enters the cache name."""
@@ -235,8 +253,11 @@ def _cached_map_or_filter(
     cache_file_name = map_cache_file_name(operation, fn, dataset, desc, op_kwargs, cache_key_extras=cache_key_extras)
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.
+    lending = contextlib.nullcontext()
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
         fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
+        if lend_to_forked_workers:
+            lending = fn.lent_to_forked_workers()
 
     run_operation = getattr(dataset, operation)
     if operation == "map" and isinstance(dataset, DatasetDict):
@@ -245,13 +266,14 @@ def _cached_map_or_filter(
             run_operation = functools.partial(_map_with_columns_by_split, dataset)
             op_kwargs = {**op_kwargs, "remove_columns": by_split}
 
-    return coordinated_dataset_operation(
-        lambda **kwargs: run_operation(fn, desc=desc, **op_kwargs, **kwargs),
-        dataset=dataset,
-        operation_name=operation_name,
-        num_proc=num_proc,
-        cache_file_name=cache_file_name,
-    )
+    with lending:
+        return coordinated_dataset_operation(
+            lambda **kwargs: run_operation(fn, desc=desc, **op_kwargs, **kwargs),
+            dataset=dataset,
+            operation_name=operation_name,
+            num_proc=num_proc,
+            cache_file_name=cache_file_name,
+        )
 
 
 def coordinated_map(
@@ -260,11 +282,17 @@ def coordinated_map(
     desc: str | None = None,
     num_proc: int = DATASET_NUM_PROC,
     cache_key_extras: dict | None = None,
+    *,
+    lend_to_forked_workers: bool = False,
     **map_kwargs,
 ) -> Dataset | DatasetDict:
     """COLLECTIVE: a deterministically-cached ``dataset.map``; ``cache_key_extras`` keys the output-affecting tunables
-    the function's source and closure do not show."""
-    return _cached_map_or_filter("map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras)
+    the function's source and closure do not show. ``lend_to_forked_workers`` hands a forked worker the callable
+    itself, not an unpickled copy, for a callable whose state survives a fork, keeps no state from one batch to the
+    next, and whose cache name fixes its output: a map running alongside under the same name lends its own."""
+    return _cached_map_or_filter(
+        "map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras, lend_to_forked_workers
+    )
 
 
 def coordinated_filter(

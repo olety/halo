@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """A multi-worker coordinated map or filter pickles its callable once (``datasets`` does per worker task, about a
-second each for a captured tokenizer) and writes what a single-process run writes. The cache name comes from the
-bare callable, so ranks at different worker counts name one file."""
+second each for a captured tokenizer) and writes what a single-process run writes; a map that lends its callable to
+forked workers hands them the callable itself. The cache name comes from the bare callable, so ranks at different
+worker counts name one file."""
 
 import functools
 import json
@@ -85,6 +86,24 @@ def _locked_double(x, lock):
         return 2 * x
 
 
+class _UnpickledMark:
+    """Its unpickled copies say so."""
+
+    def __init__(self, unpickled: bool = False):
+        self.unpickled = unpickled
+
+    def __reduce__(self):
+        return _UnpickledMark, (True,)
+
+
+def _marked(row, state):
+    return {"unpickled": state.unpickled}
+
+
+def _failing(row):
+    raise ValueError("a row the map refuses")
+
+
 async def _even(row):
     return row["x"] % 2 == 0
 
@@ -113,6 +132,39 @@ def test_a_map_pickles_its_state_once_whatever_the_worker_count(num_proc):
     )
     assert mapped["y"] == [3 * x + x for x in _ROWS["x"]]
     assert _CountedState.pickles == 1
+
+
+@pytest.mark.parametrize("lend", [False, True], ids=["unpickled", "lent"])
+def test_a_forked_worker_takes_a_lent_callable_and_unpickles_any_other(monkeypatch, tmp_path, lend):
+    """The cache name does not hold the choice: each case maps into its own cache."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    mapped = coordinated_map(
+        _ROWS,
+        _marked,
+        desc="marked",
+        num_proc=_WORKERS,
+        fn_kwargs={"state": _UnpickledMark()},
+        lend_to_forked_workers=lend,
+    )
+    assert mapped["unpickled"] == [not lend] * len(_ROWS)
+    assert not coordination._lent_map_callables
+
+
+def test_a_failing_lent_map_withdraws_its_callable(monkeypatch, tmp_path):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    with pytest.raises(ValueError, match="a row the map refuses"):
+        coordinated_map(_ROWS, _failing, desc="failing", num_proc=_WORKERS, lend_to_forked_workers=True)
+    assert not coordination._lent_map_callables
+
+
+def test_a_map_alongside_under_a_lent_cache_name_leaves_the_lender_in_place():
+    first = coordination._PickledOnceCallable(_marked, {"state": _UnpickledMark()}, "one cache name")
+    second = coordination._PickledOnceCallable(_marked, {"state": _UnpickledMark(True)}, "one cache name")
+    with first.lent_to_forked_workers():
+        with second.lent_to_forked_workers():
+            assert coordination._lent_map_callables["one cache name"] is first._fn
+        assert coordination._lent_map_callables["one cache name"] is first._fn
+    assert not coordination._lent_map_callables
 
 
 def test_every_split_of_a_dataset_dict_shares_the_one_pickle():

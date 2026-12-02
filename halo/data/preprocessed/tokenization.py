@@ -270,8 +270,13 @@ def tokenize_dataset(
     if per_row_reason:
         logger.info(f"Tokenizing {split_name} per row: {per_row_reason}.")
     batched = config.mode == "text" and per_row_reason is None
-    # A text batch emits no row it rejects; its fixed column types keep a worker whose rows all drop typed.
-    text_map = {"batched": True, "features": text_row_features(TEXT_ROW_VALUE_TYPES)} if batched else {}
+    # A text batch emits no row it rejects; its fixed column types keep a worker whose rows all drop typed. Its stock
+    # fast tokenizer encodes slower unpickled in a worker than as built, so forked workers take the one built here.
+    text_map = (
+        {"batched": True, "features": text_row_features(TEXT_ROW_VALUE_TYPES), "lend_to_forked_workers": True}
+        if batched
+        else {}
+    )
     tokenized = coordinated_map(
         dataset,
         _row_processor(config, tokenizer, eos_token_ids, batched),
