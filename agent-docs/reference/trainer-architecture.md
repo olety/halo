@@ -556,8 +556,10 @@ logits per row, and sends the last hidden states through the head and its declar
 `logit_chunk_rows` rows, so the vocabulary-sized work peaks at one chunk, not the micro-batch. The loss is
 `ForCausalLMLoss`'s: a sum over `num_items_in_batch` when given, else the mean over supervised targets. The recorder
 logs the forward's token accuracy and no entropy. A call takes the model's own forward, logits and all, when it is not
-training, has no labels, passes positional arguments, `ignore_index` or `shift_labels`, returns a tuple, or meets a head
-with a trainable parameter (a full fine-tune, an adapter on the head).
+training, has no labels, passes positional arguments, `ignore_index` or `shift_labels`, returns a tuple, holds fewer than
+`MIN_LOGIT_CHUNKS` chunks of label rows (8, so 5,312 tokens under Muse Glimmer's head: below that the plane is small,
+the plan already keeps what it can, and the chunks only cost speed), or meets a head with a trainable parameter (a
+full fine-tune, an adapter on the head).
 
 ## Trainer-specific notes
 

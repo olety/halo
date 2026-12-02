@@ -75,6 +75,20 @@ def test_the_chunked_loss_is_the_models_own_loss_and_gradients(family, given_cou
     assert torch.utils._pytree.tree_map(lambda tensor: tensor, outputs).token_accuracy is outputs.token_accuracy
 
 
+def test_a_micro_batch_under_the_chunk_floor_keeps_the_dense_loss(monkeypatch):
+    """One label row short of MIN_LOGIT_CHUNKS chunks takes the model's own forward, logits and all; at the floor
+    the chunks score it."""
+    model = _model("muse_glimmer")
+    monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", CHUNK_ROWS * model.config.get_text_config().vocab_size)
+    assert install_chunked_head_loss(model)
+    floor = chunked_head_loss.MIN_LOGIT_CHUNKS * CHUNK_ROWS
+    for length, chunked in ((floor - 1, False), (floor, True)):
+        ids, labels, _ = _batch(model, rows=1, length=length)
+        with torch.no_grad():
+            outputs = model(input_ids=ids, labels=labels, use_cache=False)
+        assert (outputs.logits is None) is chunked, length
+
+
 def test_every_other_call_is_the_models_own_forward():
     reference, chunked = _model("muse_glimmer"), _model("muse_glimmer")
     assert install_chunked_head_loss(chunked) and install_chunked_head_loss(chunked)
