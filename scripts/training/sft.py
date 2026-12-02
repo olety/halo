@@ -511,6 +511,9 @@ def main():
         generate_callback=generate_callback,
         packed_rows=_packs_rows(sft_config, metadata),
         multimodal_rows=is_vlm,
+        # No row passes max_length: tokenization drops a longer raw row, and a pre-processed corpus must be baked at
+        # the run's max_length (verify_preprocessed_dataset). A token window keeps its own length.
+        sized_rows=not token_run,
     )
     if token_run:
         callbacks.append(TokenMixCheckpointCallback(token_mix.fingerprint()))

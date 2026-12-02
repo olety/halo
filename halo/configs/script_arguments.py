@@ -276,15 +276,17 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
             "help": "Freeze the parameters whose full names match these fnmatch patterns, applied after unfreezing."
         },
     )
-    gradient_checkpointing_plan: Literal["off", "auto"] = field(
-        default="off",
+    gradient_checkpointing_plan: Literal["off", "auto", "auto_if_eligible"] = field(
+        default="auto_if_eligible",
         metadata={
-            "help": "auto: measure one fully checkpointed step, then checkpoint only every k-th text decoder layer "
-            "(or none) while the predicted peak fits the device memory budget, one plan for every rank; a "
-            "relaunch into the same output_dir after an unfinished run checkpoints at least one step more. Packed "
-            "SFT rows only; refused under PP, torch_compile, auto_find_batch_size, RL rollouts, multimodal rows, "
-            "activation offload, an explicit every_n_layers, model-level checkpointing or gradient_checkpointing "
-            "off. "
+            "help": "auto: measure one fully checkpointed step, then checkpoint each text decoder layer fully, keep "
+            "its dense matmul outputs, or not at all, as much as the predicted peak fits the device memory budget, "
+            "one plan for every rank; a relaunch into the same output_dir after an unfinished run plans in less "
+            "budget and holds less. SFT rows, packed or bounded by max_length, on a GPU only; refused under PP, "
+            "torch_compile, auto_find_batch_size, RL rollouts, multimodal rows, activation offload, an explicit "
+            "every_n_layers, model-level checkpointing or gradient_checkpointing off. auto_if_eligible (the "
+            "default): auto where nothing refuses it, the configured checkpointing elsewhere. off: the configured "
+            "checkpointing. "
             "See agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback."
         },
     )

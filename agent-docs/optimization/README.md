@@ -32,7 +32,7 @@ Memory reduction, throughput, and hardware utilization during training. The [GPU
 - [Grouped GEMM](grouped-gemm.md): batched MoE expert matmul via `torch.nn.functional.grouped_mm`, default on SM90+. Home to the atomic-free permute and MoE throughput playbook.
 - [Liger kernels](liger-kernels.md): Triton kernels for a cross-entropy that keeps the logits, RMS normalization, SwiGLU and RoPE. On by default; set `use_liger_kernel: false` to disable.
 - [torch.compile](torch-compile.md): Inductor compilation of the spans between MoE/attention graph breaks (`torch_compile: true`), at most 1% on EP MoE and slower in `reduce-overhead` mode.
-- [Checkpointing plan](../training-methods/callbacks.md#gradientcheckpointingplancallback): `gradient_checkpointing_plan: auto` measures one fully checkpointed step and checkpoints only the decoder layers the memory budget needs (opt-in, packed SFT rows).
+- [Checkpointing plan](../training-methods/callbacks.md#gradientcheckpointingplancallback): measures one fully checkpointed step and checkpoints each decoder layer fully, keeping its matmul outputs, or not at all, as the memory budget allows (on by default for packed SFT rows on a GPU; `gradient_checkpointing_plan: off` keeps the configured checkpointing).
 - [Muon optimizer](muon-optimizer.md): Newton-Schulz orthogonalization for matrix parameters, with fused Triton momentum and update kernels. Set `optim: muon`.
 - [NUMA binding](throughput-benchmarks.md#numa-binding): `torchrun --numa-binding node` runs each rank on its GPU's NUMA node, which helps overhead-bound rows (TP, small-batch EP) on a multi-socket host. `torchrun` launches only.
 

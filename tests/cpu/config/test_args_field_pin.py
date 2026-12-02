@@ -41,7 +41,7 @@ _EXPECTED = {
         "chat_template": "None",
         "dataset": "'/path/to/dataset'",
         "dataset_ratio": "None",
-        "gradient_checkpointing_plan": "'off'",
+        "gradient_checkpointing_plan": "'auto_if_eligible'",
         "enable_efficiency_metrics": "False",
         "enable_moe_metrics": "True",
         "enable_torch_profiler": "False",
