@@ -42,8 +42,9 @@ logger = logging.getLogger(__name__)
 
 # Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
 _scratch_cache_dir: str | None = None
-# The callables that running multi-worker maps lend to the workers this process forks, by cache name.
-_lent_map_callables: dict[str, Callable] = {}
+# The callables that running multi-worker maps lend to the workers this process forks, by cache name, each beside the
+# bytes its own map's tasks carry.
+_lent_map_callables: dict[str, tuple[bytes, Callable]] = {}
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
@@ -155,9 +156,12 @@ def _pickle_map_callable(fn: Callable) -> bytes:
 
 def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
     """The bare callable a :class:`_PickledOnceCallable` pickled: in a worker forked while a map lends its callable
-    under ``cache_key``, that callable; else ``payload``'s."""
+    under ``cache_key``, that callable for a task carrying the bytes the lender pickled; else ``payload``'s. Matched on
+    the bytes, not the name alone, which two maps can share."""
     lent = _lent_map_callables.get(cache_key)
-    return lent if lent is not None else ForkingPickler.loads(payload)
+    if lent is not None and lent[0] == payload:
+        return lent[1]
+    return ForkingPickler.loads(payload)
 
 
 class _PickledOnceCallable:
@@ -175,25 +179,29 @@ class _PickledOnceCallable:
         return self._fn(*args, **kwargs)
 
     def __reduce__(self):
+        return _load_map_callable, (self._pickled(), self._cache_key)
+
+    @contextlib.contextmanager
+    def lent_to_forked_workers(self):
+        """For its block, a worker forked from this process takes this callable for this map's tasks instead of
+        unpickling it, unless a map running alongside already lends one under the same cache name."""
+        if self._cache_key in _lent_map_callables:
+            yield
+            return
+        # Pickled before the pool forks, so a worker holds the bytes this map's tasks carry.
+        _lent_map_callables[self._cache_key] = (self._pickled(), self._fn)
+        try:
+            yield
+        finally:
+            del _lent_map_callables[self._cache_key]
+
+    def _pickled(self) -> bytes:
         if self._payload is None:
             # dill and the C pickler rebuild some callables differently (an ndarray subclass's attributes, a class
             # defined in __main__): only a callable whose state survives a fork, which a lending map holds, takes the
             # faster C pickler; any other keeps the bytes of the pickler the pool's task queue uses.
             self._payload = _pickle_map_callable(self._fn) if self._lendable else bytes(ForkingPickler.dumps(self._fn))
-        return _load_map_callable, (self._payload, self._cache_key)
-
-    @contextlib.contextmanager
-    def lent_to_forked_workers(self):
-        """For its block, a worker forked from this process takes this callable instead of unpickling it, unless a
-        map running alongside already lends one under the same cache name."""
-        if self._cache_key in _lent_map_callables:
-            yield
-            return
-        _lent_map_callables[self._cache_key] = self._fn
-        try:
-            yield
-        finally:
-            del _lent_map_callables[self._cache_key]
+        return self._payload
 
 
 def _remove_columns_by_split(

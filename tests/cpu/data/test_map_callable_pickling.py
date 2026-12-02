@@ -87,17 +87,18 @@ def _locked_double(x, lock):
 
 
 class _UnpickledMark:
-    """Its unpickled copies say so."""
+    """Its unpickled copies say so, and keep its tag."""
 
-    def __init__(self, unpickled: bool = False):
+    def __init__(self, unpickled: bool = False, tag: str = ""):
         self.unpickled = unpickled
+        self.tag = tag
 
     def __reduce__(self):
-        return _UnpickledMark, (True,)
+        return _UnpickledMark, (True, self.tag)
 
 
 def _marked(row, state):
-    return {"unpickled": state.unpickled}
+    return {"unpickled": state.unpickled, "tag": state.tag}
 
 
 def _failing(row):
@@ -181,13 +182,38 @@ def test_a_failing_lent_map_withdraws_its_callable(monkeypatch, tmp_path):
 
 
 def test_a_map_alongside_under_a_lent_cache_name_leaves_the_lender_in_place():
-    first = coordination._PickledOnceCallable(_marked, {"state": _UnpickledMark()}, "one cache name")
-    second = coordination._PickledOnceCallable(_marked, {"state": _UnpickledMark(True)}, "one cache name")
+    """Each map's tasks load its own callable: the lender's the lent one, the other's its unpickled copy."""
+    first, second = (
+        coordination._PickledOnceCallable(_marked, {"state": _UnpickledMark(tag=tag)}, "one cache name", lendable=True)
+        for tag in ("first", "second")
+    )
     with first.lent_to_forked_workers():
         with second.lent_to_forked_workers():
-            assert coordination._lent_map_callables["one cache name"] is first._fn
-        assert coordination._lent_map_callables["one cache name"] is first._fn
+            assert pickle.loads(pickle.dumps(first)) is first._fn
+            assert pickle.loads(pickle.dumps(second))({"x": 0}) == {"unpickled": True, "tag": "second"}
+        assert pickle.loads(pickle.dumps(first)) is first._fn
     assert not coordination._lent_map_callables
+
+
+@pytest.mark.parametrize("lend", [False, True], ids=["unpickled", "lent"])
+def test_a_map_under_a_cache_name_another_map_lends_runs_its_own_callable(monkeypatch, lend):
+    """Two maps under one cache name, as a collision of names gives it: while one lends, the other's workers return
+    the other's values, whether or not it lends too."""
+    monkeypatch.setattr(coordination, "map_cache_file_name", lambda *args, **kwargs: "one-cache-name.arrow")
+    lender = coordination._PickledOnceCallable(
+        _marked, {"state": _UnpickledMark(tag="lender")}, "one-cache-name.arrow", lendable=True
+    )
+    with lender.lent_to_forked_workers():
+        mapped = coordinated_map(
+            _ROWS,
+            _marked,
+            desc="marked",
+            num_proc=_WORKERS,
+            fn_kwargs={"state": _UnpickledMark(tag="own")},
+            lend_to_forked_workers=lend,
+        )
+    assert mapped["tag"] == ["own"] * len(_ROWS)
+    assert mapped["unpickled"] == [True] * len(_ROWS)
 
 
 def test_every_split_of_a_dataset_dict_shares_the_one_pickle():
