@@ -1,9 +1,9 @@
 #!/usr/bin/env python
-"""The batched text bake against the per-row rule it replaced, written out here: a non-string or empty text yields no
-row; any other text gets ``tokenizer(text, add_special_tokens=False, truncation=False)`` alone, cut to leave the EOS
-its slot unless packed, then the EOS, and no row when that leaves no id. Rows, order and column types match at one and
-several map workers, and through packing across its 1,000-row batches."""
+"""The batched text bake against the per-row map and filter it replaces, run from their own code
+(``build_text_row_processor``, ``is_valid_example``). Rows, order and column types match at one and several map
+workers, and through packing across its 1,000-row batches."""
 
+import contextlib
 import functools
 import logging
 import pickle
@@ -12,8 +12,10 @@ import pytest
 from datasets import Dataset, Features, LargeList, List, Value
 from transformers import PreTrainedTokenizerFast
 
+import halo.data.pipeline.coordinated_map as coordination
 from halo.data.pipeline import text_rows
 from halo.data.pipeline.coordinated_map import coordinated_pack
+from halo.data.pipeline.rejected_rows import is_valid_example
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.model_loading.tokenizer_backend import encode_texts
@@ -68,16 +70,10 @@ def _texts() -> list[str | None]:
 
 
 def _per_row_rows(tokenizer, texts, max_length: int, append_eos: bool, packed: bool) -> list[list[int]]:
-    eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
-    rows = []
-    for text in texts:
-        if not isinstance(text, str) or not text:
-            continue
-        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        row = (ids if packed else ids[: max_length - len(eos)]) + eos
-        if row:
-            rows.append(row)
-    return rows
+    """The ids of the rows the per-row map writes and its filter keeps, in one process."""
+    process_row = text_rows.build_text_row_processor(tokenizer, max_length, append_eos=append_eos, truncate=not packed)
+    rows = (process_row({"text": text}) for text in texts)
+    return [row["input_ids"] for row in rows if is_valid_example(row)]
 
 
 _CASES = {
@@ -173,18 +169,9 @@ _SHADOWING_COLUMNS = {
 
 
 def _per_row_bake(source: Dataset, tokenizer, max_length: int) -> Dataset:
-    """datasets' own per-row map and filter over the per-row rule, so its writer types the output."""
-
-    def process_row(row):
-        text = row["text"]
-        if not isinstance(text, str) or not text:
-            return {"input_ids": [0], "attention_mask": [0]}
-        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"][: max_length - 1]
-        ids = ids + [tokenizer.eos_token_id]
-        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
-
-    rows = source.map(process_row, remove_columns=source.column_names)
-    return rows.filter(lambda row: any(row["attention_mask"]))
+    """datasets' own map and filter over the per-row processor and its filter, so its writer types the output."""
+    process_row = text_rows.build_text_row_processor(tokenizer, max_length)
+    return source.map(process_row, remove_columns=source.column_names).filter(is_valid_example)
 
 
 @pytest.mark.parametrize(("column", "values", "feature"), _SHADOWING_COLUMNS.values(), ids=_SHADOWING_COLUMNS.keys())
@@ -291,6 +278,27 @@ def test_workers_of_a_tokenizer_rebuilt_on_unpickling_encode_with_the_rebuilt_on
 
     assert list(tokenized["input_ids"]) == _per_row_rows(unpickled, texts, 8, True, False)
     assert "per row: _RebuiltOnUnpickle is not a stock fast tokenizer" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("build_tokenizer", "lends"), [(_word_level_tokenizer, True), (_ScalarTokenizer, False)], ids=["batch", "per-row"]
+)
+def test_a_multi_worker_text_bake_lends_its_callable_to_its_workers_only_from_the_batch_map(
+    monkeypatch, build_tokenizer, lends
+):
+    lent = []
+    lent_to_forked_workers = coordination._PickledOnceCallable.lent_to_forked_workers
+
+    @contextlib.contextmanager
+    def recording(self):
+        lent.append(self._cache_key)
+        with lent_to_forked_workers(self):
+            yield
+
+    monkeypatch.setattr(coordination._PickledOnceCallable, "lent_to_forked_workers", recording)
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=8, num_proc=2)
+    tokenize_dataset(Dataset.from_dict({"text": _texts()}), build_tokenizer(), config)
+    assert len(lent) == lends
 
 
 def test_a_text_bake_without_its_text_field_names_the_field():

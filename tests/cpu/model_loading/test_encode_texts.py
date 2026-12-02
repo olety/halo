@@ -66,6 +66,46 @@ def test_a_tokenizer_overriding_its_call_gets_it_once_per_text(tokenizer):
     assert [ids[0] for ids in encode_texts(tokenizer, ["a b", "c"])] == [7, 7]
 
 
+class _RecordingBackend:
+    """Forwards to a Rust backend and records each encode method read off it."""
+
+    def __init__(self, backend):
+        object.__setattr__(self, "_backend", backend)
+        object.__setattr__(self, "encodes", [])
+
+    def __getattr__(self, name):
+        if name.startswith("encode"):
+            self.encodes.append(name)
+        return getattr(self._backend, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._backend, name, value)
+
+
+def test_a_stock_fast_tokenizer_encodes_a_batch_in_one_backend_call_without_offsets():
+    """``encode_batch_fast`` leaves out the character offsets that the call's ``encode_batch`` computes."""
+    tokenizer = build_word_level_tokenizer(["a", "b"])
+    texts = ["a b", "b", "a a"]
+    expected = _called(tokenizer, texts)
+    tokenizer._tokenizer = _RecordingBackend(tokenizer.backend_tokenizer)
+    assert is_stock_fast_tokenizer(tokenizer)
+    assert encode_texts(tokenizer, texts) == expected
+    assert tokenizer.backend_tokenizer.encodes == ["encode_batch_fast"]
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_an_added_special_token_splits_as_the_call_splits_it_without_a_hub_tokenizer(split):
+    """The backend starts set the other way, as a call with the other setting leaves it."""
+    tokenizer = build_word_level_tokenizer(["a", "b"], special_tokens=["<s1>"])
+    tokenizer.split_special_tokens = split
+    tokenizer.backend_tokenizer.encode_special_tokens = not split
+    texts = ["a <s1> b", "<s1>"]
+    batched = encode_texts(tokenizer, texts)
+    assert batched == _called(tokenizer, texts)
+    assert (tokenizer.convert_tokens_to_ids("<s1>") in batched[0]) is not split
+    assert batched[0][0::2] == [2, 3]
+
+
 def test_an_in_memory_fast_tokenizer_encodes_a_batch_with_the_ids_of_its_call_whatever_its_backend_settings():
     """Needs no cached hub tokenizer."""
     tokenizer = build_word_level_tokenizer(["a", "b", "c"])
