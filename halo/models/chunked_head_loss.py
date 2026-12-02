@@ -18,11 +18,11 @@ from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 
 
 def _chunk_loss(head: nn.Module, transform: HeadTransform, hidden: torch.Tensor, targets: torch.Tensor):
-    """The chunk's fp32 cross-entropy sum under the model's own head path, and how many of its targets the argmax
-    hits."""
+    """The chunk's fp32 cross-entropy sum under the model's own head path, and how many of its supervised targets the
+    argmax hits."""
     logits = transform.project(head, hidden)
     with torch.no_grad():
-        correct = (logits.argmax(dim=-1) == targets).sum()
+        correct = ((logits.argmax(dim=-1) == targets) & (targets != LABEL_IGNORE_INDEX)).sum()
     return cross_entropy_sum(logits, targets), correct
 
 
@@ -43,8 +43,9 @@ def _chunked_cross_entropy(
 
 def _chunked_loss_forward(model: nn.Module, forward: Callable, transform: HeadTransform, *args, labels=None, **kwargs):
     """A training forward with labels runs the model's own forward for its backbone with ``labels=None`` and one
-    position of logits, then scores the supervised positions' loss as ``ForCausalLMLoss`` does (a sum over
-    ``num_items_in_batch`` when given, else the mean) and their token accuracy. Any other call is the model's own."""
+    position of logits, then scores every position's next-token loss as ``ForCausalLMLoss`` does (unsupervised targets
+    ignored; a sum over ``num_items_in_batch`` when given, else the mean) and the token accuracy, reading nothing back
+    to the host. Any other call is the model's own."""
     if labels is None or not model.training or args or kwargs.get("return_dict") is False:
         return forward(*args, labels=labels, **kwargs)
     hidden_states = []
@@ -60,15 +61,14 @@ def _chunked_loss_forward(model: nn.Module, forward: Callable, transform: HeadTr
     shift_labels = kwargs.get("shift_labels")
     if shift_labels is None:
         shift_labels = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:]
-    targets = shift_labels.reshape(-1).to(hidden_states[-1].device)
-    supervised = (targets != LABEL_IGNORE_INDEX).nonzero().squeeze(-1)
-    hidden = hidden_states[-1].reshape(-1, hidden_states[-1].size(-1)).index_select(0, supervised)
-    targets = targets.index_select(0, supervised)
+    hidden = hidden_states[-1].reshape(-1, hidden_states[-1].size(-1))
+    targets = shift_labels.reshape(-1).to(hidden.device)
     loss_sum, correct = _chunked_cross_entropy(model.get_output_embeddings(), transform, hidden, targets)
+    supervised = (targets != LABEL_IGNORE_INDEX).sum()
     num_items = kwargs.get("num_items_in_batch")
-    outputs["loss"] = loss_sum / (num_items if num_items is not None else targets.numel())
+    outputs["loss"] = loss_sum / (supervised if num_items is None else num_items)
     outputs["logits"] = None
-    outputs.token_accuracy = correct / max(targets.numel(), 1)
+    outputs.token_accuracy = correct / supervised.clamp(min=1)
     return outputs
 
 

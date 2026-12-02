@@ -550,11 +550,11 @@ these declares `RECORDS_LOSS_METRICS = False` and skips the flush (self-distilla
 
 With Liger off, an SFT run on a GPU with no CP, TP, PP or MTP head scores its training loss through
 `install_chunked_head_loss` (`halo/models/chunked_head_loss.py`): the model's own forward runs its backbone and one
-position of logits, and the supervised positions' last hidden states go through the head and its declared transform in
-checkpointed row chunks, so no `[tokens, vocab]` logits plane exists (Muse Glimmer's 202,048-token head held five such
-bf16 planes and an fp32 copy). The loss is `ForCausalLMLoss`'s sum over `num_items_in_batch`; the recorder logs the
-forward's token accuracy, and no entropy. A model whose forward adds a router aux loss, and every evaluation or
-generation forward, keep the model's own forward.
+position of logits, and its last hidden states go through the head and its declared transform in checkpointed row
+chunks, so no `[tokens, vocab]` logits plane exists (Muse Glimmer's 202,048-token head held five such bf16 planes and an
+fp32 copy). The loss is `ForCausalLMLoss`'s sum over `num_items_in_batch`; the recorder logs the forward's token
+accuracy, and no entropy. A model whose forward adds a router aux loss, and every evaluation or generation forward, keep
+the model's own forward.
 
 ## Trainer-specific notes
 
