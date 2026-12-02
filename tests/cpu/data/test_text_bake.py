@@ -14,6 +14,7 @@ from halo.data.pipeline import text_rows
 from halo.data.pipeline.coordinated_map import coordinated_pack
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
+from halo.model_loading.tokenizer_backend import encode_texts
 from tests.common.tokenizers import build_word_level_tokenizer
 
 _WORDS = [f"w{i}" for i in range(50)]
@@ -125,6 +126,23 @@ def test_a_batch_splits_into_runs_within_the_character_budget_and_a_longer_text_
     assert list(text_rows._character_bounded_chunks([], 5)) == []
 
 
+def test_the_text_map_encodes_each_run_within_the_budget_in_one_call_and_no_text_in_none(monkeypatch):
+    calls = []
+
+    def recording_encode(tokenizer, texts):
+        calls.append(list(texts))
+        return encode_texts(tokenizer, texts)
+
+    monkeypatch.setattr(text_rows, "encode_texts", recording_encode)
+    monkeypatch.setattr(text_rows, "_ENCODE_CHARACTER_BUDGET", 5)
+    process = text_rows.build_text_batch_processor(_word_level_tokenizer(), max_length=8)
+    rows = process({"text": ["w1 w2", "w3", "", None, "w4 w5 w6"]})
+    assert calls == [["w1 w2"], ["w3"], ["w4 w5 w6"]]
+    assert rows.column("input_ids").to_pylist() == [[3, 4, 1], [5, 1], [6, 7, 8, 1]]
+    process({"text": ["", None]})
+    assert len(calls) == 3
+
+
 @pytest.mark.parametrize("num_proc", [1, 3])
 def test_a_bake_encoding_in_chunks_writes_the_per_row_rows_and_reports_the_rest(caplog, monkeypatch, num_proc):
     """Every kit batch is over the character budget; here every batch is, and some texts alone are."""
@@ -184,14 +202,60 @@ def test_a_source_column_named_like_an_output_column_types_it_as_the_per_row_map
     assert f"per row: its source columns ['{column}']" in caplog.text
 
 
-def test_a_bake_through_a_tokenizer_that_is_not_stock_fast_says_it_calls_it_per_text(caplog):
+class _ListReusingTokenizer(_ScalarTokenizer):
+    """Hands back one list it refills on every call."""
+
+    def __init__(self):
+        self._ids = []
+
+    def __call__(self, text, add_special_tokens=True, truncation=False, **kwargs):
+        self._ids[:] = [2 + len(text)]
+        return {"input_ids": self._ids, "attention_mask": [1]}
+
+
+class _WideIdTokenizer(_ScalarTokenizer):
+    """Ids past the int32 range, for which the per-row writer falls back to int64."""
+
+    def __call__(self, text, add_special_tokens=True, truncation=False, **kwargs):
+        ids = [2**31] * len(text.split())
+        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+
+# A source or tokenizer the batch map does not take, per case: the source and the tokenizer's builder.
+_PER_ROW_CASES = {
+    "tokenizer-reusing-its-list": (lambda: Dataset.from_dict({"text": ["aa", "", "bbbb"]}), _ListReusingTokenizer),
+    "ids-past-int32": (lambda: Dataset.from_dict({"text": ["w1 w2", "", "w3"]}), _WideIdTokenizer),
+    "numpy-formatted-source": (
+        lambda: Dataset.from_dict({"text": ["w1 w2", "", "w3"]}).with_format("numpy"),
+        _word_level_tokenizer,
+    ),
+}
+
+
+@pytest.mark.parametrize(("build_source", "build_tokenizer"), _PER_ROW_CASES.values(), ids=_PER_ROW_CASES.keys())
+def test_a_source_or_tokenizer_the_batch_map_does_not_take_gets_the_per_row_rows(
+    caplog, build_source, build_tokenizer
+):
+    """The batch map encodes through the Rust backend into fixed column types: a custom tokenizer, whose ids or
+    returned lists it cannot vouch for, and a formatted source keep datasets' per-row map and writer."""
+    caplog.set_level(logging.INFO, logger="halo.data.preprocessed.tokenization")
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=8, num_proc=1)
+    tokenized = tokenize_dataset(build_source(), build_tokenizer(), config)
+
+    expected = _per_row_bake(build_source(), build_tokenizer(), config.max_length)
+    assert tokenized.features == expected.features
+    assert tokenized.with_format("arrow")[:] == expected.with_format("arrow")[:]
+    assert "Tokenizing train per row: " in caplog.text
+
+
+def test_a_bake_through_a_tokenizer_that_is_not_stock_fast_says_it_maps_per_row(caplog):
     caplog.set_level(logging.INFO, logger="halo.data.preprocessed.tokenization")
     config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=8)
     tokenize_dataset(Dataset.from_dict({"text": ["w1 w2"]}), _ScalarTokenizer(), config)
-    assert "with one _ScalarTokenizer call per text" in caplog.text
+    assert "per row: _ScalarTokenizer is not a stock fast tokenizer" in caplog.text
     caplog.clear()
     tokenize_dataset(Dataset.from_dict({"text": ["w1 w2"]}), _word_level_tokenizer(), config)
-    assert "call per text" not in caplog.text
+    assert "per row" not in caplog.text
 
 
 def test_a_text_bake_without_its_text_field_names_the_field():

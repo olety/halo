@@ -233,6 +233,22 @@ def _bake_labels(
     )
 
 
+def _per_row_text_reason(dataset: Dataset, tokenizer: PreTrainedTokenizer) -> str | None:
+    """Why a raw-text source keeps the per-row map and its filter, or None for the batch map. The batch encodes through
+    the Rust backend and writes fixed column types, which hold only for a plain source and a stock fast tokenizer."""
+    # The per-row writer tries the type of a source column named like an output column, though the map removes it.
+    shadowed = sorted(set(dataset.column_names) & TEXT_ROW_VALUE_TYPES.keys())
+    if shadowed:
+        return f"its source columns {shadowed} share the output's names"
+    if not is_stock_fast_tokenizer(tokenizer):
+        return f"{type(tokenizer).__name__} is not a stock fast tokenizer"
+    if dataset.format["type"] is not None:
+        return f"its rows are formatted as {dataset.format['type']}"
+    if dataset.list_indexes():
+        return "it has an index attached"
+    return None
+
+
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -250,14 +266,10 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
-    # The per-row writer tries the type of a source column named like an output column, though the map removes it, and
-    # keeps it where its first rows cast: such a source keeps the per-row map.
-    shadowed = sorted(set(dataset.column_names) & TEXT_ROW_VALUE_TYPES.keys()) if config.mode == "text" else []
-    if shadowed:
-        logger.info(f"Tokenizing {split_name} per row: its source columns {shadowed} share the output's names.")
-    batched = config.mode == "text" and not shadowed
-    if batched and not is_stock_fast_tokenizer(tokenizer):
-        logger.info(f"Tokenizing {split_name} with one {type(tokenizer).__name__} call per text.")
+    per_row_reason = _per_row_text_reason(dataset, tokenizer) if config.mode == "text" else None
+    if per_row_reason:
+        logger.info(f"Tokenizing {split_name} per row: {per_row_reason}.")
+    batched = config.mode == "text" and per_row_reason is None
     # A text batch emits no row it rejects; its fixed column types keep a worker whose rows all drop typed.
     text_map = {"batched": True, "features": text_row_features(TEXT_ROW_VALUE_TYPES)} if batched else {}
     tokenized = coordinated_map(

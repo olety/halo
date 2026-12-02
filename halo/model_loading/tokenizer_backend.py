@@ -150,7 +150,10 @@ def install_processor_backend(processor: Any, backend: str) -> Any:
 # The steps of transformers' own encode of a text with a fast tokenizer, at the classes that define them: a subclass
 # that overrides one may change ids, so it encodes through its call.
 _FAST_ENCODE_STEPS = (
-    (PreTrainedTokenizerBase, ("__call__", "_get_padding_truncation_strategies")),
+    (
+        PreTrainedTokenizerBase,
+        ("__call__", "_get_padding_truncation_strategies", "_eventual_warn_about_too_long_sequence"),
+    ),
     (
         PreTrainedTokenizerFast,
         ("_encode_plus", "set_truncation_and_padding", "_convert_encoding", "backend_tokenizer"),
@@ -159,13 +162,14 @@ _FAST_ENCODE_STEPS = (
 
 
 def is_stock_fast_tokenizer(tokenizer: PreTrainedTokenizer) -> bool:
-    """A fast tokenizer whose call takes transformers' own steps to its Rust backend; not a subclass that overrides a
-    step or switches an input mode, a slow or custom tokenizer, or the gigatoken proxy."""
+    """A fast tokenizer whose call takes transformers' own steps to its Rust backend; not a subclass or an instance that
+    overrides a step or switches an input mode, a slow or custom tokenizer, or the gigatoken proxy."""
     # type(), not isinstance(): the proxy spoofs __class__ to the wrapped type.
     kind = type(tokenizer)
-    if not issubclass(kind, PreTrainedTokenizerFast) or hasattr(kind, "_switch_to_input_mode"):
+    if not issubclass(kind, PreTrainedTokenizerFast) or hasattr(tokenizer, "_switch_to_input_mode"):
         return False
-    return all(getattr(kind, step) is getattr(owner, step) for owner, steps in _FAST_ENCODE_STEPS for step in steps)
+    steps = [(owner, step) for owner, names in _FAST_ENCODE_STEPS for step in names]
+    return all(getattr(kind, step) is getattr(owner, step) and step not in vars(tokenizer) for owner, step in steps)
 
 
 def _untruncated_backend(tokenizer: PreTrainedTokenizerFast) -> Tokenizer:
@@ -181,12 +185,15 @@ def _untruncated_backend(tokenizer: PreTrainedTokenizerFast) -> Tokenizer:
 
 def encode_texts(tokenizer: PreTrainedTokenizer, texts: list[str]) -> list[list[int]]:
     """Each text's ids as ``tokenizer(text, add_special_tokens=False, truncation=False)`` gives them; no tokenizer call
-    for no text. A stock fast tokenizer encodes all the texts in one ``encode_batch_fast`` of its Rust backend, which
-    skips the character offsets that call computes and drops. Any other tokenizer gets the call once per text: on a
-    list it may take another path (a custom ``__call__``, gigatoken's parallel splitter)."""
+    for no text. A stock fast tokenizer encodes all the texts in one batch call of its Rust backend, without the
+    per-text work of that call, and warns of a text over ``model_max_length`` as the call does. Any other tokenizer gets
+    the call once per text: on a list it may take another path (a custom ``__call__``, gigatoken's parallel splitter);
+    each result is copied, as a call may hand back a list it reuses."""
     if not texts:
         return []
     if not is_stock_fast_tokenizer(tokenizer):
-        return [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
+        return [list(tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]) for text in texts]
     batch = _untruncated_backend(tokenizer).encode_batch_fast(texts, add_special_tokens=False)
-    return [encoding.ids for encoding in batch]
+    ids = [encoding.ids for encoding in batch]
+    tokenizer._eventual_warn_about_too_long_sequence(max(ids, key=len), None, True)
+    return ids

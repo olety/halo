@@ -78,13 +78,16 @@ truncates each document to `--max_length` (reserving the last slot for the appen
 `--pack_sequences` is set.
 
 `--mode text` maps batches of documents and leaves out an empty document in the same pass, so no filter pass follows
-it. Each document gets the ids of `tokenizer(text, add_special_tokens=False)` on it alone (`encode_texts`,
-`halo/model_loading/tokenizer_backend.py`). A stock fast tokenizer encodes a batch in one call of its Rust backend's
-`encode_batch_fast`, which skips the character offsets the transformers call computes; a class that overrides a step
-of that call, a slow or custom tokenizer and the gigatoken proxy get the call once per document, logged at INFO. The
-baked lists are `int32` ids and an `int8` mask, the types datasets infers for these names. A source with a column
-named `input_ids` or `attention_mask` keeps the per-row map and its filter, logged at INFO: the per-row writer tries
-that column's type for the output column of the same name.
+it. Each document gets the ids of `tokenizer(text, add_special_tokens=False, truncation=False)` on it alone
+(`encode_texts`, `halo/model_loading/tokenizer_backend.py`): a stock fast tokenizer encodes each run of documents of
+at most 2^20 characters in one `encode_batch_fast` call of its Rust backend, in place of one transformers call per
+document, and gives the call's warning for a document over `model_max_length`. At `--num_proc 1` that call runs on the
+tokenizers library's thread pool unless `TOKENIZERS_PARALLELISM=false`. The batch map writes `int32` ids and an
+`int8` mask, the types datasets infers for these names. Where the batch map cannot vouch for the per-row map's output,
+the source keeps the per-row map and its filter, logged at INFO with the reason: a tokenizer that is not stock fast (a
+class or instance that overrides a step of the call, a slow or custom tokenizer, the gigatoken proxy), a source with
+a column named `input_ids` or `attention_mask` (the per-row writer tries that column's type for the output column of
+the same name), and a formatted or indexed source.
 
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered
@@ -284,7 +287,7 @@ A map's callable is pickled once per map, not per worker task (`_PickledOnceCall
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
 rows and 50 s as packed text. The callable goes through the C pickler, with the pool pickler's protocol and registered
 reducers, about ten times faster than dill on a tokenizer's vocabulary; what the C pickler refuses, a closure or a
-lambda, goes through dill.
+lambda, goes through dill, logged at INFO with the callable's name.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
 packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no

@@ -77,6 +77,7 @@ def test_an_in_memory_fast_tokenizer_encodes_a_batch_with_the_ids_of_its_call_wh
     "step",
     [
         "_get_padding_truncation_strategies",
+        "_eventual_warn_about_too_long_sequence",
         "_encode_plus",
         "set_truncation_and_padding",
         "_convert_encoding",
@@ -90,6 +91,38 @@ def test_a_fast_tokenizer_overriding_an_encode_step_encodes_through_its_call(ste
     assert is_stock_fast_tokenizer(tokenizer)
     tokenizer.__class__ = type("SteppedTokenizer", (type(tokenizer),), {step: lambda self, *args, **kwargs: None})
     assert not is_stock_fast_tokenizer(tokenizer)
+
+
+def test_an_encode_step_set_on_the_instance_keeps_the_call():
+    tokenizer = build_word_level_tokenizer(["a"])
+    original = tokenizer._encode_plus
+    tokenizer._encode_plus = lambda *args, **kwargs: original(*args, **kwargs)
+    assert not is_stock_fast_tokenizer(tokenizer)
+
+
+def test_a_text_over_the_model_length_warns_as_the_call_warns():
+    """transformers warns once per tokenizer and records it in ``deprecation_warnings``."""
+    warned = "sequence-length-is-longer-than-the-specified-maximum"
+    called, batched = build_word_level_tokenizer(["a"]), build_word_level_tokenizer(["a"])
+    for tokenizer in (called, batched):
+        tokenizer.model_max_length = 2
+    encode_texts(batched, ["a", "a a"])
+    assert not batched.deprecation_warnings.get(warned)
+    _called(called, ["a a a"])
+    encode_texts(batched, ["a", "a a a", "a"])
+    assert batched.deprecation_warnings.get(warned) is called.deprecation_warnings.get(warned) is True
+
+
+def test_a_custom_tokenizer_reusing_its_returned_list_gets_each_text_its_own_ids():
+    class ListReusingTokenizer:
+        def __init__(self):
+            self.ids = []
+
+        def __call__(self, text, add_special_tokens=True, truncation=False):
+            self.ids[:] = [len(text)]
+            return {"input_ids": self.ids}
+
+    assert encode_texts(ListReusingTokenizer(), ["ab", "cdef"]) == [[2], [4]]
 
 
 def test_a_custom_tokenizer_gets_one_call_per_text_and_none_for_no_text():
