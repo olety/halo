@@ -242,9 +242,10 @@ def configure_balancing_and_build_callbacks(
     )
     # The default reaches only a checkpointed run whose rows are packed or bounded by max_length; every other run
     # trains as under off and runs no plan code.
-    plans_by_default = training_config.gradient_checkpointing and (packed_rows or sized_rows)
     if args.gradient_checkpointing_plan == "auto" or (
-        args.gradient_checkpointing_plan == "auto_if_eligible" and plans_by_default
+        args.gradient_checkpointing_plan == "auto_if_eligible"
+        and (packed_rows or sized_rows)
+        and training_config.gradient_checkpointing
     ):
         plan_callback = build_gradient_checkpointing_plan_callback(
             training_config,
