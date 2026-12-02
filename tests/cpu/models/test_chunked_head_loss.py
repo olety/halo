@@ -1,6 +1,6 @@
-"""``install_chunked_head_loss``: a training forward with labels scores its loss over the head's logits in row chunks,
-equal to the model's own loss, gradients and token accuracy, with no logits plane; every other call is the model's
-own, and a model whose forward adds a router aux loss keeps its forward."""
+"""``install_chunked_head_loss``: a labelled training forward scores its loss over the head's logits in row chunks,
+equal to the model's own loss, gradients and token accuracy, and never projects more rows than a chunk; every other
+call is the model's own, and a model outside the audited plain-loss types keeps its forward."""
 
 import pytest
 import torch
@@ -8,15 +8,20 @@ from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
 from halo.kernels import logprobs
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.models import chunked_head_loss
 from halo.models.chunked_head_loss import install_chunked_head_loss
 from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MUSE_GLIMMER_FAMILY, tiny_family_model
 
 FAMILIES = {"qwen3": TINY_DENSE_FAMILY, "muse_glimmer": TINY_MUSE_GLIMMER_FAMILY}
+CHUNK_ROWS = 5
 
 
 def _model(family: str):
+    """A LoRA run's shape: the head is frozen, as the chunks require."""
     torch.manual_seed(0)
-    return tiny_family_model(FAMILIES[family]).train()
+    model = tiny_family_model(FAMILIES[family]).train()
+    model.get_output_embeddings().requires_grad_(False)
+    return model
 
 
 def _batch(model, rows: int = 2, length: int = 24):
@@ -28,41 +33,63 @@ def _batch(model, rows: int = 2, length: int = 24):
     return ids, labels, supervised
 
 
-def _loss_and_grads(model, ids, labels, supervised):
+def _loss_and_grads(model, ids, labels, num_items):
     model.zero_grad(set_to_none=True)
-    outputs = model(input_ids=ids, labels=labels, num_items_in_batch=supervised, use_cache=False)
+    extra = {} if num_items is None else {"num_items_in_batch": num_items}
+    outputs = model(input_ids=ids, labels=labels, use_cache=False, **extra)
     outputs.loss.backward()
     grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
     return outputs, grads
 
 
+@pytest.mark.parametrize("given_count", [True, False], ids=["sum-over-count", "mean"])
 @pytest.mark.parametrize("family", sorted(FAMILIES))
-def test_the_chunked_loss_is_the_models_own_loss_and_gradients(family, monkeypatch):
-    """Five rows per chunk, so the loss crosses several checkpointed chunks; the Glimmer composite scales and
-    softcaps its logits, which the chunks apply as its forward does."""
+def test_the_chunked_loss_is_the_models_own_loss_and_gradients(family, given_count, monkeypatch):
+    """Five rows per chunk, so the loss crosses several checkpointed chunks and no head call, forward or recompute,
+    projects more rows than one chunk; the Glimmer composite scales and softcaps its logits, which the chunks apply
+    as its forward does."""
     reference, chunked = _model(family), _model(family)
     ids, labels, supervised = _batch(reference)
-    expected, expected_grads = _loss_and_grads(reference, ids, labels, supervised)
-    monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", 5 * reference.config.get_text_config().vocab_size)
+    num_items = supervised if given_count else None
+    expected, expected_grads = _loss_and_grads(reference, ids, labels, num_items)
+    monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", CHUNK_ROWS * reference.config.get_text_config().vocab_size)
     assert install_chunked_head_loss(chunked)
-    outputs, grads = _loss_and_grads(chunked, ids, labels, supervised)
+    rows = []
+
+    def count_rows(_module, inputs, _output) -> None:
+        rows.append(inputs[0].shape[:-1].numel())
+
+    chunked.get_output_embeddings().register_forward_hook(count_rows)
+    outputs, grads = _loss_and_grads(chunked, ids, labels, num_items)
+    assert max(rows) <= CHUNK_ROWS and sum(rows) >= ids.numel()
     torch.testing.assert_close(outputs.loss, expected.loss, rtol=1e-5, atol=1e-6)
-    assert grads.keys() == expected_grads.keys()
+    assert grads and grads.keys() == expected_grads.keys()
     for name, grad in grads.items():
         torch.testing.assert_close(grad, expected_grads[name], rtol=1e-4, atol=1e-6, msg=name)
     assert outputs.logits is None
     targets = labels[:, 1:]
     hits = (expected.logits[:, :-1].argmax(dim=-1) == targets) & (targets != LABEL_IGNORE_INDEX)
     torch.testing.assert_close(outputs.token_accuracy, hits.sum() / supervised)
+    # A field, so Accelerate's rebuild from the output's items and torch's pytree rebuild keep it.
+    assert type(outputs)(dict(outputs.items())).token_accuracy is outputs.token_accuracy
+    assert torch.utils._pytree.tree_map(lambda tensor: tensor, outputs).token_accuracy is outputs.token_accuracy
 
 
 def test_every_other_call_is_the_models_own_forward():
     reference, chunked = _model("muse_glimmer"), _model("muse_glimmer")
-    assert install_chunked_head_loss(chunked)
+    assert install_chunked_head_loss(chunked) and install_chunked_head_loss(chunked)
+    assert getattr(chunked.forward.args[1], "func", None) is not chunked_head_loss._chunked_loss_forward
     ids, labels, _ = _batch(reference)
     with torch.no_grad():
         no_labels = reference(input_ids=ids, use_cache=False).logits
         assert torch.equal(chunked(input_ids=ids, use_cache=False).logits, no_labels)
+        assert torch.equal(chunked(ids, use_cache=False).logits, no_labels)
+        trained = reference(input_ids=ids, labels=labels, use_cache=False)
+        as_tuple = chunked(input_ids=ids, labels=labels, use_cache=False, return_dict=False)
+        assert torch.equal(as_tuple[0], trained.loss) and torch.equal(as_tuple[1], trained.logits)
+        chunked.get_output_embeddings().requires_grad_(True)
+        assert torch.equal(chunked(input_ids=ids, labels=labels, use_cache=False).logits, trained.logits)
+        chunked.get_output_embeddings().requires_grad_(False)
         reference.eval()
         chunked.eval()
         evaluated = reference(input_ids=ids, labels=labels, use_cache=False)
@@ -70,7 +97,7 @@ def test_every_other_call_is_the_models_own_forward():
     assert torch.equal(outputs.logits, evaluated.logits) and torch.equal(outputs.loss, evaluated.loss)
 
 
-def test_a_forward_adding_a_router_aux_loss_keeps_its_own_forward():
+def test_a_model_outside_the_plain_loss_types_or_with_its_own_loss_keeps_its_forward():
     torch.manual_seed(0)
     config = Qwen3MoeConfig(
         vocab_size=128,
@@ -83,13 +110,15 @@ def test_a_forward_adding_a_router_aux_loss_keeps_its_own_forward():
         head_dim=32,
         num_experts=4,
         num_experts_per_tok=2,
-        router_aux_loss_coef=0.01,
-        output_router_logits=True,
     )
-    model = Qwen3MoeForCausalLM(config)
-    forward = model.forward
-    assert not install_chunked_head_loss(model)
-    assert model.forward == forward
+    moe = Qwen3MoeForCausalLM(config)
+    forward = moe.forward
+    assert not install_chunked_head_loss(moe)
+    assert moe.forward == forward
+    dense = _model("qwen3")
+    dense.loss_function = lambda *args, **kwargs: None
+    assert not install_chunked_head_loss(dense)
+    assert getattr(dense.forward, "func", None) is not chunked_head_loss._chunked_loss_forward
 
 
 if __name__ == "__main__":

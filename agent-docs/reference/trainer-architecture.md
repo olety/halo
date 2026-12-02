@@ -548,13 +548,16 @@ world sum by the ranks sharing a batch (`non_dp_replication_factor`). A subclass
 these declares `RECORDS_LOSS_METRICS = False` and skips the flush (self-distillation, which stores its terms through
 `StoredMetricsMixin`).
 
-With Liger off, an SFT run on a GPU with no CP, TP, PP or MTP head scores its training loss through
-`install_chunked_head_loss` (`halo/models/chunked_head_loss.py`): the model's own forward runs its backbone and one
-position of logits, and its last hidden states go through the head and its declared transform in checkpointed row
-chunks, so no `[tokens, vocab]` logits plane exists (Muse Glimmer's 202,048-token head held five such bf16 planes and an
-fp32 copy). The loss is `ForCausalLMLoss`'s sum over `num_items_in_batch`; the recorder logs the forward's token
-accuracy, and no entropy. A model whose forward adds a router aux loss, and every evaluation or generation forward, keep
-the model's own forward.
+With Liger off, an SFT run on a GPU with no CP, TP, PP or MTP head installs `install_chunked_head_loss`
+(`halo/models/chunked_head_loss.py`) on a model whose type is in `PLAIN_CAUSAL_LOSS_MODEL_TYPES` (Muse Glimmer, Qwen3:
+types whose labelled forward is the head and the causal LM loss, nothing more) and whose `loss_function` is
+`ForCausalLMLoss`. A labelled training forward then runs the model's own forward for its backbone and one position of
+logits per row, and sends the last hidden states through the head and its declared transform in checkpointed chunks of
+`logit_chunk_rows` rows, so the vocabulary-sized work peaks at one chunk, not the micro-batch. The loss is
+`ForCausalLMLoss`'s: a sum over `num_items_in_batch` when given, else the mean over supervised targets. The recorder
+logs the forward's token accuracy and no entropy. A call takes the model's own forward, logits and all, when it is not
+training, has no labels, passes positional arguments, `ignore_index` or `shift_labels`, returns a tuple, or meets a head
+with a trainable parameter (a full fine-tune, an adapter on the head).
 
 ## Trainer-specific notes
 

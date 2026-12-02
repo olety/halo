@@ -1,20 +1,39 @@
-"""A causal LM's training loss scored over its head's logits in row chunks, so no ``[tokens, vocab]`` plane exists:
-the forward a no-Liger SFT run takes on a GPU (:func:`install_chunked_head_loss`)."""
+"""A causal LM's training loss scored over its head's logits in row chunks, so a labelled training forward never holds
+the ``[tokens, vocab]`` logits plane: the forward a no-Liger SFT run takes on a GPU (:func:`install_chunked_head_loss`),
+for the model types whose labelled forward adds nothing to the causal LM loss."""
 
 from __future__ import annotations
 
 import functools
 import inspect
 from collections.abc import Callable
+from dataclasses import field, make_dataclass
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.loss.loss_utils import ForCausalLMLoss
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, checkpointed_chunks, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform
 from halo.models.introspection.module_tree import hidden_state_backbone
-from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
+
+# The model types whose labelled forward, read in transformers 5.24.1, is the head and then ``loss_function(logits,
+# labels, ...)``, nothing more: no router aux loss, z-loss or other labelled term the chunks would leave out.
+PLAIN_CAUSAL_LOSS_MODEL_TYPES = frozenset({"muse_glimmer", "qwen3"})
+# Loss keywords whose contract the chunks do not implement; a call passing one takes the model's own forward.
+_NATIVE_LOSS_KWARGS = ("ignore_index", "shift_labels")
+
+
+@functools.cache
+def _with_token_accuracy(output_type: type) -> type:
+    """``output_type`` with a ``token_accuracy`` field, so Accelerate's and torch's rebuilds of the output keep it."""
+    return make_dataclass(
+        f"{output_type.__name__}WithTokenAccuracy",
+        [("token_accuracy", torch.Tensor | None, field(default=None))],
+        bases=(output_type,),
+        namespace={"__module__": __name__},
+    )
 
 
 def _chunk_loss(head: nn.Module, transform: HeadTransform, hidden: torch.Tensor, targets: torch.Tensor):
@@ -41,46 +60,70 @@ def _chunked_cross_entropy(
     return total, correct
 
 
+def _takes_native_forward(model: nn.Module, args: tuple, labels, kwargs: dict) -> bool:
+    """Every call but a labelled training forward by keyword that returns a dict, passes no loss keyword the chunks
+    leave out, and meets a head with no trainable parameter. A trainable head (a full fine-tune, an adapter on the
+    head) keeps the dense projection: its gradient summed over bf16 chunks, or a dropout drawn per chunk, would not be
+    the model's own."""
+    return_dict = kwargs.get("return_dict")
+    if return_dict is None:
+        return_dict = getattr(model.config, "return_dict", True)
+    return (
+        labels is None
+        or bool(args)
+        or not model.training
+        or not return_dict
+        or any(name in kwargs for name in _NATIVE_LOSS_KWARGS)
+        or any(parameter.requires_grad for parameter in model.get_output_embeddings().parameters())
+    )
+
+
 def _chunked_loss_forward(model: nn.Module, forward: Callable, transform: HeadTransform, *args, labels=None, **kwargs):
-    """A training forward with labels runs the model's own forward for its backbone with ``labels=None`` and one
-    position of logits, then scores every position's next-token loss as ``ForCausalLMLoss`` does (unsupervised targets
-    ignored; a sum over ``num_items_in_batch`` when given, else the mean) and the token accuracy, reading nothing back
-    to the host. Any other call is the model's own."""
-    if labels is None or not model.training or args or kwargs.get("return_dict") is False:
-        return forward(*args, labels=labels, **kwargs)
-    hidden_states = []
+    """A labelled training forward runs the model's own forward for its backbone with one position of logits, then
+    scores every position's next-token loss as ``ForCausalLMLoss`` does (unsupervised targets ignored; a sum over
+    ``num_items_in_batch`` when given, else the mean) and the token accuracy, reading nothing back to the host. Any
+    other call (:func:`_takes_native_forward`) is the model's own, with its arguments as given."""
+    if _takes_native_forward(model, args, labels, kwargs):
+        return forward(*args, **kwargs) if labels is None else forward(*args, labels=labels, **kwargs)
+    captured = {}
 
-    def keep_hidden_states(_module, _inputs, output) -> None:
-        hidden_states.append(output[0] if isinstance(output, tuple) else output.last_hidden_state)
+    def keep_last_hidden_state(_module, _inputs, output) -> None:
+        captured["hidden"] = output[0] if isinstance(output, tuple) else output.last_hidden_state
 
-    hook = hidden_state_backbone(model).register_forward_hook(keep_hidden_states)
+    hook = hidden_state_backbone(model).register_forward_hook(keep_last_hidden_state)
     try:
-        outputs = forward(**{**kwargs, "labels": None, "logits_to_keep": 1})
+        outputs = forward(**{**kwargs, "logits_to_keep": 1})
     finally:
         hook.remove()
-    shift_labels = kwargs.get("shift_labels")
-    if shift_labels is None:
-        shift_labels = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:]
-    hidden = hidden_states[-1].reshape(-1, hidden_states[-1].size(-1))
-    targets = shift_labels.reshape(-1).to(hidden.device)
+    hidden = captured["hidden"].reshape(-1, captured["hidden"].size(-1))
+    targets = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].reshape(-1).to(hidden.device)
     loss_sum, correct = _chunked_cross_entropy(model.get_output_embeddings(), transform, hidden, targets)
     supervised = (targets != LABEL_IGNORE_INDEX).sum()
     num_items = kwargs.get("num_items_in_batch")
-    outputs["loss"] = loss_sum / (supervised if num_items is None else num_items)
-    outputs["logits"] = None
-    outputs.token_accuracy = correct / supervised.clamp(min=1)
-    return outputs
+    if torch.is_tensor(num_items):
+        num_items = num_items.to(loss_sum.device)
+    return _with_token_accuracy(type(outputs))(
+        **{
+            **outputs,
+            "loss": loss_sum / (supervised if num_items is None else num_items),
+            "logits": None,
+            "token_accuracy": correct / supervised.clamp(min=1),
+        }
+    )
 
 
 def install_chunked_head_loss(model: nn.Module) -> bool:
-    """Swap ``model``'s ``forward`` for :func:`_chunked_loss_forward` on this instance, returning whether it did. The
-    model must be a causal LM whose forward takes ``labels`` and ``logits_to_keep``, whose head
-    path :func:`resolve_head_transform` verifies, and whose forward adds no router aux loss (that term needs the
-    logits the swap never builds); anything else keeps its own forward."""
-    parameters = inspect.signature(model.forward).parameters
-    if not {"labels", "logits_to_keep"} <= parameters.keys() or model.get_output_embeddings() is None:
+    """Swap ``model``'s ``forward`` for :func:`_chunked_loss_forward` on this instance, returning whether it is
+    installed (a second call changes nothing). The model must be of a type in :data:`PLAIN_CAUSAL_LOSS_MODEL_TYPES`
+    whose ``loss_function`` is ``ForCausalLMLoss``, take ``labels`` and ``logits_to_keep``, and have a head path
+    :func:`resolve_head_transform` verifies; anything else keeps its own forward."""
+    if getattr(model.forward, "func", None) is _chunked_loss_forward:
+        return True
+    if getattr(getattr(model, "config", None), "model_type", None) not in PLAIN_CAUSAL_LOSS_MODEL_TYPES:
         return False
-    if resolve_active_router_aux_loss_coef(model) > 0:
+    if model.get_output_embeddings() is None or model.loss_function is not ForCausalLMLoss:
+        return False
+    if not {"labels", "logits_to_keep"} <= inspect.signature(model.forward).parameters.keys():
         return False
     try:
         transform = resolve_head_transform(model)

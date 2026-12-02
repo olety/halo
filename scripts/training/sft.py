@@ -450,7 +450,10 @@ def main():
         and install_chunked_head_loss(model)
         and is_global_main_process()
     ):
-        logger.info("SFT scores its training loss over the head's logits in row chunks (Liger is off).")
+        logger.info(
+            "SFT scores a labelled training forward's loss over the head's logits in row chunks while the head has no "
+            "trainable parameter (Liger is off)."
+        )
     if is_vlm:
         mark_processor_rendered_rows(policy.tokenizer)
     tokenizer = apply_max_length(sft_config, args, model, policy.tokenizer)
