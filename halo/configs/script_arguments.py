@@ -285,8 +285,8 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
             "budget and holds less. SFT rows, packed or bounded by max_length, on a GPU only; refused under PP, "
             "torch_compile, auto_find_batch_size, RL rollouts, multimodal rows, activation offload, an explicit "
             "every_n_layers, model-level checkpointing or gradient_checkpointing off. auto_if_eligible (the "
-            "default): auto where nothing refuses it, the configured checkpointing elsewhere. off: the configured "
-            "checkpointing. "
+            "default): auto on a checkpointed SFT run whose rows are packed or bounded by max_length, where nothing "
+            "refuses it; every other run keeps the configured checkpointing. off: the configured checkpointing. "
             "See agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback."
         },
     )

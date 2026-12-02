@@ -58,8 +58,9 @@ from halo.runtime.filesystem import is_fs_save_rank
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
 
 logger = logging.getLogger(__name__)
-# On unpacked rows the plan prices the largest micro-batch from the measured one; below this share of it the
-# measured step holds too few tokens for that price, and the run keeps its configured checkpointing.
+# On unpacked rows the plan prices the largest micro-batch from the measured one. An explicit ``auto`` takes a measured
+# step holding at least this share of it; the default takes only a step that held all of it, so a run base trains with
+# full checkpointing never rests on a stretched price.
 UNPACKED_MIN_MEASURED_SHARE = 0.5
 
 # The process step measured: the first allocates optimizer moments lazily and runs every JIT warm-up, so the second is
@@ -103,10 +104,11 @@ class StepMemoryProbe:
     recompute, each recompute's allocation delta, a checkpoint's input size and token count, the bytes held before the
     step and the peak before the optimizer step. transformers checkpoints a layer's ``forward``, inside its module
     hooks, so only the checkpointed function runs again in the recompute. Early stop is off for the step, so a
-    non-reentrant recompute runs to its layer's end. Each layer's forward also runs under :class:`MatmulOutputBytes`,
-    for the bytes a selective mode would keep."""
+    non-reentrant recompute runs to its layer's end. Under ``count_matmuls`` each non-reentrant layer's forward also
+    runs under :class:`MatmulOutputBytes`, for the bytes a selective mode would keep; otherwise those read 0, which
+    leaves the plan whole-layer modes only."""
 
-    def __init__(self, model, reader: MemoryReader):
+    def __init__(self, model, reader: MemoryReader, *, count_matmuls: bool = True):
         self._reader = reader
         self._resident = reader.allocated()
         self._head_phase_peak = 0
@@ -118,6 +120,7 @@ class StepMemoryProbe:
         self._in_backward_recompute = False
         self._checkpoint_funcs = {layer: layer._gradient_checkpointing_func for layer in plan_layers(model)}
         self._non_reentrant = all(_declares_non_reentrant(func) for func in self._checkpoint_funcs.values())
+        self._count_matmuls = count_matmuls and self._non_reentrant
         for layer, checkpoint in self._checkpoint_funcs.items():
             layer._gradient_checkpointing_func = self._measuring(checkpoint)
         self._early_stop = torch.utils.checkpoint.set_checkpoint_early_stop(False)
@@ -168,6 +171,8 @@ class StepMemoryProbe:
                 self._layer_input = args[0].untyped_storage().nbytes()
                 if args[0].dim() > 1:
                     self._tokens = max(self._tokens, args[0].numel() // args[0].shape[-1])
+            if not self._count_matmuls:
+                return function(*args, **kwargs)
             with MatmulOutputBytes() as counter:
                 output = function(*args, **kwargs)
             for mode, kept in counter.kept.items():
@@ -329,9 +334,10 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
     """Measure this process's step :data:`MEASURE_STEP` fully checkpointed and checkpoint each layer only as much as
     the budget needs from the next step on, at ``floor_index``'s budget share and holding less than
     ``failed_layer_modes`` held, the step priced for a micro-batch of ``largest_micro_batch_tokens`` (its attention
-    scores spanning the pack under ``dense_attention``). The record is written unfinished and train end marks it
-    finished, so the next run knows whether this one survived its plan. A step in which no checkpointed layer
-    recomputed raises under ``refuse_unplannable`` and otherwise keeps the configured checkpointing."""
+    scores spanning the pack under ``dense_attention``). ``selective_modes`` lets it keep a layer's matmul outputs. The
+    record is written unfinished and train end marks it finished, so the next run knows whether this one survived its
+    plan. A step in which no checkpointed layer recomputed raises under ``refuse_unplannable`` and otherwise keeps the
+    configured checkpointing."""
 
     def __init__(
         self,
@@ -342,6 +348,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         failed_layer_modes: tuple[int, ...] | None = None,
         largest_micro_batch_tokens: int | None = None,
         dense_attention: bool = False,
+        selective_modes: bool = True,
         refuse_unplannable: bool = True,
         reader: MemoryReader = CUDA_MEMORY,
     ):
@@ -350,6 +357,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         self.total_device_bytes = total_device_bytes
         self.largest_micro_batch_tokens = largest_micro_batch_tokens
         self.dense_attention = dense_attention
+        self.selective_modes = selective_modes
         self.floor_index = floor_index
         self.failed_layer_modes = failed_layer_modes
         self.reader = reader
@@ -360,7 +368,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         self._steps_begun += 1
         if self.plan is None and self._steps_begun == MEASURE_STEP:
-            self._probe = StepMemoryProbe(model, self.reader)
+            self._probe = StepMemoryProbe(model, self.reader, count_matmuls=self.selective_modes)
 
     def on_pre_optimizer_step(self, args, state, control, **kwargs):
         if self._probe is not None:
@@ -416,19 +424,21 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
 
     def _unmeasured_reason(self, reading: StepMemory | None) -> str | None:
         """Why this rank's measured step cannot price the run: no layer recomputed (a trunk holding no graph), or on
-        unpacked rows a micro-batch below :data:`UNPACKED_MIN_MEASURED_SHARE` of the largest the rows can make, which
-        the price would stretch too far."""
+        unpacked rows a micro-batch short of the largest the rows can make: under the default any shortfall, under an
+        explicit ``auto`` one below :data:`UNPACKED_MIN_MEASURED_SHARE` of it, which the price would stretch too
+        far."""
         if reading is None:
             return "no checkpointed layer recomputed in the measured step (no decoder layer holds a graph)"
         largest = self.largest_micro_batch_tokens
         if self.context.packed_rows or largest is None:
             return None
         measured = reading.micro_batch_tokens or 0
-        if measured >= UNPACKED_MIN_MEASURED_SHARE * largest:
+        share = UNPACKED_MIN_MEASURED_SHARE if self.refuse_unplannable else 1.0
+        if measured >= share * largest:
             return None
         return (
             f"the measured step's longest unpacked micro-batch held {measured} of the {largest} tokens a "
-            f"micro-batch can reach, under {UNPACKED_MIN_MEASURED_SHARE:.0%} of it"
+            f"micro-batch can reach, under {share:.0%} of it"
         )
 
     def on_train_end(self, args, state, control, **kwargs):
@@ -506,6 +516,9 @@ def build_gradient_checkpointing_plan_callback(
     floor_index, failed_layer_modes = restore_recompute_floor(
         training_config.output_dir, fingerprint, context.num_layers
     )
+    # sdpa can route a layer to flex attention, a higher-order op the matmul counter has no rule for, so only a flash
+    # kernel's layers take the selective modes.
+    flash_attention = is_flash_attn_implementation(effective_attn_implementation(model.config))
     return GradientCheckpointingPlanCallback(
         context,
         total_device_bytes=total_device_bytes,
@@ -516,6 +529,7 @@ def build_gradient_checkpointing_plan_callback(
             getattr(training_config, "max_length", None),
             parallelism_config.cp_size,
         ),
-        dense_attention=not is_flash_attn_implementation(effective_attn_implementation(model.config)),
+        dense_attention=not flash_attention,
+        selective_modes=flash_attention,
         refuse_unplannable=refuse_unplannable,
     )

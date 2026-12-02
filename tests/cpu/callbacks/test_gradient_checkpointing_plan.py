@@ -63,7 +63,6 @@ from halo.models.gradient_checkpointing_plan import (
 )
 from halo.models.moe.router_aux_gradient import install_router_aux_gradient
 from tests.common.gloo import run_gloo_ranks
-from tests.common.models import TINY_MUSE_GLIMMER_WRAPPER_CONFIG
 from tests.common.repo import load_script_module
 from tests.common.tiny_models import (
     TINY_BAILING_LING3_MLA_FAMILY,
@@ -240,14 +239,16 @@ def _measured(kind: str, tracker: _LiveBytes, batch: int = 1, seq: int = SEQ, ac
     return _measured_model(_enabled(kind), tracker, batch=batch, seq=seq, accumulation=accumulation)
 
 
-def _measured_model(model, tracker: _LiveBytes, batch: int = 1, seq: int = SEQ, accumulation: int = 1):
+def _measured_model(
+    model, tracker: _LiveBytes, batch: int = 1, seq: int = SEQ, accumulation: int = 1, count_matmuls: bool = True
+):
     """Reads the second step, since the first allocates the optimizer's moments. A transient allocation before the
     probe sets the ledger's peak above the step's, and the measured step leaves it to the probe, as production does."""
     optimizer = _optimizer(model)
     _train_step(model, optimizer, tracker, batch=batch, seq=seq, accumulation=accumulation)
     with tracker:
         torch.empty(SPIKE_BYTES, dtype=torch.uint8).fill_(0)
-    probe = StepMemoryProbe(model, _reader(tracker))
+    probe = StepMemoryProbe(model, _reader(tracker), count_matmuls=count_matmuls)
     peak = _train_step(
         model,
         optimizer,
@@ -322,6 +323,17 @@ def test_the_prediction_holds_under_gradient_accumulation(kind, narrow_selective
         measured = _train_step(model, optimizer, tracker, accumulation=2)
         predicted = predict_peak(reading, modes)
         assert measured <= predicted <= 1.005 * measured, (name, predicted, measured)
+
+
+def test_a_probe_counting_no_matmuls_leaves_the_plan_whole_layer_modes(narrow_selective_width):
+    """Behind attention that is no flash kernel the probe runs no dispatch mode around a layer (sdpa can route to flex
+    attention, a higher-order op the counter has no rule for), so no selective mode can pay and the plan keeps none."""
+    tracker = _LiveBytes()
+    counted = _measured("dense", tracker)[2]
+    _, _, uncounted = _measured_model(_enabled("dense"), tracker, count_matmuls=False)
+    assert counted.matmul_bytes > 0 and plan_model._selective_modes_pay(counted)
+    assert uncounted.matmul_bytes == uncounted.high_k_matmul_bytes == 0
+    assert not plan_model._selective_modes_pay(uncounted)
 
 
 def test_a_step_measured_on_a_short_micro_batch_is_priced_for_the_largest(narrow_selective_width):
@@ -498,7 +510,7 @@ def _glimmer_with_dropout_lora():
 def _glimmer_loss_and_grads(model, seed: int):
     torch.manual_seed(seed)
     generator = torch.Generator().manual_seed(1)
-    ids = torch.randint(1, TINY_MUSE_GLIMMER_WRAPPER_CONFIG["image_token_id"], (1, 24), generator=generator)
+    ids = torch.randint(1, model.config.get_text_config().vocab_size, (1, 24), generator=generator)
     model.zero_grad(set_to_none=True)
     loss = model(input_ids=ids, labels=ids, use_cache=False).loss
     loss.backward()
@@ -722,13 +734,15 @@ def _drive(
     frozen_trunk=False,
 ):
     """One launch through the callback's hooks in the Trainer's order, with train end only when the run ``finish``es;
-    a ``frozen_trunk`` trains the final norm only, so no decoder layer holds a graph. The model dies with the call
+    a ``frozen_trunk`` trains the final norm only and drops the hook that makes the embeddings require grad, so no
+    decoder layer holds a graph. The model dies with the call
     because the ledger counts the weights a forward views, and an earlier launch's would sit under this one's peaks."""
     gc.collect()
     model = _enabled(kind)
     if frozen_trunk:
         for name, param in model.named_parameters():
             param.requires_grad_(name.startswith("model.norm."))
+        model.disable_input_require_grads()
     optimizer = _optimizer(model)
     args, state = _Args(output_dir), state or _State()
     callback.on_train_begin(args, state, None, model=model)
@@ -761,10 +775,10 @@ def test_a_trunk_holding_no_graph_keeps_its_checkpointing_by_default_and_raises_
         _drive(explicit, "dense", tracker, str(tmp_path), 3, frozen_trunk=True)
 
 
-def test_unpacked_rows_take_a_plan_only_from_a_step_holding_half_their_largest_micro_batch(tmp_path):
-    """Unpacked rows bounded by max_length are priced for batch x max_length tokens; a measured step under half of that
-    keeps the configured checkpointing by default and raises under an explicit ``auto``, where packed rows price any
-    measured size."""
+def test_unpacked_rows_take_a_default_plan_only_from_a_step_holding_their_largest_micro_batch(tmp_path):
+    """Unpacked rows bounded by max_length are priced for batch x max_length tokens. By default a measured step short of
+    that keeps the configured checkpointing; an explicit ``auto`` prices a step holding half of it and raises below,
+    and packed rows price any measured size."""
     unpacked = dataclasses.replace(_CLEAN, packed_rows=False, sized_rows=True)
     tracker = _LiveBytes()
 
@@ -782,6 +796,9 @@ def test_unpacked_rows_take_a_plan_only_from_a_step_holding_half_their_largest_m
     assert plan_trace(unpacked, SEQ, "full")[0][1:] == [ALL_UNCHECKED, ALL_UNCHECKED]
     modes, flags = plan_trace(unpacked, 4 * SEQ, "short")
     assert modes == [None, None, None] and flags and all(flags)
+    modes, flags = plan_trace(unpacked, 2 * SEQ, "half")
+    assert modes == [None, None, None] and flags and all(flags)
+    assert plan_trace(unpacked, 2 * SEQ, "half-auto", refuse=True)[0][-1] is not None
     with pytest.raises(RuntimeError, match=f"held {SEQ} of the {4 * SEQ} tokens"):
         plan_trace(unpacked, 4 * SEQ, "short-auto", refuse=True)
     assert plan_trace(_CLEAN, 4 * SEQ, "packed")[0][-1] is not None
@@ -1102,6 +1119,7 @@ def _builder_worker(rank: int, out_dir: str, case: str):
             outcome["layers"] = fresh.context.num_layers
             outcome["largest_tokens"] = fresh.largest_micro_batch_tokens
             outcome["dense_attention"] = fresh.dense_attention
+            outcome["selective_modes"] = fresh.selective_modes
             outcome["total_device_bytes"] = [fresh.total_device_bytes, fresh.context.fingerprint["total_device_bytes"]]
             record = GradientCheckpointingPlan(layer_modes=_modes(4), fingerprint=fresh.context.fingerprint)
             save_gradient_checkpointing_plan(out_dir, record)
@@ -1126,6 +1144,7 @@ def test_the_builder_agrees_one_plan_input_across_ranks_and_floors_on_an_unfinis
             assert outcome["floor"] == 0 and outcome["layers"] == LAYERS
             # The tiny model runs sdpa, whose scores span the flattened pack.
             assert outcome["largest_tokens"] == 2 * SEQ and outcome["dense_attention"] is True
+            assert outcome["selective_modes"] is False
             assert outcome["total_device_bytes"] == [smallest, smallest]
             assert outcome["after_unfinished"] == [1, list(_modes(4))]
             assert outcome["after_finished"] == [0, None]
@@ -1172,6 +1191,7 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
         model_source="model",
         trainer_cls=_PlainTrainer,
     )
+    config = SimpleNamespace(gradient_checkpointing=True)
     with (
         mock.patch.object(script_entry, "configure_moe_balancing", return_value="none"),
         mock.patch.object(script_entry, "build_run_callbacks", side_effect=lambda *_args, **_kwargs: []),
@@ -1179,19 +1199,33 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
     ):
         args = SimpleNamespace(gradient_checkpointing_plan="auto")
         assert configure_balancing_and_build_callbacks(
-            args, "config", "model", context, packed_rows=True, multimodal_rows=True
+            args, config, "model", context, packed_rows=True, multimodal_rows=True
         ) == ["plan"]
-        assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True, "refuse_unplannable": True}
+        assert build.call_args.kwargs == {
+            "packed_rows": True,
+            "multimodal_rows": True,
+            "sized_rows": False,
+            "refuse_unplannable": True,
+        }
         # A script that names no rows (every trainer but SFT) hands the plan unpacked text rows, which it refuses.
-        configure_balancing_and_build_callbacks(args, "config", "model", context)
-        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False, "refuse_unplannable": True}
-        # The default plans where nothing refuses it and adds no callback where something does.
+        configure_balancing_and_build_callbacks(args, config, "model", context)
+        assert build.call_args.kwargs == {
+            "packed_rows": False,
+            "multimodal_rows": False,
+            "sized_rows": False,
+            "refuse_unplannable": True,
+        }
+        # The default reaches only a checkpointed run whose rows are packed or sized, and adds no callback where the
+        # builder finds a refusal; any other run builds nothing, as under off.
         args.gradient_checkpointing_plan = "auto_if_eligible"
         build.return_value = None
-        assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
-        assert build.call_args.kwargs["refuse_unplannable"] is False
+        assert configure_balancing_and_build_callbacks(args, config, "model", context, sized_rows=True) == []
+        assert build.call_count == 3 and build.call_args.kwargs["refuse_unplannable"] is False
+        assert configure_balancing_and_build_callbacks(args, config, "model", context) == []
+        unchecked = SimpleNamespace(gradient_checkpointing=False)
+        assert configure_balancing_and_build_callbacks(args, unchecked, "model", context, packed_rows=True) == []
         args.gradient_checkpointing_plan = "off"
-        assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
+        assert configure_balancing_and_build_callbacks(args, config, "model", context, packed_rows=True) == []
         assert build.call_count == 3
 
 
