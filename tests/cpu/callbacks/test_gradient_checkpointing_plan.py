@@ -538,6 +538,20 @@ def test_every_mode_draws_the_same_dropout_masks_on_a_glimmer_lora(narrow_select
     assert not all(torch.equal(grads_other[n], grads_full[n]) for n in grads_full if "lora_A" in n)
 
 
+def test_the_probe_reads_a_glimmer_micro_batchs_tokens():
+    """The probe counts tokens from a layer's hidden states, so on the Glimmer composite two rows of 24 read 48; a
+    count of 0 would leave the default's checkpointing in place on unpacked rows."""
+    model = _glimmer_with_dropout_lora()
+    tracker = _LiveBytes()
+    generator = torch.Generator().manual_seed(1)
+    ids = torch.randint(1, model.config.get_text_config().vocab_size, (2, 24), generator=generator)
+    probe = StepMemoryProbe(model, _reader(tracker))
+    with tracker:
+        model(input_ids=ids, labels=ids, use_cache=False).loss.backward()
+    reading = probe.close()
+    assert reading is not None and reading.micro_batch_tokens == 2 * 24
+
+
 def _memory(**fields) -> StepMemory:
     base = {
         "peak": 100,
