@@ -160,6 +160,12 @@ def test_a_clean_head_only_run_passes(tmp_path, qwen_config):
     _reject(_args(**_head_only_clean()), _sft_config(tmp_path, gradient_checkpointing=False), qwen_config)
 
 
+def test_a_head_only_run_resolves_the_default_checkpointing_plan_to_off():
+    assert _args(**_head_only_clean()).gradient_checkpointing_plan == "off"
+    assert _args(mtp_loss_weight=1.0).gradient_checkpointing_plan == "auto_if_eligible"
+    assert _args(**_head_only_clean(gradient_checkpointing_plan="auto")).gradient_checkpointing_plan == "auto"
+
+
 @pytest.mark.parametrize(
     ("dist_fields", "named"),
     [

@@ -337,6 +337,12 @@ class SFTScriptArguments(
         },
     )
 
+    def __post_init__(self) -> None:
+        # A head-only fit's frozen trunk holds no graph for a checkpointing plan to measure.
+        if self.mtp_train_scope == "head_only" and self.gradient_checkpointing_plan == "auto_if_eligible":
+            self.gradient_checkpointing_plan = "off"
+        super().__post_init__()
+
     def _validate_fields(self) -> None:
         super()._validate_fields()
         if self.token_sources is None:
