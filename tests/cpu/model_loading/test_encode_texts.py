@@ -2,7 +2,11 @@
 """encode_texts: each text's ids as ``tokenizer(text, add_special_tokens=False, truncation=False)`` gives them, in one
 batch for a stock fast tokenizer and one call per text for any other."""
 
+import copyreg
+
+import dill
 import pytest
+from multiprocess.reduction import ForkingPickler
 
 from halo.model_loading.tokenizer_backend import encode_texts, is_stock_fast_tokenizer
 from tests.common.models import QWEN3_0_6B
@@ -84,10 +88,15 @@ def test_an_in_memory_fast_tokenizer_encodes_a_batch_with_the_ids_of_its_call_wh
         "_convert_encoding",
         "backend_tokenizer",
         "_switch_to_input_mode",
+        "__reduce__",
+        "__reduce_ex__",
+        "__getstate__",
+        "__setstate__",
     ],
 )
 def test_a_fast_tokenizer_overriding_an_encode_step_encodes_through_its_call(step):
-    """An override may change ids (an input-mode switch may install a normalizer): the stock batch is not taken."""
+    """An override may change ids (an input-mode switch may install a normalizer, a reduction may rebuild the tokenizer
+    from its files): the stock batch is not taken."""
     tokenizer = build_word_level_tokenizer(["a"])
     assert is_stock_fast_tokenizer(tokenizer)
     tokenizer.__class__ = type("SteppedTokenizer", (type(tokenizer),), {step: lambda self, *args, **kwargs: None})
@@ -98,6 +107,22 @@ def test_an_encode_step_set_on_the_instance_keeps_the_call():
     tokenizer = build_word_level_tokenizer(["a"])
     original = tokenizer._encode_plus
     tokenizer._encode_plus = lambda *args, **kwargs: original(*args, **kwargs)
+    assert not is_stock_fast_tokenizer(tokenizer)
+
+
+@pytest.mark.parametrize("table", ["copyreg", "pool-pickler", "dill"])
+@pytest.mark.parametrize("registered", ["tokenizer", "backend"])
+def test_a_reducer_registered_for_the_tokenizer_or_its_backend_keeps_the_call(monkeypatch, table, registered):
+    """A map task's pickle takes a registered reduction over the class's own, which a worker handed the mapping
+    process's tokenizer would skip."""
+    tokenizer = build_word_level_tokenizer(["a"])
+    kind = type(tokenizer) if registered == "tokenizer" else type(tokenizer.backend_tokenizer)
+    reducers = {
+        "copyreg": copyreg.dispatch_table,
+        "pool-pickler": ForkingPickler._extra_reducers,
+        "dill": dill.Pickler.dispatch,
+    }[table]
+    monkeypatch.setitem(reducers, kind, lambda obj: (kind, ()))
     assert not is_stock_fast_tokenizer(tokenizer)
 
 

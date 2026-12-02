@@ -6,9 +6,11 @@ several map workers, and through packing across its 1,000-row batches."""
 
 import functools
 import logging
+import pickle
 
 import pytest
 from datasets import Dataset, Features, LargeList, List, Value
+from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import text_rows
 from halo.data.pipeline.coordinated_map import coordinated_pack
@@ -229,6 +231,10 @@ _PER_ROW_CASES = {
         lambda: Dataset.from_dict({"text": ["w1 w2", "", "w3"]}).with_format("numpy"),
         _word_level_tokenizer,
     ),
+    "stock-fast-ids-past-int32": (
+        lambda: Dataset.from_dict({"text": ["w1 w2", "", "w3"]}),
+        lambda: build_word_level_tokenizer(["w1", "w2", "w3"], first_id=2**31 - 2),
+    ),
 }
 
 
@@ -256,6 +262,35 @@ def test_a_bake_through_a_tokenizer_that_is_not_stock_fast_says_it_maps_per_row(
     caplog.clear()
     tokenize_dataset(Dataset.from_dict({"text": ["w1 w2"]}), _word_level_tokenizer(), config)
     assert "per row" not in caplog.text
+
+
+class _RebuiltOnUnpickle(PreTrainedTokenizerFast):
+    """Unpickles rebuilt from its words, without the tokens added since: a class that reloads from its files does so."""
+
+    def __reduce__(self):
+        return _rebuilt_word_level_tokenizer, ()
+
+
+def _rebuilt_word_level_tokenizer() -> _RebuiltOnUnpickle:
+    tokenizer = _word_level_tokenizer()
+    tokenizer.__class__ = _RebuiltOnUnpickle
+    return tokenizer
+
+
+def test_workers_of_a_tokenizer_rebuilt_on_unpickling_encode_with_the_rebuilt_one(caplog):
+    """Each map worker unpickles its own copy, which drops a token the mapping process added: the bake writes the
+    copy's ids, as the per-row map does, not the ids of the tokenizer it was handed."""
+    caplog.set_level(logging.INFO, logger="halo.data.preprocessed.tokenization")
+    tokenizer = _rebuilt_word_level_tokenizer()
+    tokenizer.add_tokens(["<x>"])
+    texts = ["w1 <x> w2", "<x>", "", "w3"] * 500
+    unpickled = pickle.loads(pickle.dumps(tokenizer))
+    assert encode_texts(unpickled, ["<x>"]) != encode_texts(tokenizer, ["<x>"])
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=8, num_proc=2)
+    tokenized = tokenize_dataset(Dataset.from_dict({"text": texts}), tokenizer, config)
+
+    assert list(tokenized["input_ids"]) == _per_row_rows(unpickled, texts, 8, True, False)
+    assert "per row: _RebuiltOnUnpickle is not a stock fast tokenizer" in caplog.text
 
 
 def test_a_text_bake_without_its_text_field_names_the_field():

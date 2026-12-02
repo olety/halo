@@ -5,6 +5,7 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
 import torch
 from datasets import Dataset, Features
 from jinja2 import TemplateError
@@ -235,13 +236,18 @@ def _bake_labels(
 
 def _per_row_text_reason(dataset: Dataset, tokenizer: PreTrainedTokenizer) -> str | None:
     """Why a raw-text source keeps the per-row map and its filter, or None for the batch map. The batch encodes through
-    the Rust backend and writes fixed column types, which hold only for a plain source and a stock fast tokenizer."""
+    the Rust backend and writes fixed column types, which hold only for a plain source and a stock fast tokenizer whose
+    ids fit them."""
     # The per-row writer tries the type of a source column named like an output column, though the map removes it.
     shadowed = sorted(set(dataset.column_names) & TEXT_ROW_VALUE_TYPES.keys())
     if shadowed:
         return f"its source columns {shadowed} share the output's names"
     if not is_stock_fast_tokenizer(tokenizer):
         return f"{type(tokenizer).__name__} is not a stock fast tokenizer"
+    ids_type = TEXT_ROW_VALUE_TYPES["input_ids"]
+    # The per-row writer widens a writer batch holding a larger id to int64.
+    if max(tokenizer.get_vocab().values(), default=0) > np.iinfo(ids_type).max:
+        return f"its vocabulary holds ids past {ids_type}"
     if dataset.format["type"] is not None:
         return f"its rows are formatted as {dataset.format['type']}"
     if dataset.list_indexes():

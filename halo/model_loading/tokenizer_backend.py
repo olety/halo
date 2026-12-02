@@ -4,9 +4,11 @@ of a batch of raw texts, each with the ids of its own call."""
 
 from __future__ import annotations
 
+import io
 import logging
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
+from multiprocess.reduction import ForkingPickler
 from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
 if TYPE_CHECKING:
@@ -32,6 +34,21 @@ _PROBE_TEXTS = (
 _MAX_SPECIAL_TOKEN_PROBES = 8
 # Shorter than every probe, so the comparison truncates; production paths encode with truncation=True.
 _TRUNCATION_PROBE_LENGTH = 4
+# The steps of transformers' own encode of a text with a fast tokenizer, at the classes that define them: a subclass
+# that overrides one may change ids, so it encodes through its call.
+_FAST_ENCODE_STEPS = (
+    (
+        PreTrainedTokenizerBase,
+        ("__call__", "_get_padding_truncation_strategies", "_eventual_warn_about_too_long_sequence"),
+    ),
+    (
+        PreTrainedTokenizerFast,
+        ("_encode_plus", "set_truncation_and_padding", "_convert_encoding", "backend_tokenizer"),
+    ),
+)
+# The hooks pickle reads before an object's defaults: an override may rebuild a tokenizer other than the one pickled,
+# which a worker handed the mapping process's tokenizer would not see.
+_FAST_PICKLE_HOOKS = (PreTrainedTokenizerFast, ("__reduce__", "__reduce_ex__", "__getstate__", "__setstate__"))
 
 
 def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
@@ -147,29 +164,28 @@ def install_processor_backend(processor: Any, backend: str) -> Any:
     return processor
 
 
-# The steps of transformers' own encode of a text with a fast tokenizer, at the classes that define them: a subclass
-# that overrides one may change ids, so it encodes through its call.
-_FAST_ENCODE_STEPS = (
-    (
-        PreTrainedTokenizerBase,
-        ("__call__", "_get_padding_truncation_strategies", "_eventual_warn_about_too_long_sequence"),
-    ),
-    (
-        PreTrainedTokenizerFast,
-        ("_encode_plus", "set_truncation_and_padding", "_convert_encoding", "backend_tokenizer"),
-    ),
-)
+def _has_registered_reducer(kind: type) -> bool:
+    """A reduction registered for ``kind`` with copyreg, the pool pickler (``ForkingPickler.register``) or dill, which a
+    map task's pickle takes over the class's own."""
+    pool_pickler = ForkingPickler(io.BytesIO())
+    return kind in pool_pickler.dispatch_table or kind in pool_pickler.dispatch
 
 
 def is_stock_fast_tokenizer(tokenizer: PreTrainedTokenizer) -> bool:
-    """A fast tokenizer whose call takes transformers' own steps to its Rust backend; not a subclass or an instance that
-    overrides a step or switches an input mode, a slow or custom tokenizer, or the gigatoken proxy."""
+    """A fast tokenizer whose call takes transformers' own steps to its Rust backend and that pickles as transformers
+    pickles it; not a subclass or an instance that overrides a step, switches an input mode or changes how it pickles, a
+    tokenizer or backend type with a registered reducer, a slow or custom tokenizer, or the gigatoken proxy."""
     # type(), not isinstance(): the proxy spoofs __class__ to the wrapped type.
     kind = type(tokenizer)
     if not issubclass(kind, PreTrainedTokenizerFast) or hasattr(tokenizer, "_switch_to_input_mode"):
         return False
-    steps = [(owner, step) for owner, names in _FAST_ENCODE_STEPS for step in names]
-    return all(getattr(kind, step) is getattr(owner, step) and step not in vars(tokenizer) for owner, step in steps)
+    hooks = [(owner, name) for owner, names in (*_FAST_ENCODE_STEPS, _FAST_PICKLE_HOOKS) for name in names]
+    if not all(
+        getattr(kind, name, None) is getattr(owner, name, None) and name not in vars(tokenizer)
+        for owner, name in hooks
+    ):
+        return False
+    return not (_has_registered_reducer(kind) or _has_registered_reducer(type(tokenizer.backend_tokenizer)))
 
 
 def _untruncated_backend(tokenizer: PreTrainedTokenizerFast) -> Tokenizer:
