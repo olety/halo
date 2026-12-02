@@ -43,7 +43,11 @@ from halo.data.vlm_render import (
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.model_preparation import find_generation_config
-from halo.model_loading.tokenizer_backend import install_processor_backend, resolve_tokenizer_backend
+from halo.model_loading.tokenizer_backend import (
+    install_processor_backend,
+    is_stock_fast_tokenizer,
+    resolve_tokenizer_backend,
+)
 from halo.model_loading.tokenizer_setup import (
     record_special_token_id,
     reject_unrendered_reasoning_effort,
@@ -252,6 +256,8 @@ def tokenize_dataset(
     if shadowed:
         logger.info(f"Tokenizing {split_name} per row: its source columns {shadowed} share the output's names.")
     batched = config.mode == "text" and not shadowed
+    if batched and not is_stock_fast_tokenizer(tokenizer):
+        logger.info(f"Tokenizing {split_name} with one {type(tokenizer).__name__} call per text.")
     # A text batch emits no row it rejects; its fixed column types keep a worker whose rows all drop typed.
     text_map = {"batched": True, "features": text_row_features(TEXT_ROW_VALUE_TYPES)} if batched else {}
     tokenized = coordinated_map(

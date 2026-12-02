@@ -167,6 +167,16 @@ def test_a_source_column_named_like_an_output_column_types_it_as_the_per_row_map
     assert f"per row: its source columns ['{column}']" in caplog.text
 
 
+def test_a_bake_through_a_tokenizer_that_is_not_stock_fast_says_it_calls_it_per_text(caplog):
+    caplog.set_level(logging.INFO, logger="halo.data.preprocessed.tokenization")
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=8)
+    tokenize_dataset(Dataset.from_dict({"text": ["w1 w2"]}), _ScalarTokenizer(), config)
+    assert "with one _ScalarTokenizer call per text" in caplog.text
+    caplog.clear()
+    tokenize_dataset(Dataset.from_dict({"text": ["w1 w2"]}), _word_level_tokenizer(), config)
+    assert "call per text" not in caplog.text
+
+
 def test_a_text_bake_without_its_text_field_names_the_field():
     config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=8)
     with pytest.raises(ValueError, match=r"Every example in the 'train' split was dropped.*text_field"):

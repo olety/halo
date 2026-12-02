@@ -158,7 +158,7 @@ _FAST_ENCODE_STEPS = (
 )
 
 
-def _is_stock_fast(tokenizer: PreTrainedTokenizer) -> bool:
+def is_stock_fast_tokenizer(tokenizer: PreTrainedTokenizer) -> bool:
     """A fast tokenizer whose call takes transformers' own steps to its Rust backend; not a subclass that overrides a
     step or switches an input mode, a slow or custom tokenizer, or the gigatoken proxy."""
     # type(), not isinstance(): the proxy spoofs __class__ to the wrapped type.
@@ -186,7 +186,7 @@ def encode_texts(tokenizer: PreTrainedTokenizer, texts: list[str]) -> list[list[
     list it may take another path (a custom ``__call__``, gigatoken's parallel splitter)."""
     if not texts:
         return []
-    if not _is_stock_fast(tokenizer):
+    if not is_stock_fast_tokenizer(tokenizer):
         return [tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts]
     batch = _untruncated_backend(tokenizer).encode_batch_fast(texts, add_special_tokens=False)
     return [encoding.ids for encoding in batch]

@@ -4,7 +4,7 @@ batch for a stock fast tokenizer and one call per text for any other."""
 
 import pytest
 
-from halo.model_loading.tokenizer_backend import _is_stock_fast, encode_texts
+from halo.model_loading.tokenizer_backend import encode_texts, is_stock_fast_tokenizer
 from tests.common.models import QWEN3_0_6B
 from tests.common.tokenizers import load_cached_tokenizer
 
@@ -28,7 +28,7 @@ def tokenizer():
 
 
 def test_a_stock_fast_tokenizer_encodes_a_batch_with_the_ids_of_its_call(tokenizer):
-    assert _is_stock_fast(tokenizer)
+    assert is_stock_fast_tokenizer(tokenizer)
     assert encode_texts(tokenizer, TEXTS) == _called(tokenizer, TEXTS)
     assert encode_texts(tokenizer, []) == []
 
@@ -57,7 +57,7 @@ def test_a_tokenizer_overriding_its_call_gets_it_once_per_text(tokenizer):
             return encoded
 
     tokenizer.__class__ = MarkedTokenizer
-    assert not _is_stock_fast(tokenizer)
+    assert not is_stock_fast_tokenizer(tokenizer)
     assert [ids[0] for ids in encode_texts(tokenizer, ["a b", "c"])] == [7, 7]
 
 
@@ -67,7 +67,7 @@ def test_a_tokenizer_overriding_its_call_gets_it_once_per_text(tokenizer):
 def test_a_fast_tokenizer_overriding_an_encode_step_encodes_through_its_call(tokenizer, step):
     """An override may change ids (an input-mode switch may install a normalizer): the stock batch is not taken."""
     tokenizer.__class__ = type("SteppedTokenizer", (type(tokenizer),), {step: lambda self, *args, **kwargs: None})
-    assert not _is_stock_fast(tokenizer)
+    assert not is_stock_fast_tokenizer(tokenizer)
 
 
 def test_a_custom_tokenizer_gets_one_call_per_text_and_none_for_no_text():
