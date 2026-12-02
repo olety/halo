@@ -6,7 +6,8 @@ import pytest
 
 from halo.model_loading.tokenizer_backend import encode_texts, is_stock_fast_tokenizer
 from tests.common.models import QWEN3_0_6B
-from tests.common.tokenizers import build_word_level_tokenizer, load_cached_tokenizer
+from tests.common.tokenizers import load_cached_tokenizer
+from tests.cpu.word_level_tokenizer import build_word_level_tokenizer
 
 TEXTS = [
     "Hello, world.",

@@ -15,7 +15,7 @@ from halo.data.pipeline.coordinated_map import coordinated_pack
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.model_loading.tokenizer_backend import encode_texts
-from tests.common.tokenizers import build_word_level_tokenizer
+from tests.cpu.word_level_tokenizer import build_word_level_tokenizer
 
 _WORDS = [f"w{i}" for i in range(50)]
 # The types datasets inferred for the per-row map's lists.
