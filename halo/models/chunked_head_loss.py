@@ -91,4 +91,3 @@ def install_chunked_head_loss(model: nn.Module) -> bool:
         functools.partial(_chunked_loss_forward, model, forward, transform), forward, updated=()
     )
     return True
-

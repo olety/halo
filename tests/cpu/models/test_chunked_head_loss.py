@@ -90,3 +90,7 @@ def test_a_forward_adding_a_router_aux_loss_keeps_its_own_forward():
     forward = model.forward
     assert not install_chunked_head_loss(model)
     assert model.forward == forward
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

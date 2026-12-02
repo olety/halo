@@ -70,13 +70,13 @@ from halo.model_loading.parallel.peft_setup import configure_adapter_training
 from halo.model_loading.parallel.whole_model import warm_tree_attention_kernels
 from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
-from halo.models.chunked_head_loss import install_chunked_head_loss
 from halo.models.attention.tree import (
     install_tree_attention,
     reject_unsupported_tree_attention,
     resolve_tree_full_form,
     resolve_tree_plan_options,
 )
+from halo.models.chunked_head_loss import install_chunked_head_loss
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
 from halo.runtime.ranks import is_global_main_process
