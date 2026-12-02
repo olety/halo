@@ -3,6 +3,7 @@
 
 import logging
 
+import torch
 from trl import SFTConfig
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
@@ -69,6 +70,7 @@ from halo.model_loading.parallel.peft_setup import configure_adapter_training
 from halo.model_loading.parallel.whole_model import warm_tree_attention_kernels
 from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
+from halo.models.chunked_head_loss import install_chunked_head_loss
 from halo.models.attention.tree import (
     install_tree_attention,
     reject_unsupported_tree_attention,
@@ -437,6 +439,18 @@ def main():
         mtp_head=args.mtp_head_request,
     )
     model = policy.model
+    # With Liger off the loss would build the whole [tokens, vocab] logits plane. CP, TP and PP score the loss their
+    # own way, and an MTP head adds its term from the labels the forward is called with.
+    if (
+        not sft_config.use_liger_kernel
+        and torch.cuda.is_available()
+        and not sft_config.use_cpu
+        and not (parallelism_config.is_cp_mode or parallelism_config.is_tp_mode or parallelism_config.is_pp_mode)
+        and args.mtp_head_request is None
+        and install_chunked_head_loss(model)
+        and is_global_main_process()
+    ):
+        logger.info("SFT scores its training loss over the head's logits in row chunks (Liger is off).")
     if is_vlm:
         mark_processor_rendered_rows(policy.tokenizer)
     tokenizer = apply_max_length(sft_config, args, model, policy.tokenizer)
