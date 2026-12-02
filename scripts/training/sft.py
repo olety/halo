@@ -447,8 +447,12 @@ def main():
     apply_text_path_padding_side(tokenizer, is_vlm)
     # With Liger off the loss would build the whole [tokens, vocab] logits plane. CP, TP and PP score the loss their
     # own way, and an MTP head adds its term from the labels the forward is called with. Installed before the adapters
-    # wrap the model, once max_length is resolved: the micro-batch bound picks the run's one head path.
-    max_micro_batch_rows = rank_micro_batch_tokens(sft_config.per_device_train_batch_size, sft_config.max_length, 1)
+    # wrap the model, once max_length is resolved: the micro-batch bound, padding included, picks the run's one head
+    # path.
+    padded_length, multiple = sft_config.max_length, sft_config.pad_to_multiple_of
+    if padded_length and multiple:
+        padded_length = -(-padded_length // multiple) * multiple
+    max_micro_batch_rows = rank_micro_batch_tokens(sft_config.per_device_train_batch_size, padded_length, 1)
     if (
         not sft_config.use_liger_kernel
         and torch.cuda.is_available()

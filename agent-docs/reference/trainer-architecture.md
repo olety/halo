@@ -551,16 +551,19 @@ these declares `RECORDS_LOSS_METRICS = False` and skips the flush (self-distilla
 With Liger off, an SFT run on a GPU with no CP, TP, PP or MTP head installs `install_chunked_head_loss`
 (`halo/models/chunked_head_loss.py`) on a model whose type is in `PLAIN_CAUSAL_LOSS_MODEL_TYPES` (Muse Glimmer, Qwen3:
 types whose labelled forward is the head and the causal LM loss, nothing more) and whose `loss_function` is
-`ForCausalLMLoss`, when its micro-batch (`per_device_train_batch_size` x `max_length`) can hold at least
-`MIN_LOGIT_CHUNKS` chunks of `logit_chunk_rows` rows: 8 chunks, 5,312 rows under Muse Glimmer's head. Below that the
-logits plane is small and the chunks' own cost outweighs what freeing it buys, so the run keeps the model's own
-forward; one run keeps one head path. A labelled training forward then runs the model's own forward for its backbone
-and one position of logits per row, and sends the last hidden states through the head and its declared transform in
-checkpointed chunks, so the vocabulary-sized work peaks at one chunk, not the micro-batch. The loss is
+`ForCausalLMLoss`, when its micro-batch (`per_device_train_batch_size` x `max_length` rounded up to
+`pad_to_multiple_of`; unknown counts as large) can hold at least `MIN_LOGIT_CHUNKS` chunks of `logit_chunk_rows` rows: 8
+chunks, 5,312 rows under Muse Glimmer's head, a cutoff chosen from Glimmer LoRA on one H200, where the chunks cost speed
+at 1,024 and 4,096 rows and gained it from 8,192. Below it the run keeps the model's own forward. The decision is made
+once, so every labelled training forward of a run takes the same head path whatever its length; a head without
+`out_features` keeps the model's own forward. A labelled training forward then runs the model's own forward for its
+backbone and one position of logits per row, and sends the last hidden states through the head and its declared
+transform in checkpointed chunks, so the vocabulary-sized work peaks at one chunk, not the micro-batch. The loss is
 `ForCausalLMLoss`'s: a sum over `num_items_in_batch` when given, else the mean over supervised targets. On such a run
-the recorder logs the forward's token accuracy and no entropy. A call takes the model's own forward, logits and all,
-when it is not training, has no labels, passes positional arguments, `ignore_index` or `shift_labels`, returns a tuple,
-or meets a head with a trainable parameter (a full fine-tune, an adapter on the head).
+the recorder logs the training forward's token accuracy and no training entropy (eval keeps both). A call takes the
+model's own forward, logits and all, when it is not training, has no labels, passes positional arguments, `ignore_index`
+or `shift_labels`, returns a tuple, or meets a head with a trainable parameter (a full fine-tune, an adapter on the
+head).
 
 ## Trainer-specific notes
 

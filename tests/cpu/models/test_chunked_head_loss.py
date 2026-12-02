@@ -86,6 +86,11 @@ def test_a_run_whose_micro_batch_cannot_fill_the_chunk_floor_keeps_its_forward(m
     assert model.forward == forward
     assert install_chunked_head_loss(model, max_micro_batch_rows=floor)
     assert install_chunked_head_loss(_model("qwen3"), max_micro_batch_rows=None)
+    # Installed, every labelled training forward takes the chunks, under the floor and within one chunk too.
+    for length in (CHUNK_ROWS, floor - 1, floor):
+        ids, labels, _ = _batch(model, rows=1, length=length)
+        with torch.no_grad():
+            assert model(input_ids=ids, labels=labels, use_cache=False).logits is None, length
 
 
 def test_every_other_call_is_the_models_own_forward():
@@ -99,6 +104,7 @@ def test_every_other_call_is_the_models_own_forward():
         assert torch.equal(chunked(input_ids=ids, use_cache=False).logits, no_labels)
         assert torch.equal(chunked(ids, use_cache=False).logits, no_labels)
         trained = reference(input_ids=ids, labels=labels, use_cache=False)
+        assert torch.equal(chunked(ids, labels=labels, use_cache=False).logits, trained.logits)
         as_tuple = chunked(input_ids=ids, labels=labels, use_cache=False, return_dict=False)
         assert torch.equal(as_tuple[0], trained.loss) and torch.equal(as_tuple[1], trained.logits)
         chunked.get_output_embeddings().requires_grad_(True)
