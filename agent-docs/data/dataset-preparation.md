@@ -82,8 +82,9 @@ it. Each document gets the ids of `tokenizer(text, add_special_tokens=False)` on
 `halo/model_loading/tokenizer_backend.py`). A stock fast tokenizer encodes a batch in one call of its Rust backend's
 `encode_batch_fast`, which skips the character offsets the transformers call computes; a class that overrides a step
 of that call, a slow or custom tokenizer and the gigatoken proxy get the call once per document. The baked lists are
-`int32` ids and an `int8` mask, the types datasets infers for these names, unless the source carries an integer list
-column of the same name (see `_text_row_value_types`).
+`int32` ids and an `int8` mask, the types datasets infers for these names. A source with a column named `input_ids` or
+`attention_mask` keeps the per-row map and its filter, logged at INFO: the per-row writer tries that column's type for
+the output column of the same name.
 
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered

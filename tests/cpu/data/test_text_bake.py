@@ -4,8 +4,10 @@ row; any other text gets ``tokenizer(text, add_special_tokens=False, truncation=
 its slot unless packed, then the EOS, and no row when that leaves no id. Rows, order and column types match at one and
 several map workers, and through packing across its 1,000-row batches."""
 
+import logging
+
 import pytest
-from datasets import Dataset, Features, List, Value
+from datasets import Dataset, Features, LargeList, List, Value
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
@@ -121,18 +123,48 @@ def test_the_text_bake_writes_the_per_row_rows(
         assert baked == coordinated_pack(reference, seq_length=max_length, num_proc=num_proc).with_format("arrow")[:]
 
 
-def test_a_source_column_of_the_same_name_lends_the_baked_column_its_integer_type():
-    """The per-row writer tried a source column's type first, though the map removes that column."""
+# A source column named like an output column, per case: its name, values and type.
+_SHADOWING_COLUMNS = {
+    "int64-lists": ("input_ids", [[5], [6], [7]], List(Value("int64"))),
+    "int16-lists": ("input_ids", [[5], [6], [7]], List(Value("int16"))),
+    "large-lists": ("input_ids", [[5], [6], [7]], LargeList(Value("int64"))),
+    "float-lists": ("input_ids", [[0.5], [], [1.5]], List(Value("float32"))),
+    "strings": ("input_ids", ["a", "b", "c"], Value("string")),
+    "string-lists": ("attention_mask", [["a"], [], ["c"]], List(Value("string"))),
+    "bool-lists": ("attention_mask", [[True], [False], [True]], List(Value("bool"))),
+}
+
+
+def _per_row_bake(source: Dataset, tokenizer, max_length: int) -> Dataset:
+    """datasets' own per-row map and filter over the per-row rule, so its writer types the output."""
+
+    def process_row(row):
+        text = row["text"]
+        if not isinstance(text, str) or not text:
+            return {"input_ids": [0], "attention_mask": [0]}
+        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"][: max_length - 1]
+        ids = ids + [tokenizer.eos_token_id]
+        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+    rows = source.map(process_row, remove_columns=source.column_names)
+    return rows.filter(lambda row: any(row["attention_mask"]))
+
+
+@pytest.mark.parametrize(("column", "values", "feature"), _SHADOWING_COLUMNS.values(), ids=_SHADOWING_COLUMNS.keys())
+def test_a_source_column_named_like_an_output_column_types_it_as_the_per_row_map_does(caplog, column, values, feature):
+    """The per-row writer tries the source column's type for the output column of its name, though the map removes
+    the source column."""
+    caplog.set_level(logging.INFO, logger="halo.data.preprocessed.tokenization")
     source = Dataset.from_dict(
-        {"text": ["w1 w2", "w3"], "input_ids": [[5], [6]], "attention_mask": [[1], [1]]},
-        features=Features(
-            {"text": Value("string"), "input_ids": List(Value("int64")), "attention_mask": List(Value("int64"))}
-        ),
+        {"text": ["w1 w2", "", "w3"], column: values}, features=Features({"text": Value("string"), column: feature})
     )
     config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=8)
     tokenized = tokenize_dataset(source, _word_level_tokenizer(), config)
-    assert tokenized.features == Features({"input_ids": List(Value("int64")), "attention_mask": List(Value("int64"))})
-    assert list(tokenized["input_ids"]) == [[3, 4, 1], [5, 1]]
+
+    expected = _per_row_bake(source, _word_level_tokenizer(), config.max_length)
+    assert tokenized.features == expected.features
+    assert tokenized.with_format("arrow")[:] == expected.with_format("arrow")[:]
+    assert f"per row: its source columns ['{column}']" in caplog.text
 
 
 def test_a_text_bake_without_its_text_field_names_the_field():

@@ -5,9 +5,8 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-import numpy as np
 import torch
-from datasets import Dataset, Features, List, Value
+from datasets import Dataset, Features
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
@@ -28,6 +27,7 @@ from halo.data.pipeline.text_rows import (
     TEXT_ROW_VALUE_TYPES,
     build_chat_row_processor,
     build_text_batch_processor,
+    build_text_row_processor,
     text_render_kwargs,
     text_row_features,
 )
@@ -66,8 +66,6 @@ _VLM_ROW_DATA_ERRORS = (
 
 # Rows the fully-masked-labels refusal probes at each end of a baked split.
 _LABEL_PROBE_ROWS = 64
-# The datasets dtype names of the integer types.
-_INTEGER_DTYPES = frozenset(f"{sign}int{bits}" for sign in ("", "u") for bits in (8, 16, 32, 64))
 
 
 def _completion_only_labels(
@@ -165,35 +163,21 @@ def _reject_fully_masked_labels(tokenized: Dataset, split_name: str) -> None:
         )
 
 
-def _text_row_value_types(source: Features, tokenizer: PreTrainedTokenizer) -> dict[str, str]:
-    """The integer types the per-row writer gave a text row's lists. It tries the type of a source column of the same
-    name first, though the map removes that column: a list of integers keeps its type when it holds every id, else falls
-    back to int64. Without such a column, datasets' narrow default."""
-    value_types = dict(TEXT_ROW_VALUE_TYPES)
-    for name in value_types:
-        feature = source.get(name)
-        dtype = feature.feature.dtype if isinstance(feature, List) and isinstance(feature.feature, Value) else None
-        if dtype in _INTEGER_DTYPES:
-            largest = len(tokenizer) - 1 if name == "input_ids" else 1
-            value_types[name] = dtype if np.iinfo(dtype).max >= largest else "int64"
-    return value_types
-
-
 def _row_processor(
     config: PreprocessingConfig,
     tokenizer: PreTrainedTokenizer,
     eos_token_ids: frozenset[int] | None,
-    text_value_types: dict[str, str] | None = None,
+    batched: bool,
 ) -> Callable:
-    """A packed raw-text artifact leaves the overflow to the strategy. The text map is batched."""
+    """A packed raw-text artifact leaves the overflow to the strategy; ``batched`` takes the text map's batched form."""
     if config.mode == "text":
-        return build_text_batch_processor(
+        build = build_text_batch_processor if batched else build_text_row_processor
+        return build(
             tokenizer=tokenizer,
             max_length=config.max_length,
             text_field=config.text_field,
             append_eos=config.append_eos,
             truncate=not config.pack_sequences,
-            value_types=text_value_types,
         )
     return build_chat_row_processor(
         tokenizer=tokenizer,
@@ -262,12 +246,17 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    # The per-row writer tries the type of a source column named like an output column, though the map removes it, and
+    # keeps it where its first rows cast: such a source keeps the per-row map.
+    shadowed = sorted(set(dataset.column_names) & TEXT_ROW_VALUE_TYPES.keys()) if config.mode == "text" else []
+    if shadowed:
+        logger.info(f"Tokenizing {split_name} per row: its source columns {shadowed} share the output's names.")
+    batched = config.mode == "text" and not shadowed
     # A text batch emits no row it rejects; its fixed column types keep a worker whose rows all drop typed.
-    text_value_types = _text_row_value_types(dataset.features, tokenizer) if config.mode == "text" else None
-    text_map = {"batched": True, "features": text_row_features(text_value_types)} if text_value_types else {}
+    text_map = {"batched": True, "features": text_row_features(TEXT_ROW_VALUE_TYPES)} if batched else {}
     tokenized = coordinated_map(
         dataset,
-        _row_processor(config, tokenizer, eos_token_ids, text_value_types),
+        _row_processor(config, tokenizer, eos_token_ids, batched),
         desc=f"tokenizing {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
         # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
@@ -282,7 +271,7 @@ def tokenize_dataset(
         ),
     }
     context = f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
-    if text_map:
+    if batched:
         # No filter pass reads the rows again.
         _reject_emptied_split(len(dataset), len(tokenized), config, split_name, **rejection)
         report_rejected_rows(len(dataset), len(tokenized), context)

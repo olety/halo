@@ -164,6 +164,36 @@ def build_chat_row_processor(
     return process_row
 
 
+def build_text_row_processor(
+    tokenizer: PreTrainedTokenizer,
+    max_length: int,
+    text_field: str = "text",
+    append_eos: bool = True,
+    truncate: bool = True,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
+    rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
+    keeps it, ``bfd`` drops it)."""
+    eos_id = tokenizer.eos_token_id
+
+    def process_row(row: dict[str, Any]) -> dict[str, Any]:
+        text = row.get(text_field)
+        if not isinstance(text, str) or not text:
+            return build_rejection_row()
+        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
+        add_eos = append_eos and eos_id is not None
+        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+        if truncate:
+            cap = max_length - 1 if add_eos else max_length
+            if len(ids) > cap:
+                ids = ids[:cap]
+        if add_eos:
+            ids = ids + [eos_id]
+        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+    return process_row
+
+
 def text_row_features(value_types: dict[str, str]) -> Features:
     """The text batch map's features: each column a list of its integer type in ``value_types``."""
     return Features({name: List(Value(dtype)) for name, dtype in value_types.items()})
@@ -208,13 +238,12 @@ def build_text_batch_processor(
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-    value_types: dict[str, str] | None = None,
 ) -> Callable[[dict[str, list]], pa.Table]:
     """Batched map for raw-text (pretraining) documents: each text encoded as the tokenizer's call on it alone, a
     trailing EOS per document so packing keeps boundaries. A non-string or empty text, or one left with no token, yields
     no row, so the map needs no filter after it. ``truncate=False`` when packing leaves the overflow to the strategy
-    (``bfd_split`` keeps it, ``bfd`` drops it). ``value_types`` (default :data:`TEXT_ROW_VALUE_TYPES`) gives the
-    columns' integer types; the map takes :func:`text_row_features` of the same dict."""
+    (``bfd_split`` keeps it, ``bfd`` drops it). The map takes :func:`text_row_features` of
+    :data:`TEXT_ROW_VALUE_TYPES`."""
     eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max_length - len(eos) if truncate else None
@@ -224,5 +253,5 @@ def build_text_batch_processor(
         text_field=text_field,
         eos=eos,
         cap=cap,
-        value_types=dict(value_types or TEXT_ROW_VALUE_TYPES),
+        value_types=dict(TEXT_ROW_VALUE_TYPES),
     )
