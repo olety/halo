@@ -16,6 +16,7 @@ from halo.configs.sft import TREE_PACKING_FIELDS, SFTScriptArguments
 from halo.data.collators.collator_rules import (
     evaluation_batch_size,
     has_dense_kernel_row_refusal,
+    rank_micro_batch_tokens,
     reject_context_parallel_packing,
     reject_multi_document_rows,
     resolve_multi_document_mode,
@@ -439,26 +440,28 @@ def main():
         mtp_head=args.mtp_head_request,
     )
     model = policy.model
+    if is_vlm:
+        mark_processor_rendered_rows(policy.tokenizer)
+    tokenizer = apply_max_length(sft_config, args, model, policy.tokenizer)
+    processing_class = install_resolved_tokenizer(policy.processing_class, tokenizer)
+    apply_text_path_padding_side(tokenizer, is_vlm)
     # With Liger off the loss would build the whole [tokens, vocab] logits plane. CP, TP and PP score the loss their
-    # own way, and an MTP head adds its term from the labels the forward is called with.
+    # own way, and an MTP head adds its term from the labels the forward is called with. Installed before the adapters
+    # wrap the model, once max_length is resolved: the micro-batch bound picks the run's one head path.
+    max_micro_batch_rows = rank_micro_batch_tokens(sft_config.per_device_train_batch_size, sft_config.max_length, 1)
     if (
         not sft_config.use_liger_kernel
         and torch.cuda.is_available()
         and not sft_config.use_cpu
         and not (parallelism_config.is_cp_mode or parallelism_config.is_tp_mode or parallelism_config.is_pp_mode)
         and args.mtp_head_request is None
-        and install_chunked_head_loss(model)
+        and install_chunked_head_loss(model, max_micro_batch_rows=max_micro_batch_rows)
         and is_global_main_process()
     ):
         logger.info(
-            "SFT scores a labelled training forward's loss over the head's logits in row chunks while the head has no "
-            "trainable parameter (Liger is off)."
+            f"SFT scores a labelled training forward's loss over the head's logits in row chunks: a micro-batch holds "
+            f"up to {max_micro_batch_rows} rows; a head with a trainable parameter keeps the dense loss (Liger is off)."
         )
-    if is_vlm:
-        mark_processor_rendered_rows(policy.tokenizer)
-    tokenizer = apply_max_length(sft_config, args, model, policy.tokenizer)
-    processing_class = install_resolved_tokenizer(policy.processing_class, tokenizer)
-    apply_text_path_padding_side(tokenizer, is_vlm)
 
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
     apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm)

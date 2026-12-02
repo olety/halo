@@ -53,7 +53,7 @@ def test_the_chunked_loss_is_the_models_own_loss_and_gradients(family, given_cou
     num_items = supervised if given_count else None
     expected, expected_grads = _loss_and_grads(reference, ids, labels, num_items)
     monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", CHUNK_ROWS * reference.config.get_text_config().vocab_size)
-    assert install_chunked_head_loss(chunked)
+    assert install_chunked_head_loss(chunked, max_micro_batch_rows=None)
     rows = []
 
     def count_rows(_module, inputs, _output) -> None:
@@ -75,23 +75,23 @@ def test_the_chunked_loss_is_the_models_own_loss_and_gradients(family, given_cou
     assert torch.utils._pytree.tree_map(lambda tensor: tensor, outputs).token_accuracy is outputs.token_accuracy
 
 
-def test_a_micro_batch_under_the_chunk_floor_keeps_the_dense_loss(monkeypatch):
-    """One label row short of MIN_LOGIT_CHUNKS chunks takes the model's own forward, logits and all; at the floor
-    the chunks score it."""
+def test_a_run_whose_micro_batch_cannot_fill_the_chunk_floor_keeps_its_forward(monkeypatch):
+    """One run, one head path: a micro-batch bound one row short of MIN_LOGIT_CHUNKS chunks keeps the model's own
+    forward; at the floor, or with no bound known, the chunks are installed."""
     model = _model("muse_glimmer")
     monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", CHUNK_ROWS * model.config.get_text_config().vocab_size)
-    assert install_chunked_head_loss(model)
     floor = chunked_head_loss.MIN_LOGIT_CHUNKS * CHUNK_ROWS
-    for length, chunked in ((floor - 1, False), (floor, True)):
-        ids, labels, _ = _batch(model, rows=1, length=length)
-        with torch.no_grad():
-            outputs = model(input_ids=ids, labels=labels, use_cache=False)
-        assert (outputs.logits is None) is chunked, length
+    forward = model.forward
+    assert not install_chunked_head_loss(model, max_micro_batch_rows=floor - 1)
+    assert model.forward == forward
+    assert install_chunked_head_loss(model, max_micro_batch_rows=floor)
+    assert install_chunked_head_loss(_model("qwen3"), max_micro_batch_rows=None)
 
 
 def test_every_other_call_is_the_models_own_forward():
     reference, chunked = _model("muse_glimmer"), _model("muse_glimmer")
-    assert install_chunked_head_loss(chunked) and install_chunked_head_loss(chunked)
+    for _ in range(2):  # the second install wraps nothing
+        assert install_chunked_head_loss(chunked, max_micro_batch_rows=None)
     assert getattr(chunked.forward.args[1], "func", None) is not chunked_head_loss._chunked_loss_forward
     ids, labels, _ = _batch(reference)
     with torch.no_grad():
@@ -127,11 +127,11 @@ def test_a_model_outside_the_plain_loss_types_or_with_its_own_loss_keeps_its_for
     )
     moe = Qwen3MoeForCausalLM(config)
     forward = moe.forward
-    assert not install_chunked_head_loss(moe)
+    assert not install_chunked_head_loss(moe, max_micro_batch_rows=None)
     assert moe.forward == forward
     dense = _model("qwen3")
     dense.loss_function = lambda *args, **kwargs: None
-    assert not install_chunked_head_loss(dense)
+    assert not install_chunked_head_loss(dense, max_micro_batch_rows=None)
     assert getattr(dense.forward, "func", None) is not chunked_head_loss._chunked_loss_forward
 
 

@@ -551,15 +551,16 @@ these declares `RECORDS_LOSS_METRICS = False` and skips the flush (self-distilla
 With Liger off, an SFT run on a GPU with no CP, TP, PP or MTP head installs `install_chunked_head_loss`
 (`halo/models/chunked_head_loss.py`) on a model whose type is in `PLAIN_CAUSAL_LOSS_MODEL_TYPES` (Muse Glimmer, Qwen3:
 types whose labelled forward is the head and the causal LM loss, nothing more) and whose `loss_function` is
-`ForCausalLMLoss`. A labelled training forward then runs the model's own forward for its backbone and one position of
-logits per row, and sends the last hidden states through the head and its declared transform in checkpointed chunks of
-`logit_chunk_rows` rows, so the vocabulary-sized work peaks at one chunk, not the micro-batch. The loss is
-`ForCausalLMLoss`'s: a sum over `num_items_in_batch` when given, else the mean over supervised targets. The recorder
-logs the forward's token accuracy and no entropy. A call takes the model's own forward, logits and all, when it is not
-training, has no labels, passes positional arguments, `ignore_index` or `shift_labels`, returns a tuple, holds fewer than
-`MIN_LOGIT_CHUNKS` chunks of label rows (8, so 5,312 tokens under Muse Glimmer's head: below that the plane is small,
-the plan already keeps what it can, and the chunks only cost speed), or meets a head with a trainable parameter (a
-full fine-tune, an adapter on the head).
+`ForCausalLMLoss`, when its micro-batch (`per_device_train_batch_size` x `max_length`) can hold at least
+`MIN_LOGIT_CHUNKS` chunks of `logit_chunk_rows` rows: 8 chunks, 5,312 rows under Muse Glimmer's head. Below that the
+logits plane is small and the chunks' own cost outweighs what freeing it buys, so the run keeps the model's own
+forward; one run keeps one head path. A labelled training forward then runs the model's own forward for its backbone
+and one position of logits per row, and sends the last hidden states through the head and its declared transform in
+checkpointed chunks, so the vocabulary-sized work peaks at one chunk, not the micro-batch. The loss is
+`ForCausalLMLoss`'s: a sum over `num_items_in_batch` when given, else the mean over supervised targets. On such a run
+the recorder logs the forward's token accuracy and no entropy. A call takes the model's own forward, logits and all,
+when it is not training, has no labels, passes positional arguments, `ignore_index` or `shift_labels`, returns a tuple,
+or meets a head with a trainable parameter (a full fine-tune, an adapter on the head).
 
 ## Trainer-specific notes
 

@@ -1,6 +1,6 @@
 """A causal LM's training loss scored over its head's logits in row chunks, so a labelled training forward never holds
-the ``[tokens, vocab]`` logits plane: the forward a no-Liger SFT run takes on a GPU (:func:`install_chunked_head_loss`),
-for the model types whose labelled forward adds nothing to the causal LM loss."""
+the ``[tokens, vocab]`` logits plane: the forward a no-Liger SFT run on a GPU takes when its micro-batch is large
+(:func:`install_chunked_head_loss`), for the model types whose labelled forward adds nothing to the causal LM loss."""
 
 from __future__ import annotations
 
@@ -23,8 +23,9 @@ from halo.models.introspection.module_tree import hidden_state_backbone
 PLAIN_CAUSAL_LOSS_MODEL_TYPES = frozenset({"muse_glimmer", "qwen3"})
 # Loss keywords whose contract the chunks do not implement; a call passing one takes the model's own forward.
 _NATIVE_LOSS_KWARGS = ("ignore_index", "shift_labels")
-# The fewest chunks of ``logit_chunk_rows`` rows a micro-batch must fill to take the chunks. Below it the logits plane
-# is small, the plan already keeps what it can, and the chunked loss's own cost is a loss of speed.
+# The fewest chunks of ``logit_chunk_rows`` rows a run's micro-batch must be able to hold for the run to take the
+# chunks. Below it the logits plane is small and the chunks' own cost outweighs what freeing it buys; one run keeps
+# one head path, so a smaller micro-batch never meets a dense head the plan did not price.
 MIN_LOGIT_CHUNKS = 8
 
 
@@ -65,19 +66,19 @@ def _chunked_cross_entropy(
 
 def _takes_native_forward(model: nn.Module, args: tuple, labels, kwargs: dict) -> bool:
     """Every call but a labelled training forward by keyword that returns a dict, passes no loss keyword the chunks
-    leave out, holds at least :data:`MIN_LOGIT_CHUNKS` chunks of label rows, and meets a head with no trainable
-    parameter. A trainable head (a full fine-tune, an adapter on the head) keeps the dense projection: its gradient
-    summed over bf16 chunks, or a dropout drawn per chunk, would not be the model's own."""
+    leave out, and meets a head with no trainable parameter. A trainable head (a full fine-tune, an adapter on the
+    head) keeps the dense projection: its gradient summed over bf16 chunks, or a dropout drawn per chunk, would not be
+    the model's own."""
     return_dict = kwargs.get("return_dict")
     if return_dict is None:
         return_dict = getattr(model.config, "return_dict", True)
-    if labels is None or args or not model.training or not return_dict:
-        return True
-    head = model.get_output_embeddings()
     return (
-        any(name in kwargs for name in _NATIVE_LOSS_KWARGS)
-        or labels.numel() < MIN_LOGIT_CHUNKS * logit_chunk_rows(head.out_features)
-        or any(parameter.requires_grad for parameter in head.parameters())
+        labels is None
+        or bool(args)
+        or not model.training
+        or not return_dict
+        or any(name in kwargs for name in _NATIVE_LOSS_KWARGS)
+        or any(parameter.requires_grad for parameter in model.get_output_embeddings().parameters())
     )
 
 
@@ -115,16 +116,22 @@ def _chunked_loss_forward(model: nn.Module, forward: Callable, transform: HeadTr
     )
 
 
-def install_chunked_head_loss(model: nn.Module) -> bool:
+def install_chunked_head_loss(model: nn.Module, *, max_micro_batch_rows: int | None) -> bool:
     """Swap ``model``'s ``forward`` for :func:`_chunked_loss_forward` on this instance, returning whether it is
     installed (a second call changes nothing). The model must be of a type in :data:`PLAIN_CAUSAL_LOSS_MODEL_TYPES`
     whose ``loss_function`` is ``ForCausalLMLoss``, take ``labels`` and ``logits_to_keep``, and have a head path
-    :func:`resolve_head_transform` verifies; anything else keeps its own forward."""
+    :func:`resolve_head_transform` verifies, and the run's micro-batch must be able to hold at least
+    :data:`MIN_LOGIT_CHUNKS` chunks of rows (``max_micro_batch_rows``, None when unknown); anything else keeps its own
+    forward."""
     if getattr(model.forward, "func", None) is _chunked_loss_forward:
         return True
     if getattr(getattr(model, "config", None), "model_type", None) not in PLAIN_CAUSAL_LOSS_MODEL_TYPES:
         return False
-    if model.get_output_embeddings() is None or model.loss_function is not ForCausalLMLoss:
+    head = model.get_output_embeddings()
+    if head is None or not hasattr(head, "out_features") or model.loss_function is not ForCausalLMLoss:
+        return False
+    floor_rows = MIN_LOGIT_CHUNKS * logit_chunk_rows(head.out_features)
+    if max_micro_batch_rows is not None and max_micro_batch_rows < floor_rows:
         return False
     if not {"labels", "logits_to_keep"} <= inspect.signature(model.forward).parameters.keys():
         return False
