@@ -28,9 +28,9 @@ from halo.data.pipeline.text_rows import (
     TEXT_ROW_VALUE_TYPES,
     build_chat_row_processor,
     build_text_batch_processor,
+    build_text_row_features,
     build_text_row_processor,
     text_render_kwargs,
-    text_row_features,
 )
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -279,7 +279,7 @@ def tokenize_dataset(
     # A text batch emits no row it rejects; its fixed column types keep a worker whose rows all drop typed. Its stock
     # fast tokenizer encodes slower unpickled in a worker than as built, so forked workers take the one built here.
     text_map = (
-        {"batched": True, "features": text_row_features(TEXT_ROW_VALUE_TYPES), "lend_to_forked_workers": True}
+        {"batched": True, "features": build_text_row_features(TEXT_ROW_VALUE_TYPES), "lend_to_forked_workers": True}
         if batched
         else {}
     )

@@ -194,7 +194,7 @@ def build_text_row_processor(
     return process_row
 
 
-def text_row_features(value_types: dict[str, str]) -> Features:
+def build_text_row_features(value_types: dict[str, str]) -> Features:
     """The text batch map's features: each column a list of its integer type in ``value_types``."""
     return Features({name: List(Value(dtype)) for name, dtype in value_types.items()})
 
@@ -225,7 +225,7 @@ def _tokenize_text_batch(
     rows = []
     for chunk in _character_bounded_chunks(texts, _ENCODE_CHARACTER_BUDGET):
         rows.extend(row for ids in encode_texts(tokenizer, chunk) if (row := ids[:cap] + eos))
-    schema = text_row_features(value_types).arrow_schema
+    schema = build_text_row_features(value_types).arrow_schema
     input_ids = pa.array(rows, type=schema.field("input_ids").type)
     mask_values = np.ones(len(input_ids.values), np.dtype(value_types["attention_mask"]))
     attention_mask = pa.ListArray.from_arrays(input_ids.offsets, pa.array(mask_values))
@@ -242,7 +242,7 @@ def build_text_batch_processor(
     """Batched map for raw-text (pretraining) documents: each text encoded as the tokenizer's call on it alone, a
     trailing EOS per document so packing keeps boundaries. A non-string or empty text, or one left with no token, yields
     no row, so the map needs no filter after it. ``truncate=False`` when packing leaves the overflow to the strategy
-    (``bfd_split`` keeps it, ``bfd`` drops it). The map takes :func:`text_row_features` of
+    (``bfd_split`` keeps it, ``bfd`` drops it). The map takes :func:`build_text_row_features` of
     :data:`TEXT_ROW_VALUE_TYPES`."""
     eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
