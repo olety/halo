@@ -164,6 +164,8 @@ def test_a_head_only_run_resolves_the_default_checkpointing_plan_to_off():
     assert _args(**_head_only_clean()).gradient_checkpointing_plan == "off"
     assert _args(mtp_loss_weight=1.0).gradient_checkpointing_plan == "auto_if_eligible"
     assert _args(**_head_only_clean(gradient_checkpointing_plan="auto")).gradient_checkpointing_plan == "auto"
+    with pytest.raises(ValueError, match="mtp_train_scope"):
+        _args(mtp_train_scope="head_only")
 
 
 @pytest.mark.parametrize(

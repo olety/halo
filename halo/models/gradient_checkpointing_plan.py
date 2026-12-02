@@ -95,8 +95,8 @@ class PlanContext:
     preserves_rng_state: bool = True
     # Unpacked rows of at most max_length tokens, so a micro-batch holds at most batch x max_length (SFT's rows).
     sized_rows: bool = False
-    # moe_balancing resolved to aux_loss.
-    aux_loss_balancing: bool = False
+    # The forward weighs a router aux loss: router logits on and a positive router_aux_loss_coef.
+    router_aux_loss: bool = False
     fingerprint: dict[str, Any] = field(default_factory=dict)
 
 
@@ -157,11 +157,11 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
             "the model loops some of its layers (Inkling-2-Mini): an unchecked looped layer keeps one activation set "
             "per pass, where the plan prices one per layer"
         )
-    if ctx.aux_loss_balancing:
+    if ctx.router_aux_loss:
         reasons.append(
-            "moe_balancing resolved to aux_loss: a checkpointed layer's router aux loss adds a router gradient only "
-            "where the family carries the router-logits hand-off, and an unchecked layer's always does, so a plan "
-            "could change the gradients"
+            "the model weighs a router aux loss (output_router_logits with router_aux_loss_coef > 0, as moe_balancing: "
+            "aux_loss sets): a checkpointed layer's adds a router gradient only where the family carries the "
+            "router-logits hand-off, and an unchecked layer's always does, so a plan could change the gradients"
         )
     return reasons
 
