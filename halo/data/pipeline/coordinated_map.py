@@ -143,7 +143,10 @@ def _pickle_map_callable(fn: Callable) -> bytes:
     pickler.dispatch_table = pool_pickler.dispatch_table
     try:
         pickler.dump(fn)
-    except (pickle.PicklingError, AttributeError, TypeError):
+    except (pickle.PicklingError, AttributeError, TypeError) as exc:
+        target = fn.func if isinstance(fn, functools.partial) else fn
+        name = getattr(target, "__qualname__", type(target).__name__)
+        logger.info(f"Pickling the map callable {name} with dill, which is slower: the C pickler refused it ({exc}).")
         return bytes(ForkingPickler.dumps(fn))
     return buffer.getvalue()
 

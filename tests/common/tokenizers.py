@@ -9,7 +9,8 @@ from typing import NoReturn
 
 import pytest
 from huggingface_hub import try_to_load_from_cache
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, GenerationConfig
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer, GenerationConfig, PreTrainedTokenizerFast
 from transformers.utils.chat_template_utils import _compile_jinja_template
 
 from halo.data.turn_markers import resolve_eos_token_ids
@@ -58,6 +59,15 @@ def _missing_tokenizer_files(reference: str, revision: str | None) -> tuple[str,
         if isinstance(try_to_load_from_cache(reference, name, revision=revision), str)
     }
     return _TOKENIZER_FILES if cached == {"config.json"} else ()
+
+
+def build_word_level_tokenizer(words: Sequence[str], with_eos: bool = True) -> PreTrainedTokenizerFast:
+    """A stock fast tokenizer built in memory over ``words``, ids from 2 (0 ``[UNK]``, 1 ``</s>``): whitespace splits, so
+    blank text has no id."""
+    vocab = {"[UNK]": 0, "</s>": 1, **{word: index + 2 for index, word in enumerate(words)}}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    return PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]", eos_token="</s>" if with_eos else None)
 
 
 def try_cached_tokenizer(name: str, **kwargs):

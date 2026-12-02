@@ -5,8 +5,10 @@ bare callable, so ranks at different worker counts name one file."""
 
 import functools
 import json
+import logging
 import os
 import pickle
+import threading
 
 import pytest
 from accelerate import PartialState
@@ -76,6 +78,11 @@ class _SelfZeroing:
 
 def _plus(x, state):
     return x + state.value
+
+
+def _locked_double(x, lock):
+    with lock:
+        return 2 * x
 
 
 async def _even(row):
@@ -156,17 +163,34 @@ def test_workers_write_the_single_process_rows_under_its_cache_name(
     assert pooled_names == single_names
 
 
-def test_a_callable_without_a_closure_takes_the_c_pickler_and_a_closure_takes_dill():
+def test_a_callable_without_a_closure_takes_the_c_pickler_and_a_closure_takes_dill(caplog):
     """The C pickler runs about ten times faster than dill on a captured tokenizer's vocabulary; dill alone pickles a
-    closure, and the pool's unpickler reads both."""
+    closure, and the pool's unpickler reads both. The slower path names the callable."""
+    caplog.set_level(logging.INFO, logger="halo.data.pipeline.coordinated_map")
     by_reference = functools.partial(_below, bound=3)
     payload = coordination._pickle_map_callable(by_reference)
     assert b"dill" not in payload
     assert pickle.loads(payload)(2) is True
     assert coordination._load_map_callable(payload, "key")(2) is True
+    assert "with dill" not in caplog.text
     closure_payload = coordination._pickle_map_callable(_closure_adding(5))
     assert b"dill" in closure_payload
     assert coordination._load_map_callable(closure_payload, "key")({"x": 1}) == {"y": 6}
+    assert "map callable _closure_adding.<locals>.add with dill" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("fn", "name"),
+    [(lambda x: 2 * x, "<lambda>"), (functools.partial(_locked_double, lock=threading.Lock()), "_locked_double")],
+    ids=["module-level-lambda", "unpicklable-state"],
+)
+def test_every_callable_the_c_pickler_refuses_goes_to_dill_by_name(caplog, fn, name):
+    """A lambda fails the C pickler's lookup by name and a lock its reduction; dill pickles both."""
+    caplog.set_level(logging.INFO, logger="halo.data.pipeline.coordinated_map")
+    payload = coordination._pickle_map_callable(fn)
+    assert b"dill" in payload
+    assert coordination._load_map_callable(payload, "key")(3) == 6
+    assert f"map callable {name} with dill" in caplog.text
 
 
 def test_a_reducer_registered_with_the_pool_pickler_holds_under_the_c_pickler(monkeypatch):

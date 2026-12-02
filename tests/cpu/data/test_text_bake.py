@@ -4,16 +4,17 @@ row; any other text gets ``tokenizer(text, add_special_tokens=False, truncation=
 its slot unless packed, then the EOS, and no row when that leaves no id. Rows, order and column types match at one and
 several map workers, and through packing across its 1,000-row batches."""
 
+import functools
 import logging
 
 import pytest
 from datasets import Dataset, Features, LargeList, List, Value
-from tokenizers import Tokenizer, models, pre_tokenizers
-from transformers import PreTrainedTokenizerFast
 
+from halo.data.pipeline import text_rows
 from halo.data.pipeline.coordinated_map import coordinated_pack
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
+from tests.common.tokenizers import build_word_level_tokenizer
 
 _WORDS = [f"w{i}" for i in range(50)]
 # The types datasets inferred for the per-row map's lists.
@@ -26,12 +27,7 @@ def _isolated_datasets_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
 
 
-def _word_level_tokenizer(with_eos: bool = True) -> PreTrainedTokenizerFast:
-    """A stock fast tokenizer over ``_WORDS``: whitespace splits, so blank text has no id."""
-    vocab = {"[UNK]": 0, "</s>": 1, **{word: index + 2 for index, word in enumerate(_WORDS)}}
-    backend = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
-    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
-    return PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]", eos_token="</s>" if with_eos else None)
+_word_level_tokenizer = functools.partial(build_word_level_tokenizer, _WORDS)
 
 
 class _ScalarTokenizer:
@@ -121,6 +117,27 @@ def test_the_text_bake_writes_the_per_row_rows(
         baked = coordinated_pack(tokenized, seq_length=max_length, num_proc=num_proc).with_format("arrow")[:]
         monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "reference"))
         assert baked == coordinated_pack(reference, seq_length=max_length, num_proc=num_proc).with_format("arrow")[:]
+
+
+def test_a_batch_splits_into_runs_within_the_character_budget_and_a_longer_text_alone():
+    chunks = list(text_rows._character_bounded_chunks(["ab", "cd", "e", "fghijk", "l", "mn"], 5))
+    assert chunks == [["ab", "cd", "e"], ["fghijk"], ["l", "mn"]]
+    assert list(text_rows._character_bounded_chunks([], 5)) == []
+
+
+@pytest.mark.parametrize("num_proc", [1, 3])
+def test_a_bake_encoding_in_chunks_writes_the_per_row_rows_and_reports_the_rest(caplog, monkeypatch, num_proc):
+    """Every kit batch is over the character budget; here every batch is, and some texts alone are."""
+    caplog.set_level(logging.INFO, logger="halo.data.pipeline.rejected_rows")
+    monkeypatch.setattr(text_rows, "_ENCODE_CHARACTER_BUDGET", 16)
+    tokenizer = _word_level_tokenizer()
+    texts = _texts()
+    assert max(len(text) for text in texts if text) > 16
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=4, num_proc=num_proc)
+    tokenized = tokenize_dataset(Dataset.from_dict({"text": texts}), tokenizer, config)
+    expected = _per_row_rows(tokenizer, texts, 4, True, False)
+    assert list(tokenized["input_ids"]) == expected
+    assert f"Filtered out {len(texts) - len(expected)}/{len(texts)} examples" in caplog.text
 
 
 # A source column named like an output column, per case: its name, values and type.
