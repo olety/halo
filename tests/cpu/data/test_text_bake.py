@@ -218,10 +218,6 @@ _PER_ROW_CASES = {
         lambda: Dataset.from_dict({"text": ["w1 w2", "", "w3"]}).with_format("numpy"),
         _word_level_tokenizer,
     ),
-    "stock-fast-ids-past-int32": (
-        lambda: Dataset.from_dict({"text": ["w1 w2", "", "w3"]}),
-        lambda: build_word_level_tokenizer(["w1", "w2", "w3"], first_id=2**31 - 2),
-    ),
 }
 
 
@@ -239,6 +235,19 @@ def test_a_source_or_tokenizer_the_batch_map_does_not_take_gets_the_per_row_rows
     assert tokenized.features == expected.features
     assert tokenized.with_format("arrow")[:] == expected.with_format("arrow")[:]
     assert "Tokenizing train per row: " in caplog.text
+
+
+def test_a_stock_fast_tokenizer_with_ids_past_int32_keeps_the_per_row_map(caplog, monkeypatch):
+    """The batch map's int32 column would refuse such an id, which the per-row writer widens to int64. transformers
+    takes gigabytes to wrap a vocabulary reaching 2**31, so this tokenizer only reports one."""
+    caplog.set_level(logging.INFO, logger="halo.data.preprocessed.tokenization")
+    tokenizer = _word_level_tokenizer()
+    vocabulary = {**tokenizer.get_vocab(), "w-wide": 2**31}
+    monkeypatch.setattr(tokenizer, "get_vocab", lambda: vocabulary)
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=8, num_proc=1)
+    tokenized = tokenize_dataset(Dataset.from_dict({"text": ["w1 w2", "", "w3"]}), tokenizer, config)
+    assert "Tokenizing train per row: its vocabulary holds ids past int32" in caplog.text
+    assert list(tokenized["input_ids"]) == [[3, 4, 1], [5, 1]]
 
 
 def test_a_bake_through_a_tokenizer_that_is_not_stock_fast_says_it_maps_per_row(caplog):
