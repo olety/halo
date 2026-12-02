@@ -28,7 +28,8 @@ EP_BUDGET_FRACTION = 0.75
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
-# A matmul whose inner or output width is below this is not kept: LoRA's rank-r projections cost little to recompute.
+# A matmul whose inner or output width is below this is not kept: LoRA's rank-r projections (r <= 64 in Halo's recipes)
+# cost little to recompute, and a power of two four times that rank leaves room for larger ones.
 SELECTIVE_MIN_WIDTH = 256
 # Kept by the high-K mode: recompute saved per byte kept is K FLOPs for any `[S, K] @ [K, N]`, so a wide contraction
 # into a narrow output (an MLP down projection, GQA's k and v) returns the most per byte.
@@ -179,7 +180,7 @@ def _matmul_widths(op, args: tuple) -> tuple[int, int] | None:
     return operands[0].shape[1], operands[1].shape[1]
 
 
-def keeps_matmul(widths: tuple[int, int] | None, mode: LayerCheckpointingMode) -> bool:
+def is_kept_matmul(widths: tuple[int, int] | None, mode: LayerCheckpointingMode) -> bool:
     """Whether a selective ``mode`` keeps a matmul of these ``(K, N)`` widths; a function of the shapes alone, so the
     forward and its recompute select the same ops."""
     if widths is None or mode not in SELECTIVE_MODES:
@@ -192,7 +193,7 @@ def keeps_matmul(widths: tuple[int, int] | None, mode: LayerCheckpointingMode) -
 
 def _selective_policy(mode: LayerCheckpointingMode) -> Callable:
     def policy(ctx, op, *args, **kwargs) -> CheckpointPolicy:
-        if keeps_matmul(_matmul_widths(op, args), mode):
+        if is_kept_matmul(_matmul_widths(op, args), mode):
             return CheckpointPolicy.MUST_SAVE
         return CheckpointPolicy.PREFER_RECOMPUTE
 
@@ -212,12 +213,12 @@ class MatmulOutputBytes(TorchDispatchMode):
         widths = _matmul_widths(func, args)
         if widths is not None and isinstance(out, torch.Tensor):
             for mode in SELECTIVE_MODES:
-                if keeps_matmul(widths, mode):
+                if is_kept_matmul(widths, mode):
                     self.kept[mode] += out.numel() * out.element_size()
         return out
 
 
-def make_selective_checkpoint_func(inner: Callable, mode: LayerCheckpointingMode) -> Callable:
+def build_selective_checkpoint_func(inner: Callable, mode: LayerCheckpointingMode) -> Callable:
     """``inner`` (the layer's non-reentrant checkpoint function, scoped or bare) under ``mode``'s selective policy.
     The kept outputs come back unchanged on recompute; a later in-place write to one raises there, as the contexts
     refuse a mutated cache entry."""
@@ -452,6 +453,6 @@ def apply_checkpointing_policy(model: torch.nn.Module, layer_modes: Sequence[int
         mode = LayerCheckpointingMode(raw)
         base = _base_checkpoint_func(layer)
         selective = mode in SELECTIVE_MODES
-        layer._gradient_checkpointing_func = make_selective_checkpoint_func(base, mode) if selective else base
+        layer._gradient_checkpointing_func = build_selective_checkpoint_func(base, mode) if selective else base
         layer.gradient_checkpointing = mode is not LayerCheckpointingMode.UNCHECKPOINTED
     return sum(layer.gradient_checkpointing for layer in layers)
