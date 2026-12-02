@@ -112,8 +112,9 @@ def _tokenizer_content_sig(val: Any) -> str | None:
 
 
 def _leaf_tokenizer_identity(val: Any) -> str | None:
-    """Signature for a bare tokenizer, or None. The template hash and special-token ids catch overrides that change
-    baked ids at identical content; the source term is the content hash, not a path a resume repoints."""
+    """Signature for a bare tokenizer, or None. The template hash, special-token ids and ``split_special_tokens`` catch
+    overrides that change baked ids at identical content; the source term is the content hash, not a path a resume
+    repoints."""
     name_or_path = getattr(val, "name_or_path", None)
     vocab_size = getattr(val, "vocab_size", None)
     if name_or_path is None and vocab_size is None:
@@ -124,7 +125,14 @@ def _leaf_tokenizer_identity(val: Any) -> str | None:
         length = None
     specials = ":".join(
         str(getattr(val, attr, None))
-        for attr in ("bos_token_id", "eos_token_id", "pad_token_id", "padding_side", "truncation_side")
+        for attr in (
+            "bos_token_id",
+            "eos_token_id",
+            "pad_token_id",
+            "padding_side",
+            "truncation_side",
+            "split_special_tokens",
+        )
     )
     source = _tokenizer_content_sig(val) or name_or_path
     return f"{type(val).__name__}:{source}:{vocab_size}:{length}:{_template_sig(getattr(val, 'chat_template', None))}:{specials}"
