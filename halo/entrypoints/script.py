@@ -255,6 +255,7 @@ def configure_balancing_and_build_callbacks(
             packed_rows=packed_rows,
             multimodal_rows=multimodal_rows,
             sized_rows=sized_rows,
+            balancing_mode=balancing_mode,
             refuse_unplannable=args.gradient_checkpointing_plan == "auto",
         )
         if plan_callback is not None:

@@ -45,6 +45,7 @@ from halo.models.gradient_checkpointing_plan import (
     resolve_layer_modes,
 )
 from halo.models.introspection.loops import is_looped
+from halo.models.moe.balancing import BalancingMode
 from halo.runtime.consensus import (
     DeferredRankFailure,
     agree_across_ranks,
@@ -278,9 +279,11 @@ def build_plan_context(
     packed_rows: bool,
     multimodal_rows: bool,
     sized_rows: bool = False,
+    balancing_mode: BalancingMode = "none",
 ) -> PlanContext:
     """The refusal facts of this run, ``packed_rows`` and ``multimodal_rows`` as its collator builds them;
-    ``sized_rows``: the script drops every row over ``max_length``, which holds once ``max_length`` is set."""
+    ``sized_rows``: the script drops every row over ``max_length``, which holds once ``max_length`` is set;
+    ``balancing_mode``: ``moe_balancing`` as resolved."""
     gc_kwargs = training_config.gradient_checkpointing_kwargs or {}
     return PlanContext(
         num_layers=len(plan_layers(model)),
@@ -299,6 +302,7 @@ def build_plan_context(
         sized_rows=sized_rows
         and rank_micro_batch_tokens(1, getattr(training_config, "max_length", None), parallelism_config.cp_size)
         is not None,
+        aux_loss_balancing=balancing_mode == "aux_loss",
     )
 
 
@@ -460,6 +464,7 @@ def build_gradient_checkpointing_plan_callback(
     packed_rows: bool,
     multimodal_rows: bool,
     sized_rows: bool = False,
+    balancing_mode: BalancingMode = "none",
     refuse_unplannable: bool = True,
 ) -> GradientCheckpointingPlanCallback | None:
     """COLLECTIVE: the callback, floored by the record in ``output_dir`` and budgeted on the world's smallest device.
@@ -474,6 +479,7 @@ def build_gradient_checkpointing_plan_callback(
         packed_rows=packed_rows,
         multimodal_rows=multimodal_rows,
         sized_rows=sized_rows,
+        balancing_mode=balancing_mode,
     )
     on_gpu = _trains_on_gpu(training_config)
     if not refuse_unplannable:

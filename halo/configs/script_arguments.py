@@ -284,9 +284,10 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
             "one plan for every rank; a relaunch into the same output_dir after an unfinished run plans in less "
             "budget and holds less. SFT rows, packed or bounded by max_length, on a GPU only; refused under PP, "
             "torch_compile, auto_find_batch_size, RL rollouts, multimodal rows, activation offload, an explicit "
-            "every_n_layers, model-level checkpointing or gradient_checkpointing off. auto_if_eligible (the "
-            "default): auto on a checkpointed SFT run whose rows are packed or bounded by max_length, where nothing "
-            "refuses it; every other run keeps the configured checkpointing. off: the configured checkpointing. "
+            "every_n_layers, moe_balancing resolved to aux_loss, model-level checkpointing or gradient_checkpointing "
+            "off. auto_if_eligible (the default): auto on a checkpointed SFT run whose rows are packed or bounded by "
+            "max_length, where nothing refuses it; every other run keeps the configured checkpointing. off: the "
+            "configured checkpointing. "
             "See agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback."
         },
     )

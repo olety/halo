@@ -634,6 +634,7 @@ _CLEAN = PlanContext(
         {"multimodal_rows": True},
         {"looped_layers": True},
         {"preserves_rng_state": False},
+        {"aux_loss_balancing": True},
     ],
 )
 def test_each_refusal_fires_alone(change):
@@ -989,6 +990,7 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
         ),
         "loops": build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])),
         "preserve_rng_state": build(sft(packing=True, gradient_checkpointing_kwargs={"preserve_rng_state": False})),
+        "aux_loss": build(sft(packing=True), balancing_mode="aux_loss"),
     }
     for word, context in refused.items():
         reasons = refusal_reasons(context)
@@ -1197,6 +1199,26 @@ def test_the_builder_needs_a_gpu_unless_the_default_keeps_the_configured_checkpo
             build()
 
 
+def test_the_default_keeps_an_aux_loss_runs_checkpointing_and_auto_refuses_it(tmp_path):
+    """A checkpointed layer's aux loss adds a router gradient only through the hand-off, so a run balancing by
+    aux_loss takes no plan: on a GPU the default returns before reading the device, and auto raises."""
+    config = SFTConfig(output_dir=str(tmp_path), bf16=False, gradient_checkpointing=True)
+    build = functools.partial(
+        build_gradient_checkpointing_plan_callback,
+        config,
+        _enabled("moe"),
+        ParallelismConfig(),
+        _PlainTrainer,
+        packed_rows=True,
+        multimodal_rows=False,
+        balancing_mode="aux_loss",
+    )
+    with mock.patch.object(torch.cuda, "is_available", return_value=True):
+        assert build(refuse_unplannable=False) is None
+        with pytest.raises(ValueError, match="moe_balancing resolved to aux_loss"):
+            build()
+
+
 def test_the_script_hands_the_plan_the_rows_its_caller_names():
     context = ScriptContext(
         parallelism_config=ParallelismConfig(),
@@ -1219,6 +1241,7 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
             "packed_rows": True,
             "multimodal_rows": True,
             "sized_rows": False,
+            "balancing_mode": "none",
             "refuse_unplannable": True,
         }
         # A script that names no rows (every trainer but SFT) hands the plan unpacked text rows, which it refuses.
@@ -1227,6 +1250,7 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
             "packed_rows": False,
             "multimodal_rows": False,
             "sized_rows": False,
+            "balancing_mode": "none",
             "refuse_unplannable": True,
         }
         # The default reaches only a checkpointed run whose rows are packed or sized, and adds no callback where the
