@@ -148,7 +148,7 @@ def test_a_forked_worker_takes_a_lent_callable_and_unpickles_any_other(monkeypat
         lend_to_forked_workers=lend,
     )
     assert mapped["unpickled"] == [not lend] * len(_ROWS)
-    assert not coordination._lent_map_callables
+    assert not coordination._lending_maps
 
 
 @pytest.mark.parametrize("lend", [False, True], ids=["unpickled", "lent"])
@@ -178,21 +178,23 @@ def test_a_failing_lent_map_withdraws_its_callable(monkeypatch, tmp_path):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
     with pytest.raises(ValueError, match="a row the map refuses"):
         coordinated_map(_ROWS, _failing, desc="failing", num_proc=_WORKERS, lend_to_forked_workers=True)
-    assert not coordination._lent_map_callables
+    assert not coordination._lending_maps
 
 
 def test_a_map_alongside_under_a_lent_cache_name_leaves_the_lender_in_place():
-    """Each map's tasks load its own callable: the lender's the lent one, the other's its unpickled copy."""
+    """Each map's tasks load its own callable, the lender's the lent one, though the two pickle to the same bytes."""
     first, second = (
-        coordination._PickledOnceCallable(_marked, {"state": _UnpickledMark(tag=tag)}, "one cache name", lendable=True)
-        for tag in ("first", "second")
+        coordination._PickledOnceCallable(
+            _marked, {"state": _UnpickledMark(tag="same")}, "one cache name", lendable=True
+        )
+        for _ in range(2)
     )
     with first.lent_to_forked_workers():
         with second.lent_to_forked_workers():
             assert pickle.loads(pickle.dumps(first)) is first._fn
-            assert pickle.loads(pickle.dumps(second))({"x": 0}) == {"unpickled": True, "tag": "second"}
+            assert pickle.loads(pickle.dumps(second))({"x": 0}) == {"unpickled": True, "tag": "same"}
         assert pickle.loads(pickle.dumps(first)) is first._fn
-    assert not coordination._lent_map_callables
+    assert not coordination._lending_maps
 
 
 @pytest.mark.parametrize("lend", [False, True], ids=["unpickled", "lent"])

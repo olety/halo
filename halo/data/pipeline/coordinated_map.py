@@ -42,9 +42,8 @@ logger = logging.getLogger(__name__)
 
 # Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
 _scratch_cache_dir: str | None = None
-# The callables that running multi-worker maps lend to the workers this process forks, by cache name, each beside the
-# bytes its own map's tasks carry.
-_lent_map_callables: dict[str, tuple[bytes, Callable]] = {}
+# The running multi-worker maps that lend their callables to the workers this process forks, by cache name.
+_lending_maps: dict[str, "_PickledOnceCallable"] = {}
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
@@ -155,13 +154,15 @@ def _pickle_map_callable(fn: Callable) -> bytes:
 
 
 def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
-    """The bare callable a :class:`_PickledOnceCallable` pickled: in a worker forked while a map lends its callable
-    under ``cache_key``, that callable for a task carrying the bytes the lender pickled; else ``payload``'s. Matched on
-    the bytes, not the name alone, which two maps can share."""
-    lent = _lent_map_callables.get(cache_key)
-    if lent is not None and lent[0] == payload:
-        return lent[1]
+    """The bare callable a :class:`_PickledOnceCallable` pickled; ``cache_key`` only enters the fingerprint."""
     return ForkingPickler.loads(payload)
+
+
+def _load_lent_map_callable(payload: bytes, cache_key: str) -> Callable:
+    """The callable of the map lending under ``cache_key``, whose task this is, in a worker forked while it lends;
+    else ``payload``'s."""
+    lender = _lending_maps.get(cache_key)
+    return lender._fn if lender is not None else ForkingPickler.loads(payload)
 
 
 class _PickledOnceCallable:
@@ -173,35 +174,35 @@ class _PickledOnceCallable:
         self._fn = functools.partial(fn, **fn_kwargs) if fn_kwargs else fn
         self._cache_key = cache_key
         self._lendable = lendable
+        self._lending = False
         self._payload: bytes | None = None
 
     def __call__(self, *args, **kwargs):
         return self._fn(*args, **kwargs)
 
     def __reduce__(self):
-        return _load_map_callable, (self._pickled(), self._cache_key)
-
-    @contextlib.contextmanager
-    def lent_to_forked_workers(self):
-        """For its block, a worker forked from this process takes this callable for this map's tasks instead of
-        unpickling it, unless a map running alongside already lends one under the same cache name."""
-        if self._cache_key in _lent_map_callables:
-            yield
-            return
-        # Pickled before the pool forks, so a worker holds the bytes this map's tasks carry.
-        _lent_map_callables[self._cache_key] = (self._pickled(), self._fn)
-        try:
-            yield
-        finally:
-            del _lent_map_callables[self._cache_key]
-
-    def _pickled(self) -> bytes:
         if self._payload is None:
             # dill and the C pickler rebuild some callables differently (an ndarray subclass's attributes, a class
             # defined in __main__): only a callable whose state survives a fork, which a lending map holds, takes the
             # faster C pickler; any other keeps the bytes of the pickler the pool's task queue uses.
             self._payload = _pickle_map_callable(self._fn) if self._lendable else bytes(ForkingPickler.dumps(self._fn))
-        return self._payload
+        load = _load_lent_map_callable if self._lending else _load_map_callable
+        return load, (self._payload, self._cache_key)
+
+    @contextlib.contextmanager
+    def lent_to_forked_workers(self):
+        """For its block, a worker forked from this process takes this callable instead of unpickling it, unless a
+        map running alongside lends under the same cache name: this map's workers then unpickle theirs."""
+        # One atomic call claims the name, so of two maps only the claimant sends tasks that take a loan and clears it.
+        if _lending_maps.setdefault(self._cache_key, self) is not self:
+            yield
+            return
+        self._lending = True
+        try:
+            yield
+        finally:
+            self._lending = False
+            del _lending_maps[self._cache_key]
 
 
 def _remove_columns_by_split(
@@ -301,8 +302,8 @@ def coordinated_map(
     """COLLECTIVE: a deterministically-cached ``dataset.map``; ``cache_key_extras`` keys the output-affecting tunables
     the function's source and closure do not show. ``lend_to_forked_workers`` hands a forked worker the callable
     itself, not an unpickled copy, and pickles it with the C pickler, for a callable whose state survives a fork, keeps
-    no state from one batch to the next, and whose cache name fixes its output: a map running alongside under the same
-    name lends its own."""
+    no state from one batch to the next, and whose cache name fixes its output: while another map lends under the same
+    name, this map's workers unpickle theirs."""
     return _cached_map_or_filter(
         "map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras, lend_to_forked_workers
     )
