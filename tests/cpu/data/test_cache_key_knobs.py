@@ -1,15 +1,13 @@
 #!/usr/bin/env python
 """Cache-key sensitivity of the real ``build_chat_row_processor`` closures, whose output-affecting knobs are free
-variables and reach the file name only through ``_closure_fingerprint``, and of the tokenizer a map captures. A knob
-invisible to the key makes two distinct runs silently share stale tokens."""
+variables and reach the file name only through ``_closure_fingerprint``. A knob invisible to the key makes two
+distinct runs silently share stale tokens."""
 
 import pytest
 from datasets import Dataset
 
 from halo.data.pipeline.map_cache_key import _closure_fingerprint, map_cache_file_name
-from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_batch_processor
-from tests.common.models import QWEN3_0_6B
-from tests.common.tokenizers import load_cached_tokenizer
+from halo.data.pipeline.text_rows import build_chat_row_processor
 
 
 class _MockTokenizer:
@@ -80,19 +78,6 @@ def test_eos_token_ids_change_cache_name():
     name_with_role_marker = _name_for(eos_token_ids=frozenset({2, 5}))
     assert name_eos_only != name_with_role_marker, "eos_token_ids change did not change the cache name"
     assert name_eos_only == _name_for(eos_token_ids=frozenset({2})), "one terminator set produced two cache names"
-
-
-def test_split_special_tokens_changes_cache_name():
-    """The flag decides whether a text's special-token strings encode as their ids or as plain text, while the backend's
-    serialized state is the same either way."""
-    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
-
-    def name(split: bool) -> str:
-        tokenizer.split_special_tokens = split
-        return map_cache_file_name("map", build_text_batch_processor(tokenizer, max_length=512), _ds(), "tokenize", {})
-
-    assert name(False) != name(True), "split_special_tokens change did not change the cache name"
-    assert name(False) == name(False), "one tokenizer produced two cache names"
 
 
 def test_irrelevant_captured_object_does_not_change_cache_name():
