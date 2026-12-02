@@ -310,6 +310,23 @@ def test_a_multi_worker_text_bake_lends_its_callable_to_its_workers_only_from_th
     assert len(lent) == lends
 
 
+@pytest.mark.parametrize("num_proc", [1, 2])
+def test_each_special_token_mode_bakes_the_per_row_rows_of_that_mode(monkeypatch, tmp_path, num_proc):
+    """Unsplit, a special token's text bakes to its id; split, to the ids of its text. At two workers the forked
+    workers take the tokenizer the bake was handed, its mode included. The cache name does not hold the mode, so each
+    bakes into its own cache."""
+    texts = ["w1 <s1> w2", "<s1>", "w3"] * 4
+    baked = {}
+    for split in (False, True):
+        tokenizer = build_word_level_tokenizer(_WORDS, special_tokens=["<s1>"])
+        tokenizer.split_special_tokens = split
+        monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / f"split-{split}"))
+        config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=8, num_proc=num_proc)
+        baked[split] = list(tokenize_dataset(Dataset.from_dict({"text": texts}), tokenizer, config)["input_ids"])
+        assert baked[split] == _per_row_rows(tokenizer, texts, 8, True, False)
+    assert baked[False] != baked[True]
+
+
 def test_a_text_bake_without_its_text_field_names_the_field():
     config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=8)
     with pytest.raises(ValueError, match=r"Every example in the 'train' split was dropped.*text_field"):
