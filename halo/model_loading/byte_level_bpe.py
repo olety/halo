@@ -103,7 +103,7 @@ def _compiled_library() -> ctypes.CDLL:
         raise OSError("no C compiler (cc or gcc) on PATH")
     with tempfile.TemporaryDirectory(prefix="halo-byte-level-bpe-") as directory:
         target = str(Path(directory) / "byte_level_bpe.so")
-        command = [compiler, "-O3", "-march=native", "-shared", "-fPIC", "-std=c11", "-o", target, str(_SOURCE)]
+        command = [compiler, "-O3", "-shared", "-fPIC", "-std=c11", "-o", target, str(_SOURCE)]
         subprocess.run(command, check=True, capture_output=True, text=True)
         library = ctypes.CDLL(target)
     for name, (result, arguments) in _SIGNATURES.items():
