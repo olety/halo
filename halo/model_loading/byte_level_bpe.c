@@ -191,16 +191,19 @@ static void emit_word(bpe_model *m, const uint8_t *p, int64_t n) {
     }
 }
 
+static int continues(const uint8_t *t, int64_t i, int64_t e) { return i < e && (t[i] & 0xC0) == 0x80; }
+
 /* The regex class of the character at t[i] (i < e), and its byte length in *len: an ASCII one by byte_class, a simple
- * one by latin1_class or as OTHER (all of U+2010-U+2027 and U+2030-U+205E); any other character is HIGH. */
+ * one by latin1_class or as OTHER (all of U+2010-U+2027 and U+2030-U+205E); any other character, or a byte that does
+ * not start a valid one, is HIGH. */
 static uint8_t char_class(const bpe_model *m, const uint8_t *t, int64_t i, int64_t e, int64_t *len) {
     *len = 1;
     if (t[i] < 0x80) return m->byte_class[t[i]];
-    if ((t[i] == 0xC2 || t[i] == 0xC3) && i + 1 < e && (t[i] == 0xC3 || t[i + 1] >= 0xA0)) {
+    if ((t[i] == 0xC2 || t[i] == 0xC3) && continues(t, i + 1, e) && (t[i] == 0xC3 || t[i + 1] >= 0xA0)) {
         *len = 2;
         return m->latin1_class[((t[i] & 0x1F) << 6 | (t[i + 1] & 0x3F)) - 0xA0];
     }
-    if (t[i] == 0xE2 && i + 2 < e) {
+    if (t[i] == 0xE2 && continues(t, i + 1, e) && continues(t, i + 2, e)) {
         uint32_t c = 0x2000 | (uint32_t)(t[i + 1] & 0x3F) << 6 | (t[i + 2] & 0x3F);
         if ((c >= 0x2010 && c <= 0x2027) || (c >= 0x2030 && c <= 0x205E)) {
             *len = 3;
@@ -495,11 +498,24 @@ static void *gather_rows(void *arg) {
                 n = ids[i] >= 0 ? 1 : spans[-ids[i]] - spans[-ids[i] - 1];
                 n = n < left ? n : left;
                 if (ids[i] >= 0) *out = ids[i];
-                else memcpy(out, j->span_ids + spans[-ids[i] - 1], sizeof(int32_t) * (size_t)n);
+                else if (n) memcpy(out, j->span_ids + spans[-ids[i] - 1], sizeof(int32_t) * (size_t)n);
             }
-            memcpy(out, j->eos, sizeof(int32_t) * (size_t)j->n_eos);
+            if (j->n_eos) memcpy(out, j->eos, sizeof(int32_t) * (size_t)j->n_eos);
         }
     return NULL;
+}
+
+/* Frees the buffers of the last encode's rows; the word caches stay. */
+void bpe_release(bpe_model *m) {
+    for (int32_t t = 0; t < m->n_workers; t++) {
+        bpe_model *w = &m->workers[t];
+        free(w->ids); free(w->spans);
+        w->ids = NULL; w->spans = NULL;
+        w->n_ids = w->ids_cap = w->n_spans = w->spans_cap = 0;
+    }
+    free(m->rows);
+    m->rows = NULL;
+    m->rows_cap = 0;
 }
 
 /* The last encode's rows with span k's ids (span_ids[span_offsets[k] : span_offsets[k + 1]], worker w's spans from

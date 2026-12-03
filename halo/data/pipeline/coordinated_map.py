@@ -117,22 +117,27 @@ def datasets_cache_dir() -> str:
 
 
 def file_backed(dataset: Dataset, num_proc: int | None) -> Dataset:
-    """``dataset``, or, where a multi-process map would pickle its in-memory table of over 64 MiB to every worker, its
-    rows written once to an Arrow file in the datasets cache named by its fingerprint and mapped from there, the cache
-    stamp kept. A formatted dataset stays as it is."""
+    """COLLECTIVE where it writes: ``dataset``, or, where a multi-process map would pickle its in-memory table of over
+    64 MiB to every worker, its rows written by the load rank to an Arrow file in the datasets cache named by its
+    fingerprint and mapped from there by every rank, the cache stamp kept. A formatted dataset stays as it is."""
     if not _maps_in_workers(num_proc) or dataset.cache_files or dataset.format["type"] is not None:
         return dataset
     if dataset.data.nbytes <= _IN_MEMORY_MAP_BYTES:
         return dataset
     path = os.path.join(datasets_cache_dir(), f"in-memory-{dataset._fingerprint}.arrow")
-    if not os.path.exists(path):
-        table = dataset.data.table if dataset._indices is None else dataset.data.table.take(dataset._indices.column(0))
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        scratch = f"{path}.tmp-{uuid.uuid4().hex}"
-        with pa.ipc.new_stream(scratch, table.schema) as writer:
-            writer.write_table(table)
-        os.replace(scratch, path)
-    backed = Dataset.from_file(path, info=dataset.info, split=dataset.split)
+
+    def write_once() -> Dataset:
+        if not os.path.exists(path):
+            table = dataset.data.table
+            table = table if dataset._indices is None else table.take(dataset._indices.column(0))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            scratch = f"{path}.tmp-{uuid.uuid4().hex}"
+            with pa.ipc.new_stream(scratch, table.schema) as writer:
+                writer.write_table(table)
+            os.replace(scratch, path)
+        return Dataset.from_file(path, info=dataset.info, split=dataset.split)
+
+    backed = run_load_rank_first(write_once, "writing an in-memory table to the datasets cache")
     if getattr(dataset, CACHE_KEY_ATTR, None):
         stamp_cache_key(backed, getattr(dataset, CACHE_KEY_ATTR))
     return backed

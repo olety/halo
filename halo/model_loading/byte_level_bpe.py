@@ -4,8 +4,10 @@ soon as the library is loaded. It encodes an Arrow string column on threads; the
 backend. A tokenizer it does not cover, or a host without a C compiler, keeps the Rust backend, with a warning."""
 
 import concurrent.futures
+import contextlib
 import ctypes
 import functools
+import hashlib
 import itertools
 import json
 import logging
@@ -34,13 +36,13 @@ _PRE_TOKENIZER_STEPS = (
 )
 _BPE_SETTINGS = {"type": "BPE", "dropout": None, "byte_fallback": False, "ignore_merges": False}
 _SOURCE = Path(__file__).with_suffix(".c")
-# Encoders a raw-text bake starts building while its input loads, by their tokenizer's id: the tokenizer, and the
-# build, which returns the serialization it read and the encoder.
-_prebuilt_encoders: dict[int, tuple[PreTrainedTokenizer, concurrent.futures.Future]] = {}
+# The encoder builds prebuild_byte_level_bpe_encoder started; the next resolve or join takes them.
+_prebuilds: list["_Prebuild"] = []
 _P, _I64, _I32 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32
 _SIGNATURES = {
     "bpe_build": (_P, [_P, _P, _P, _P, _I64, _P, _P, _I32]),
     "bpe_free": (None, [_P]),
+    "bpe_release": (None, [_P]),
     "bpe_add_self_tokens": (_I64, [_P, _P, _P, _P, _I64]),
     "bpe_encode": (_I64, [_P, _P, _P, _P, _I64, _I32]),
     "bpe_spans": (_I64, [_P, _I32, _P]),
@@ -139,32 +141,42 @@ def _addresses(*arrays: np.ndarray) -> list[int]:
     return [array.ctypes.data for array in arrays]
 
 
-class ByteLevelBpeEncoder:
-    """One tokenizer's C encoder in this process. It pickles as the tokenizer, rebuilt where it is unpickled."""
+def _encoder_tables(spec: dict) -> dict:
+    """The arrays the C model is built from, of a tokenizer serialization the gate passed. A vocabulary entry holding a
+    character outside the byte table reads as other bytes; the C side keeps a token only where those bytes' own BPE
+    gives its id, so the token table holds exact ids either way."""
+    vocab, added = spec["model"]["vocab"], spec["added_tokens"]
+    contents = [token["content"].encode() for token in added]
+    tokens = "".join(vocab).translate(_BYTE_OF_CHARACTER).encode("latin-1", "replace")
+    return {
+        "byte_ids": np.array([vocab[character] for character in _byte_characters()], np.int32),
+        "merges": _merge_ids(spec["model"]).astype(np.int32),
+        "added": np.frombuffer(b"".join(contents) + b"\0", np.uint8),
+        "added_offsets": np.array([0, *itertools.accumulate(map(len, contents))], np.int32),
+        "tokens": np.frombuffer(tokens + b"\0", np.uint8),
+        "token_offsets": np.array([0, *itertools.accumulate(map(len, vocab))], np.int64),
+        "token_ids": np.fromiter(vocab.values(), np.int32, len(vocab)),
+        "added_tokens": sorted((token["id"], token["content"], token["normalized"]) for token in added),
+    }
 
-    def __init__(self, tokenizer: PreTrainedTokenizer, spec: dict, library: ctypes.CDLL):
-        vocab = spec["model"]["vocab"]
-        byte_ids = np.array([vocab[character] for character in _byte_characters()], np.int32)
-        merges = _merge_ids(spec["model"]).astype(np.int32)
-        added = [token["content"].encode() for token in spec["added_tokens"]]
-        added_bytes = np.frombuffer(b"".join(added) + b"\0", np.uint8)
-        added_offsets = np.array([0, *itertools.accumulate(map(len, added))], np.int32)
-        tables = _addresses(byte_ids, *merges)
-        model = library.bpe_build(*tables, merges.shape[1], *_addresses(added_bytes, added_offsets), len(added))
+
+class ByteLevelBpeEncoder:
+    """One tokenizer's C encoder in this process, from :func:`_encoder_tables` of its serialization, whose digest is
+    ``identity``. It pickles as the tokenizer, rebuilt where it is unpickled."""
+
+    def __init__(self, tokenizer: PreTrainedTokenizer, tables: dict, library: ctypes.CDLL, identity: str):
+        merges, added, added_offsets = tables["merges"], tables["added"], tables["added_offsets"]
+        build = [*_addresses(tables["byte_ids"], *merges), merges.shape[1], *_addresses(added, added_offsets)]
+        model = library.bpe_build(*build, len(added_offsets) - 1)
         if not model:
             raise MemoryError("bpe_build could not allocate the encoder's tables")
         weakref.finalize(self, library.bpe_free, model)
-        # An entry holding a character outside the byte table reads as other bytes; the C side keeps an entry only
-        # where those bytes' own BPE gives its id, so the table holds exact ids either way.
-        tokens = np.frombuffer(
-            "".join(vocab).translate(_BYTE_OF_CHARACTER).encode("latin-1", "replace") + b"\0", np.uint8
-        )
-        token_offsets = np.array([0, *itertools.accumulate(map(len, vocab))], np.int64)
-        token_ids = np.fromiter(vocab.values(), np.int32, len(vocab))
-        if library.bpe_add_self_tokens(model, *_addresses(tokens, token_offsets, token_ids), len(vocab)) < 0:
+        token_ids = tables["token_ids"]
+        token_table = _addresses(tables["tokens"], tables["token_offsets"], token_ids)
+        if library.bpe_add_self_tokens(model, *token_table, len(token_ids)) < 0:
             raise MemoryError("bpe_add_self_tokens could not allocate the encoder's token table")
         self._tokenizer, self._library, self._model = tokenizer, library, model
-        self._added_tokens = _added_tokens(tokenizer)
+        self._added_tokens, self.identity = tables["added_tokens"], identity
         self._lock = threading.Lock()
 
     def encode_column(
@@ -191,6 +203,7 @@ class ByteLevelBpeEncoder:
         library, model, rows = self._library, self._model, len(starts)
         with self._lock:
             if library.bpe_encode(model, *_addresses(data, starts, ends), rows, threads) < 0:
+                library.bpe_release(model)
                 raise MemoryError("the C encoder could not grow its buffers")
             spans = [np.empty(2 * library.bpe_spans(model, worker, None), np.int64) for worker in range(threads)]
             for worker, pairs in enumerate(spans):
@@ -207,6 +220,7 @@ class ByteLevelBpeEncoder:
             out_starts = np.concatenate(([0], np.cumsum(lengths)))
             ids = np.empty(int(out_starts[-1]), np.int32)
             library.bpe_gather(model, *arguments, len(eos), *_addresses(lengths, out_starts, ids))
+            library.bpe_release(model)
         self._tokenizer._eventual_warn_about_too_long_sequence(range(longest), None, True)
         return ids, np.concatenate(([0], np.cumsum(lengths[lengths > 0])))
 
@@ -214,45 +228,66 @@ class ByteLevelBpeEncoder:
         return resolve_byte_level_bpe_encoder, (self._tokenizer,)
 
 
-def _build_encoder(tokenizer: PreTrainedTokenizer, serialized: str | None) -> ByteLevelBpeEncoder | None:
-    stock = serialized is not None
+def _build_encoder(tokenizer: PreTrainedTokenizer, serialized: str | None) -> tuple[ByteLevelBpeEncoder | None, str]:
+    """The encoder of ``tokenizer`` serialized as ``serialized`` (None: not a stock fast tokenizer), or why none. The
+    gate runs first; the compiler only then, on a thread, while the tables are made."""
+    spec = json.loads(serialized) if serialized is not None else None
+    reason = _unsupported_reason(spec) if spec else f"{type(tokenizer).__name__} is not a stock fast tokenizer"
+    if reason is not None:
+        return None, reason
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
-        library = pool.submit(_compiled_library) if stock else None
-        spec = json.loads(serialized) if stock else None
-        reason = _unsupported_reason(spec) if spec else f"{type(tokenizer).__name__} is not a stock fast tokenizer"
-        if reason is None:
-            try:
-                return ByteLevelBpeEncoder(tokenizer, spec, library.result())
-            except (OSError, AttributeError, subprocess.CalledProcessError) as exc:
-                lines = (getattr(exc, "stderr", None) or "").strip().splitlines()
-                reason = f"byte_level_bpe.c did not build ({lines[0] if lines else exc})"
-    logger.warning(f"Tokenizing raw text with the Rust backend alone: {reason}.")
-    return None
+        library = pool.submit(_compiled_library)
+        tables, identity = _encoder_tables(spec), hashlib.md5(serialized.encode()).hexdigest()
+        try:
+            return ByteLevelBpeEncoder(tokenizer, tables, library.result(), identity), ""
+        except (OSError, AttributeError, subprocess.CalledProcessError) as exc:
+            lines = (getattr(exc, "stderr", None) or "").strip().splitlines()
+            return None, f"byte_level_bpe.c did not build ({lines[0] if lines else exc})"
 
 
 def _serialized(tokenizer: PreTrainedTokenizer) -> str | None:
     return tokenizer.backend_tokenizer.to_str() if is_stock_fast_tokenizer(tokenizer) else None
 
 
-def _build_serialized(tokenizer: PreTrainedTokenizer) -> tuple[str | None, ByteLevelBpeEncoder | None]:
-    serialized = _serialized(tokenizer)
-    return serialized, _build_encoder(tokenizer, serialized)
+class _Prebuild(threading.Thread):
+    """An encoder build on its own thread, from a serialization read before it started; it reads nothing else of the
+    tokenizer. A build that raises leaves ``built`` None, and the caller builds again."""
+
+    def __init__(self, tokenizer: PreTrainedTokenizer, serialized: str):
+        super().__init__(name="byte-level-bpe-prebuild")
+        self.tokenizer, self.serialized, self.built = tokenizer, serialized, None
+
+    def run(self) -> None:
+        with contextlib.suppress(Exception):
+            self.built = _build_encoder(self.tokenizer, self.serialized)
+
+
+def join_byte_level_bpe_prebuilds() -> list[_Prebuild]:
+    """Waits for every build :func:`prebuild_byte_level_bpe_encoder` started and hands them over, so none runs on."""
+    joined = []
+    while _prebuilds:
+        joined.append(_prebuilds.pop())
+        joined[-1].join()
+    return joined
 
 
 def prebuild_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> None:
-    """Starts building the C encoder of ``tokenizer`` on a thread, which :func:`resolve_byte_level_bpe_encoder` of the
-    same tokenizer takes while its serialization is unchanged."""
-    pool = concurrent.futures.ThreadPoolExecutor(1)
-    _prebuilt_encoders[id(tokenizer)] = (tokenizer, pool.submit(_build_serialized, tokenizer))
-    pool.shutdown(wait=False)
+    """Starts building the C encoder of a stock fast ``tokenizer`` on a thread, from its serialization read here; the
+    next :func:`resolve_byte_level_bpe_encoder` or :func:`join_byte_level_bpe_prebuilds` joins it."""
+    join_byte_level_bpe_prebuilds()
+    if is_stock_fast_tokenizer(tokenizer):
+        _prebuilds.append(_Prebuild(tokenizer, tokenizer.backend_tokenizer.to_str()))
+        _prebuilds[-1].start()
 
 
 def resolve_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> ByteLevelBpeEncoder | None:
     """The C encoder of ``tokenizer``, or None, with a warning, where it cannot give the Rust backend's ids: a tokenizer
-    of another shape, or no C compiler. The compiler runs on a thread, joined before return, while the tokenizer is
-    read; an encoder :func:`prebuild_byte_level_bpe_encoder` built from the same serialization is taken instead."""
+    of another shape, or no C compiler. Joins any prebuild first, and takes its encoder only where it built for this
+    very tokenizer object, still serialized as it was when the build began."""
     serialized = _serialized(tokenizer)
-    owner, build = _prebuilt_encoders.get(id(tokenizer), (None, None))
-    if owner is tokenizer and build.result()[0] == serialized:
-        return build.result()[1]
-    return _build_encoder(tokenizer, serialized)
+    joined = join_byte_level_bpe_prebuilds()
+    built = [p.built for p in joined if p.tokenizer is tokenizer and p.serialized == serialized and p.built]
+    encoder, reason = built[0] if built else _build_encoder(tokenizer, serialized)
+    if encoder is None:
+        logger.warning(f"Tokenizing raw text with the Rust backend alone: {reason}.")
+    return encoder

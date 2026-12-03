@@ -222,6 +222,8 @@ def encode_text_batches(
 ) -> list[list[list[int]]]:
     """Each batch's ids as :func:`encode_texts` gives them for a stock fast tokenizer, without its warning, on up to
     ``threads`` threads: the backend is set up once, before any thread encodes, and its batch call releases the GIL."""
+    if not any(batches):
+        return [[] for _ in batches]
     encode = functools.partial(_untruncated_backend(tokenizer).encode_batch_fast, add_special_tokens=False)
     with concurrent.futures.ThreadPoolExecutor(max(1, min(threads, len(batches)))) as pool:
         return [[encoding.ids for encoding in batch] for batch in pool.map(encode, batches)]

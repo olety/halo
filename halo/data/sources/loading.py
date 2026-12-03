@@ -7,7 +7,7 @@ from collections.abc import Mapping
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
+from datasets import Dataset, DatasetDict, Split, concatenate_datasets, load_dataset, load_from_disk
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
@@ -59,7 +59,8 @@ _DEFAULT_DATA_SEED = 42
 # Separates the ``conversation`` fallback from a declared column, the only one worth failing on.
 _UNDECLARED = object()
 
-# A local parquet file up to this size, of plain columns, is read straight into memory: no builder, no Arrow copy.
+# A local parquet file up to this size uncompressed, of plain columns, is read straight into memory: no builder, no
+# Arrow copy.
 _IN_MEMORY_PARQUET_BYTES = 2**30
 _PLAIN_TYPES = (
     pa.types.is_string,
@@ -117,21 +118,26 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
 
 
 def load_parquet_in_memory(path: str) -> DatasetDict | None:
-    """A local parquet file of at most 1 GiB whose columns all hold strings, numbers or booleans, read into memory as
-    its ``train`` split, fingerprinted and cache-stamped by its path, size and mtime, so every rank and run keys it
-    alike; else None. A multi-process map reads it through :func:`file_backed`, written to a file."""
+    """COLLECTIVE: a local parquet file of at most 1 GiB uncompressed whose columns all hold strings, numbers or
+    booleans, read into memory as its ``train`` split, where every rank can read it so; else None. Fingerprinted and
+    cache-stamped by rank 0's real path, size and times, so every rank and run keys it alike. A multi-process map reads
+    it through :func:`file_backed`, written to a file."""
     source_type, _bucket, key = parse_dataset_source(path)
-    if source_type != "local" or data_file_builder(key) != "parquet" or not os.path.isfile(key):
-        return None
-    stat = os.stat(key)
-    types = pq.read_schema(key).types
-    if stat.st_size > _IN_MEMORY_PARQUET_BYTES or not all(any(plain(t) for plain in _PLAIN_TYPES) for t in types):
+    local = ""
+    if source_type == "local" and data_file_builder(key) == "parquet" and os.path.isfile(key):
+        metadata, stat = pq.read_metadata(key), os.stat(key)
+        uncompressed = sum(metadata.row_group(group).total_byte_size for group in range(metadata.num_row_groups))
+        types = metadata.schema.to_arrow_schema().types
+        if uncompressed <= _IN_MEMORY_PARQUET_BYTES and all(any(plain(t) for plain in _PLAIN_TYPES) for t in types):
+            identity = f"{os.path.realpath(key)}|{stat.st_size}|{stat.st_mtime_ns}|{stat.st_ctime_ns}"
+            local = hashlib.md5(identity.encode()).hexdigest()
+    agreed = combine_across_ranks(local, lambda keys: keys[0] if all(keys) else "", what="the in-memory parquet read")
+    if not agreed:
         return None
     if is_global_main_process():
         logger.info(f"Loading dataset from local file: {key}")
-    fingerprint = hashlib.md5(f"{os.path.abspath(key)}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
-    dataset = Dataset(pq.read_table(key, memory_map=True), fingerprint=fingerprint)
-    stamp_cache_key(dataset, f"parquet_{fingerprint}")
+    dataset = Dataset(pq.read_table(key, memory_map=True), split=Split.TRAIN, fingerprint=agreed)
+    stamp_cache_key(dataset, f"parquet_{agreed}")
     return DatasetDict({"train": dataset})
 
 

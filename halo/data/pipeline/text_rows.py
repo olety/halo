@@ -293,13 +293,12 @@ def bake_text_rows(
     truncate: bool,
     threads: int,
 ) -> Dataset:
-    """The rows :func:`build_text_batch_processor`'s map writes for ``dataset``, in memory, from one call of
-    ``byte_level_bpe_encoder`` on ``threads`` threads over the Arrow buffers of ``text_field``."""
+    """The rows :func:`build_text_batch_processor`'s map writes for ``dataset`` (no selection of rows), in memory, from
+    one call of ``byte_level_bpe_encoder`` on ``threads`` threads over the Arrow buffers of ``text_field``. Fingerprinted
+    by the input's, the encoder's serialization and the knobs."""
     eos, cap = _eos_and_cap(tokenizer, max_length, append_eos, truncate)
-    column = dataset.data.column(text_field)
-    if dataset._indices is not None:
-        column = column.take(dataset._indices.column(0))
-    encoded = byte_level_bpe_encoder.encode_column(column, eos, cap, threads)
+    encoded = byte_level_bpe_encoder.encode_column(dataset.data.column(text_field), eos, cap, threads)
     table = _text_rows_table(_encoded_lists([encoded], TEXT_ROW_VALUE_TYPES), TEXT_ROW_VALUE_TYPES)
     info = DatasetInfo(features=build_text_row_features(TEXT_ROW_VALUE_TYPES))
-    return Dataset(table, info=info, fingerprint=hashlib.md5(f"text-rows-{dataset._fingerprint}".encode()).hexdigest())
+    key = f"{dataset._fingerprint}|{byte_level_bpe_encoder.identity}|{text_field}|{eos}|{cap}"
+    return Dataset(table, info=info, fingerprint=hashlib.md5(key.encode()).hexdigest())

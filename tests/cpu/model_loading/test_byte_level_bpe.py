@@ -10,6 +10,7 @@ import pickle
 import random
 import string
 import subprocess
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -178,20 +179,63 @@ def test_the_map_cache_name_is_the_same_with_and_without_the_encoder(tokenizer, 
     assert map_cache_file_name("map", native, source, None, {}) == map_cache_file_name("map", rust, source, None, {})
 
 
-def test_a_prebuilt_encoder_serves_only_its_own_unchanged_tokenizer(tokenizer, caplog):
+def _prebuild(tokenizer):
+    byte_level_bpe.prebuild_byte_level_bpe_encoder(tokenizer)
+    return byte_level_bpe._prebuilds[-1]
+
+
+def test_a_prebuilt_encoder_serves_only_its_own_unchanged_tokenizer(caplog):
     loaded, twin = load_cached_tokenizer(QWEN3_0_6B), load_cached_tokenizer(QWEN3_0_6B)
-    byte_level_bpe.prebuild_byte_level_bpe_encoder(loaded)
-    prebuilt = resolve_byte_level_bpe_encoder(loaded)
-    assert resolve_byte_level_bpe_encoder(loaded) is prebuilt
-    assert resolve_byte_level_bpe_encoder(twin) is not prebuilt
-    loaded.add_tokens(["hello"])
+    assert loaded is not twin
+    first = _prebuild(loaded)
+    assert resolve_byte_level_bpe_encoder(loaded) is first.built[0] and byte_level_bpe._prebuilds == []
+    other = _prebuild(loaded)
+    assert resolve_byte_level_bpe_encoder(twin) not in (None, other.built[0])
+    changed = _prebuild(loaded)
+    loaded.add_tokens(["hello"], special_tokens=True)
     rebuilt = resolve_byte_level_bpe_encoder(loaded)
-    assert rebuilt is not prebuilt and _rows(rebuilt, ["say hello"]) == encode_texts(loaded, ["say hello"])
-    byte_level_bpe.prebuild_byte_level_bpe_encoder(twin)
+    assert rebuilt not in (None, changed.built[0])
+    assert _rows(rebuilt, ["say hello"]) == encode_texts(loaded, ["say hello"])
+    _prebuild(twin)
     twin.backend_tokenizer.normalizer = normalizers.NFKC()
     with caplog.at_level(logging.WARNING, logger=byte_level_bpe.__name__):
         assert resolve_byte_level_bpe_encoder(twin) is None
     assert "its normalizer NFKC is neither NFC nor absent" in caplog.text
+
+
+def test_a_bake_that_takes_no_encoder_joins_the_prebuild_before_it_maps(tokenizer):
+    source = Dataset.from_dict({"text": _fuzz(50, seed=2), "input_ids": [[1]] * 50})
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=2)
+    prebuilt = load_cached_tokenizer(QWEN3_0_6B)
+    byte_level_bpe.prebuild_byte_level_bpe_encoder(prebuilt)
+    tokenize_dataset(source, prebuilt, config)
+    assert byte_level_bpe._prebuilds == []
+    assert not [thread for thread in threading.enumerate() if thread.name == "byte-level-bpe-prebuild"]
+
+
+def test_invalid_utf8_is_refused_as_the_rust_path_refuses_it(encoder):
+    for raw in (b"ab\xc2\xc0cd", b"x\xe2AB y", b"\xc3A", b"ok \xe2\x80", b"\xff"):
+        column = pa.Array.from_buffers(
+            pa.large_string(), 1, [None, pa.py_buffer(np.array([0, len(raw)], np.int64).tobytes()), pa.py_buffer(raw)]
+        )
+        with pytest.raises(UnicodeDecodeError):
+            _rows(encoder, column)
+
+
+def test_a_selection_and_a_split_that_keeps_no_id_bake_through_the_map(tokenizer, encoder, caplog):
+    source = Dataset.from_dict({"text": ["", None, *_fuzz(300, seed=9)]})
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=1)
+    with caplog.at_level(logging.WARNING, logger=tokenization.__name__):
+        selected = tokenize_dataset(source.select(range(2, 302, 3)), tokenizer, config)
+    rows = [ids[:15] + [tokenizer.eos_token_id] for ids in encode_texts(tokenizer, _fuzz(300, seed=9)[::3])]
+    assert list(selected["input_ids"]) == rows and "not in one call: its rows are a selection." in caplog.text
+    with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
+        tokenize_dataset(source.select([0, 1]), tokenizer, config)
+    empty = PreprocessingConfig(
+        model_name_or_path="test/model", mode="text", max_length=0, append_eos=False, num_proc=1
+    )
+    with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
+        tokenize_dataset(source, tokenizer, empty)
 
 
 def test_an_unpickled_encoder_is_rebuilt_and_encodes_alike(encoder):
@@ -251,7 +295,7 @@ def test_texts_past_the_one_call_bound_bake_through_the_map_with_the_encoder_and
     with caplog.at_level(logging.WARNING, logger=tokenization.__name__):
         assert tokenize_dataset(source, tokenizer, config).with_format("arrow")[:] == baked
     assert threads == [] and encoded and set(encoded) == {1}
-    assert "through the batch map, not in one call: its texts and their EOS ids reach 2**31." in caplog.text
+    assert "through the batch map, not in one call: its texts and their EOS ids may reach 2**31." in caplog.text
 
 
 @pytest.mark.parametrize("kind", [pa.string(), pa.large_string()])
@@ -273,7 +317,8 @@ def test_a_column_of_slices_chunks_nulls_and_empty_strings_encodes_its_other_str
 
 def test_the_token_table_takes_only_tokens_whose_own_bpe_gives_them(tokenizer):
     spec = json.loads(tokenizer.backend_tokenizer.to_str())
-    encoder = byte_level_bpe.ByteLevelBpeEncoder(tokenizer, spec, byte_level_bpe._compiled_library())
+    tables, library = byte_level_bpe._encoder_tables(spec), byte_level_bpe._compiled_library()
+    encoder = byte_level_bpe.ByteLevelBpeEncoder(tokenizer, tables, library, "")
     the, hello, world = tokenizer.convert_tokens_to_ids(["the", "hello", "Ġworld"])
     tokens = np.frombuffer(b"thehello world", np.uint8)
     offsets, ids = np.array([0, 3, 8, 14], np.int64), np.array([hello, hello, the], np.int32)

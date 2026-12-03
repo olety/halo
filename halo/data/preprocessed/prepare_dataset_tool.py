@@ -92,6 +92,8 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Pad token: {tokenizer.pad_token}")
     logger.info(f"EOS token: {tokenizer.eos_token}")
     if config.mode == "text":
+        # Started once the tokenizer is loaded and joined when the bake tokenizes: the build overlaps reading the input
+        # and stays inside the time from this call to the tokenized rows.
         prebuild_byte_level_bpe_encoder(tokenizer)
     return tokenizer
 

@@ -53,7 +53,11 @@ from halo.data.vlm_render import (
     run_vlm_processor,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.model_loading.byte_level_bpe import ByteLevelBpeEncoder, resolve_byte_level_bpe_encoder
+from halo.model_loading.byte_level_bpe import (
+    ByteLevelBpeEncoder,
+    join_byte_level_bpe_prebuilds,
+    resolve_byte_level_bpe_encoder,
+)
 from halo.model_loading.model_preparation import find_generation_config
 from halo.model_loading.tokenizer_backend import (
     install_processor_backend,
@@ -69,7 +73,8 @@ from halo.runtime.consensus import rank_consensus
 
 logger = logging.getLogger(__name__)
 
-# The one-call bake writes int32 list offsets: its texts' bytes plus one EOS per row, which bound its ids, stay below.
+# The one-call bake writes int32 list offsets: three times its texts' bytes (NFC grows a text at most threefold) plus
+# one EOS per row, which bound its ids, stay below.
 _ONE_CALL_BOUND = 2**31
 
 # Per-row data failures, dropped with a warning. Image errors are named rather than ``OSError``, so a full disk aborts.
@@ -272,18 +277,28 @@ def _per_row_text_reason(dataset: Dataset, tokenizer: PreTrainedTokenizer) -> st
     return None
 
 
-def _one_call_reason(dataset: Dataset, text_field: str) -> str | None:
-    """Why the batch map's rows of ``dataset`` are not baked in one call of the C encoder, or None."""
+def _one_call_reason(dataset: Dataset, config: PreprocessingConfig, tokenizer: PreTrainedTokenizer) -> str | None:
+    """Why the batch map's rows of ``dataset`` are not baked in one call of the C encoder, or None. Every case the
+    call takes keeps at least one row: a non-empty text keeps an id or its EOS."""
+    text_field = config.text_field
+    if dataset._indices is not None:
+        return "its rows are a selection"
     if text_field not in dataset.column_names:
         return f"it has no column {text_field!r}"
+    if (
+        not (config.append_eos and tokenizer.eos_token_id is not None)
+        and not config.pack_sequences
+        and config.max_length < 1
+    ):
+        return "its rows keep no id"
     column = dataset.data.column(text_field)
     if not (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
         return f"its column {text_field!r} holds {column.type}, not strings"
     text_bytes = pc.sum(pc.binary_length(column)).as_py() or 0
     if not text_bytes:
         return "it holds no text"
-    if text_bytes + len(column) >= _ONE_CALL_BOUND:
-        return "its texts and their EOS ids reach 2**31"
+    if 3 * text_bytes + len(column) >= _ONE_CALL_BOUND:
+        return "its texts and their EOS ids may reach 2**31"
     return None
 
 
@@ -327,7 +342,9 @@ def tokenize_dataset(
         logger.info(f"Tokenizing {split_name} per row: {per_row_reason}.")
     batched = config.mode == "text" and per_row_reason is None
     encoder = resolve_byte_level_bpe_encoder(tokenizer) if batched else None
-    one_call_reason = _one_call_reason(dataset, config.text_field) if encoder else "no C encoder"
+    # Before any map forks: a prebuild still running would be copied into the workers half done.
+    join_byte_level_bpe_prebuilds()
+    one_call_reason = _one_call_reason(dataset, config, tokenizer) if encoder else "no C encoder"
     if encoder and one_call_reason:
         logger.warning(f"Tokenizing {split_name} through the batch map, not in one call: {one_call_reason}.")
     # A text batch emits no row it rejects; its fixed column types keep a worker whose rows all drop typed. Its stock

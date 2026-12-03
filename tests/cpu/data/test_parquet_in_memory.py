@@ -45,6 +45,7 @@ def test_a_parquet_file_read_in_memory_holds_the_rows_and_features_the_builder_g
     direct, built = load_parquet_in_memory(path)["train"], load_dataset_from_source(path)["train"]
     assert direct.features == built.features and direct.with_format("arrow")[:] == built.with_format("arrow")[:]
     assert not direct.cache_files and getattr(direct, CACHE_KEY_ATTR) == f"parquet_{direct._fingerprint}"
+    assert direct.split == built.split == "train"
     assert load_parquet_in_memory(path)["train"]._fingerprint == direct._fingerprint
     os.utime(path, ns=(1, 1))
     assert load_parquet_in_memory(path)["train"]._fingerprint != direct._fingerprint
