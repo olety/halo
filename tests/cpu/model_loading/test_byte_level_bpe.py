@@ -178,6 +178,22 @@ def test_the_map_cache_name_is_the_same_with_and_without_the_encoder(tokenizer, 
     assert map_cache_file_name("map", native, source, None, {}) == map_cache_file_name("map", rust, source, None, {})
 
 
+def test_a_prebuilt_encoder_serves_only_its_own_unchanged_tokenizer(tokenizer, caplog):
+    loaded, twin = load_cached_tokenizer(QWEN3_0_6B), load_cached_tokenizer(QWEN3_0_6B)
+    byte_level_bpe.prebuild_byte_level_bpe_encoder(loaded)
+    prebuilt = resolve_byte_level_bpe_encoder(loaded)
+    assert resolve_byte_level_bpe_encoder(loaded) is prebuilt
+    assert resolve_byte_level_bpe_encoder(twin) is not prebuilt
+    loaded.add_tokens(["hello"])
+    rebuilt = resolve_byte_level_bpe_encoder(loaded)
+    assert rebuilt is not prebuilt and _rows(rebuilt, ["say hello"]) == encode_texts(loaded, ["say hello"])
+    byte_level_bpe.prebuild_byte_level_bpe_encoder(twin)
+    twin.backend_tokenizer.normalizer = normalizers.NFKC()
+    with caplog.at_level(logging.WARNING, logger=byte_level_bpe.__name__):
+        assert resolve_byte_level_bpe_encoder(twin) is None
+    assert "its normalizer NFKC is neither NFC nor absent" in caplog.text
+
+
 def test_an_unpickled_encoder_is_rebuilt_and_encodes_alike(encoder):
     texts = _fuzz(200, seed=7)
     assert _rows(pickle.loads(pickle.dumps(encoder)), texts) == _rows(encoder, texts)

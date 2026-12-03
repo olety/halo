@@ -34,6 +34,9 @@ _PRE_TOKENIZER_STEPS = (
 )
 _BPE_SETTINGS = {"type": "BPE", "dropout": None, "byte_fallback": False, "ignore_merges": False}
 _SOURCE = Path(__file__).with_suffix(".c")
+# Encoders a raw-text bake starts building while its input loads, by their tokenizer's id: the tokenizer, and the
+# build, which returns the serialization it read and the encoder.
+_prebuilt_encoders: dict[int, tuple[PreTrainedTokenizer, concurrent.futures.Future]] = {}
 _P, _I64, _I32 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32
 _SIGNATURES = {
     "bpe_build": (_P, [_P, _P, _P, _P, _I64, _P, _P, _I32]),
@@ -211,13 +214,11 @@ class ByteLevelBpeEncoder:
         return resolve_byte_level_bpe_encoder, (self._tokenizer,)
 
 
-def resolve_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> ByteLevelBpeEncoder | None:
-    """The C encoder of ``tokenizer``, or None, with a warning, where it cannot give the Rust backend's ids: a tokenizer
-    of another shape, or no C compiler. The compiler runs on a thread, joined before return, while the tokenizer is read."""
-    stock = is_stock_fast_tokenizer(tokenizer)
+def _build_encoder(tokenizer: PreTrainedTokenizer, serialized: str | None) -> ByteLevelBpeEncoder | None:
+    stock = serialized is not None
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
         library = pool.submit(_compiled_library) if stock else None
-        spec = json.loads(tokenizer.backend_tokenizer.to_str()) if stock else None
+        spec = json.loads(serialized) if stock else None
         reason = _unsupported_reason(spec) if spec else f"{type(tokenizer).__name__} is not a stock fast tokenizer"
         if reason is None:
             try:
@@ -227,3 +228,31 @@ def resolve_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> ByteLevelB
                 reason = f"byte_level_bpe.c did not build ({lines[0] if lines else exc})"
     logger.warning(f"Tokenizing raw text with the Rust backend alone: {reason}.")
     return None
+
+
+def _serialized(tokenizer: PreTrainedTokenizer) -> str | None:
+    return tokenizer.backend_tokenizer.to_str() if is_stock_fast_tokenizer(tokenizer) else None
+
+
+def _build_serialized(tokenizer: PreTrainedTokenizer) -> tuple[str | None, ByteLevelBpeEncoder | None]:
+    serialized = _serialized(tokenizer)
+    return serialized, _build_encoder(tokenizer, serialized)
+
+
+def prebuild_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> None:
+    """Starts building the C encoder of ``tokenizer`` on a thread, which :func:`resolve_byte_level_bpe_encoder` of the
+    same tokenizer takes while its serialization is unchanged."""
+    pool = concurrent.futures.ThreadPoolExecutor(1)
+    _prebuilt_encoders[id(tokenizer)] = (tokenizer, pool.submit(_build_serialized, tokenizer))
+    pool.shutdown(wait=False)
+
+
+def resolve_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> ByteLevelBpeEncoder | None:
+    """The C encoder of ``tokenizer``, or None, with a warning, where it cannot give the Rust backend's ids: a tokenizer
+    of another shape, or no C compiler. The compiler runs on a thread, joined before return, while the tokenizer is
+    read; an encoder :func:`prebuild_byte_level_bpe_encoder` built from the same serialization is taken instead."""
+    serialized = _serialized(tokenizer)
+    owner, build = _prebuilt_encoders.get(id(tokenizer), (None, None))
+    if owner is tokenizer and build.result()[0] == serialized:
+        return build.result()[1]
+    return _build_encoder(tokenizer, serialized)
