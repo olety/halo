@@ -234,9 +234,9 @@ _SPEC_CHANGES = {
 @pytest.mark.parametrize(("change", "reason"), _SPEC_CHANGES.values(), ids=_SPEC_CHANGES.keys())
 def test_a_serialized_tokenizer_out_of_the_encoder_scope_is_refused(tokenizer, change, reason):
     spec = json.loads(tokenizer.backend_tokenizer.to_str())
-    assert byte_level_bpe._unsupported_reason(spec, byte_level_bpe._merge_ids(spec["model"])) is None
+    assert byte_level_bpe._unsupported_reason(spec) is None
     change(spec)
-    assert byte_level_bpe._unsupported_reason(spec, byte_level_bpe._merge_ids(spec["model"])).startswith(reason)
+    assert byte_level_bpe._unsupported_reason(spec).startswith(reason)
 
 
 def _silent_failure(command, **kwargs):
