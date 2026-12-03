@@ -17,6 +17,7 @@ from datasets import Dataset
 from tokenizers import normalizers, processors
 
 from halo.data.pipeline import text_rows
+from halo.data.pipeline.map_cache_key import map_cache_file_name
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.model_loading import byte_level_bpe
@@ -119,7 +120,8 @@ def test_the_batch_writes_its_declared_id_type_through_the_encoder(tokenizer, en
     value_types = {"input_ids": "int64", "attention_mask": "int8"}
     args = {"tokenizer": tokenizer, "text_field": "text", "eos": [tokenizer.eos_token_id], "cap": 8}
     rust = text_rows._tokenize_text_batch(batch, **args, value_types=value_types)
-    assert text_rows._tokenize_text_batch(batch, **args, value_types=value_types, encoder=encoder) == rust
+    native = text_rows._tokenize_text_batch(batch, **args, value_types=value_types, byte_level_bpe_encoder=encoder)
+    assert native == rust
 
 
 def test_an_encoder_refuses_a_tokenizer_whose_added_tokens_changed(tokenizer):
@@ -129,6 +131,15 @@ def test_an_encoder_refuses_a_tokenizer_whose_added_tokens_changed(tokenizer):
     assert encode_texts(changed, ["say hello"]) != encode_texts(tokenizer, ["say hello"])
     with pytest.raises(RuntimeError, match="added tokens changed after its C encoder was built"):
         encoder.encode_rows(["say hello"], [], None)
+
+
+def test_the_map_cache_name_is_the_same_with_and_without_the_encoder(tokenizer, monkeypatch):
+    native = text_rows.build_text_batch_processor(tokenizer, max_length=16)
+    monkeypatch.setattr(text_rows, "resolve_byte_level_bpe_encoder", lambda tokenizer: None)
+    rust = text_rows.build_text_batch_processor(tokenizer, max_length=16)
+    assert native.keywords["byte_level_bpe_encoder"] is not None and rust.keywords["byte_level_bpe_encoder"] is None
+    source = Dataset.from_dict({"text": ["a"]})
+    assert map_cache_file_name("map", native, source, None, {}) == map_cache_file_name("map", rust, source, None, {})
 
 
 def test_an_unpickled_encoder_is_rebuilt_and_encodes_alike(encoder):

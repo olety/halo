@@ -219,19 +219,19 @@ def _tokenize_text_batch(
     eos: list[int],
     cap: int | None,
     value_types: dict[str, str],
-    encoder: ByteLevelBpeEncoder | None = None,
+    byte_level_bpe_encoder: ByteLevelBpeEncoder | None = None,
 ) -> pa.Table:
     """The batch's kept rows as an Arrow table; the all-ones mask shares the ids' offsets and never passes through
-    Python, nor do ``encoder``'s ids. A batch without ``text_field`` keeps no row."""
+    Python, nor do ``byte_level_bpe_encoder``'s ids. A batch without ``text_field`` keeps no row."""
     texts = [text for text in batch.get(text_field) or () if isinstance(text, str) and text]
     schema = build_text_row_features(value_types).arrow_schema
     ids_type = schema.field("input_ids").type
     chunks = _character_bounded_chunks(texts, _ENCODE_CHARACTER_BUDGET)
-    if encoder is None:
+    if byte_level_bpe_encoder is None:
         rows = [row for chunk in chunks for ids in encode_texts(tokenizer, chunk) if (row := ids[:cap] + eos)]
         input_ids = pa.array(rows, type=ids_type)
     else:
-        encoded = (encoder.encode_rows(chunk, eos, cap) for chunk in chunks)
+        encoded = (byte_level_bpe_encoder.encode_rows(chunk, eos, cap) for chunk in chunks)
         lists = [
             pa.ListArray.from_arrays(pa.array(at, pa.int32()), pa.array(ids, ids_type.value_type))
             for ids, at in encoded
@@ -264,5 +264,5 @@ def build_text_batch_processor(
         eos=eos,
         cap=cap,
         value_types=dict(TEXT_ROW_VALUE_TYPES),
-        encoder=resolve_byte_level_bpe_encoder(tokenizer),
+        byte_level_bpe_encoder=resolve_byte_level_bpe_encoder(tokenizer),
     )

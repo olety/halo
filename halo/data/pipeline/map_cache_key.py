@@ -28,6 +28,10 @@ _FIRST_PARTY_PREFIXES = (__name__.partition(".")[0] + ".", "scripts.")
 # In every cache name, since no third-party source is hashed: a transformers/TRL bump re-keys every map.
 _RENDER_LIBRARY_VERSIONS = f"tf{importlib.metadata.version('transformers')}-trl{importlib.metadata.version('trl')}"
 
+# Keywords that choose how a callable computes its rows, never which rows, left out of every key: a rank whose host
+# cannot build the C encoder names its cache as a rank that can.
+_BACKEND_KEYWORDS = frozenset({"byte_level_bpe_encoder"})
+
 # Anything else takes the one-time skip warning.
 _SCALAR_TYPES = (str, int, float, bool, type(None))
 
@@ -178,11 +182,12 @@ def _scalar_collection_repr(val: Any) -> str | None:
 
 
 def kwargs_fingerprint(kwargs: dict) -> str:
-    """Tokenizers by identity, scalars and JSON-able collections by content, anything else by type name."""
+    """Tokenizers by identity, scalars and JSON-able collections by content, anything else by type name; a backend
+    keyword not at all."""
     if not kwargs:
         return ""
     parts = []
-    for key in sorted(kwargs.keys()):
+    for key in sorted(kwargs.keys() - _BACKEND_KEYWORDS):
         val = kwargs[key]
         try:
             tok_sig = _tokenizer_identity(val)
