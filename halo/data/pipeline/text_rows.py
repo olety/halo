@@ -225,14 +225,18 @@ def _tokenize_text_batch(
     Python, nor do ``encoder``'s ids. A batch without ``text_field`` keeps no row."""
     texts = [text for text in batch.get(text_field) or () if isinstance(text, str) and text]
     schema = build_text_row_features(value_types).arrow_schema
+    ids_type = schema.field("input_ids").type
     chunks = _character_bounded_chunks(texts, _ENCODE_CHARACTER_BUDGET)
     if encoder is None:
         rows = [row for chunk in chunks for ids in encode_texts(tokenizer, chunk) if (row := ids[:cap] + eos)]
-        input_ids = pa.array(rows, type=schema.field("input_ids").type)
+        input_ids = pa.array(rows, type=ids_type)
     else:
         encoded = (encoder.encode_rows(chunk, eos, cap) for chunk in chunks)
-        lists = [pa.ListArray.from_arrays(offsets.astype(np.int32), ids) for ids, offsets in encoded]
-        input_ids = pa.concat_arrays([pa.array([], type=schema.field("input_ids").type), *lists])
+        lists = [
+            pa.ListArray.from_arrays(pa.array(at, pa.int32()), pa.array(ids, ids_type.value_type))
+            for ids, at in encoded
+        ]
+        input_ids = pa.concat_arrays([pa.array([], type=ids_type), *lists])
     mask_values = np.ones(len(input_ids.values), np.dtype(value_types["attention_mask"]))
     attention_mask = pa.ListArray.from_arrays(input_ids.offsets, pa.array(mask_values))
     return pa.Table.from_arrays([input_ids, attention_mask], schema=schema)

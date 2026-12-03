@@ -52,6 +52,19 @@ def _byte_characters() -> list[str]:
     return [characters[byte] for byte in range(256)]
 
 
+def _adds_ids_without_specials(processor: dict | None) -> bool:
+    """Whether ``processor`` changes a single sequence's ids with special tokens off: ByteLevel, a template holding the
+    sequence once, and a chain of them do not."""
+    if processor is None or processor["type"] == "ByteLevel":
+        return False
+    if processor["type"] == "Sequence":
+        return any(map(_adds_ids_without_specials, processor["processors"]))
+    return (
+        processor["type"] != "TemplateProcessing"
+        or [list(piece) for piece in processor["single"]].count(["Sequence"]) != 1
+    )
+
+
 def _unsupported_reason(spec: dict) -> str | None:
     """Why the tokenizer serialized as ``spec`` is not one the C encoder reproduces id for id, or None."""
     model, steps = spec["model"], (spec.get("pre_tokenizer") or {}).get("pretokenizers") or []
@@ -67,6 +80,10 @@ def _unsupported_reason(spec: dict) -> str | None:
         return "its BPE appends an end-of-word suffix or lacks a byte"
     if any(added["normalized"] for added in spec["added_tokens"]):
         return "it matches an added token after normalization"
+    if max(model["vocab"].values()) > np.iinfo(np.int32).max:
+        return "its vocabulary holds ids past int32"
+    if _adds_ids_without_specials(spec.get("post_processor")):
+        return "its post-processor changes a sequence's ids with special tokens off"
     return None
 
 
@@ -129,7 +146,8 @@ class ByteLevelBpeEncoder:
             eos_ids = np.array(eos, np.int32)
             ids = np.empty(entries - len(span_rows) + len(span_ids) + len(texts) * len(eos), np.int32)
             row_offsets, longest = np.empty(len(texts) + 1, np.int64), np.zeros(1, np.int64)
-            arguments = [model, len(texts), *_addresses(span_offsets, span_ids), cap or 0, cap is not None]
+            bounded = 0 if cap is None else min(max(cap, -(2**62)), 2**62)
+            arguments = [model, len(texts), *_addresses(span_offsets, span_ids), bounded, cap is not None]
             outputs = _addresses(ids, row_offsets, longest)
             kept = library.bpe_gather(*arguments, eos_ids.ctypes.data, len(eos), *outputs)
         self._tokenizer._eventual_warn_about_too_long_sequence(range(int(longest[0])), None, True)
@@ -147,8 +165,8 @@ def resolve_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> ByteLevelB
     if reason is None:
         try:
             return ByteLevelBpeEncoder(tokenizer, spec, _compiled_library())
-        except (OSError, subprocess.CalledProcessError) as exc:
-            detail = exc.stderr.strip().splitlines()[0] if getattr(exc, "stderr", None) else exc
-            reason = f"byte_level_bpe.c did not build ({detail})"
+        except (OSError, AttributeError, subprocess.CalledProcessError) as exc:
+            lines = (getattr(exc, "stderr", None) or "").strip().splitlines()
+            reason = f"byte_level_bpe.c did not build ({lines[0] if lines else exc})"
     logger.warning(f"Tokenizing raw text with the Rust backend alone: {reason}.")
     return None

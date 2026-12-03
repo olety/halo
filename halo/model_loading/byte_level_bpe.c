@@ -211,7 +211,7 @@ static void push_span(bpe_model *m, int64_t start, int64_t end) {
 
 static void encode_text(bpe_model *m, const uint8_t *data, int64_t base, int64_t n) {
     const uint8_t *t = data + base;
-    if (holds_added_token(m, t, n)) {
+    if (n >= INT32_MAX || holds_added_token(m, t, n)) {
         push_span(m, base, base + n);
         return;
     }
@@ -308,29 +308,27 @@ int64_t bpe_spans(const bpe_model *m, int64_t *out) {
 int64_t bpe_gather(const bpe_model *m, int64_t n_rows, const int64_t *span_offsets, const int32_t *span_ids,
                    int64_t cap, int32_t has_cap, const int32_t *eos, int64_t n_eos, int32_t *out,
                    int64_t *out_offsets, int64_t *longest) {
-    const int32_t *ids = m->ids;
-    int64_t kept = 0, pos = 0;
+    int64_t kept = 0, pos = 0, at = 0;
     out_offsets[0] = 0;
-    for (int64_t r = 0; r < n_rows; ids += m->rows[r++]) {
+    for (int64_t r = 0; r < n_rows; at += m->rows[r++]) {
         int64_t length = 0, row_start = pos;
-        for (int64_t i = 0; i < m->rows[r]; i++)
-            length += ids[i] >= 0 ? 1 : span_offsets[-ids[i]] - span_offsets[-ids[i] - 1];
+        for (int64_t i = at; i < at + m->rows[r]; i++)
+            length += m->ids[i] >= 0 ? 1 : span_offsets[-(int64_t)m->ids[i]] - span_offsets[-(int64_t)m->ids[i] - 1];
         if (length > *longest) *longest = length;
         int64_t keep = !has_cap ? length : cap >= 0 ? (cap < length ? cap : length)
                                          : (length + cap > 0 ? length + cap : 0);
-        for (int64_t i = 0; pos - row_start < keep; i++) {
-            const int32_t *from = ids + i;
-            int64_t n = 1;
-            if (ids[i] < 0) {
-                from = span_ids + span_offsets[-ids[i] - 1];
-                n = span_offsets[-ids[i]] - span_offsets[-ids[i] - 1];
+        for (int64_t i = at; pos - row_start < keep; i++) {
+            int64_t id = m->ids[i];
+            if (id >= 0) {
+                out[pos++] = (int32_t)id;
+                continue;
             }
+            int64_t first = span_offsets[-id - 1], n = span_offsets[-id] - first;
             if (n > keep - (pos - row_start)) n = keep - (pos - row_start);
-            memcpy(out + pos, from, sizeof(int32_t) * (size_t)n);
+            if (n > 0) memcpy(out + pos, span_ids + first, sizeof(int32_t) * (size_t)n);
             pos += n;
         }
-        memcpy(out + pos, eos, sizeof(int32_t) * (size_t)n_eos);
-        pos += n_eos;
+        for (int64_t e = 0; e < n_eos; e++) out[pos++] = eos[e];
         if (pos > row_start) out_offsets[++kept] = pos;
     }
     return kept;

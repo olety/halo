@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from datasets import Dataset
-from tokenizers import normalizers
+from tokenizers import normalizers, processors
 
 from halo.data.pipeline import text_rows
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -74,7 +74,7 @@ def test_texts_with_non_ascii_spans_and_added_tokens_encode_as_the_rust_backend(
     assert _rows(encoder, texts) == encode_texts(tokenizer, texts)
 
 
-@pytest.mark.parametrize("cap", [None, 0, 3, -2])
+@pytest.mark.parametrize("cap", [None, 0, 3, -2, 2**64, -(2**64)])
 def test_rows_are_cut_as_a_slice_cuts_them_and_end_with_eos(tokenizer, encoder, cap):
     texts = ["Hello there, world.", "naïve café", "x", "<think>yes</think>"]
     eos = [tokenizer.eos_token_id]
@@ -116,13 +116,17 @@ def test_rank_zero_bakes_and_the_other_rank_reads_the_rust_backend_rows(tokenize
     assert [json.loads((tmp_path / f"rank-{rank}.json").read_text()) for rank in range(2)] == [expected, expected]
 
 
-def test_a_tokenizer_of_another_shape_keeps_the_rust_backend_with_a_warning(caplog):
-    other = load_cached_tokenizer(QWEN3_0_6B)
-    other.backend_tokenizer.normalizer = normalizers.NFKC()
+def test_a_tokenizer_of_another_shape_keeps_the_rust_backend_with_a_warning(tokenizer, caplog):
+    normalized, repeated = load_cached_tokenizer(QWEN3_0_6B), load_cached_tokenizer(QWEN3_0_6B)
+    normalized.backend_tokenizer.normalizer = normalizers.NFKC()
+    repeated.backend_tokenizer.post_processor = processors.TemplateProcessing(single="$A $A", pair="$A $B")
+    assert encode_texts(repeated, ["a"]) == [encode_texts(tokenizer, ["a"])[0] * 2]
     with caplog.at_level(logging.WARNING, logger=byte_level_bpe.__name__):
-        assert resolve_byte_level_bpe_encoder(other) is None
+        assert resolve_byte_level_bpe_encoder(normalized) is None
+        assert resolve_byte_level_bpe_encoder(repeated) is None
         assert resolve_byte_level_bpe_encoder(build_word_level_tokenizer(["w"])) is None
     assert "Rust backend alone: its normalizer NFKC is neither NFC nor absent." in caplog.text
+    assert "Rust backend alone: its post-processor changes a sequence's ids with special tokens off." in caplog.text
     assert "Rust backend alone: its pre-tokenizer is not Qwen2's regex Split" in caplog.text
 
 
