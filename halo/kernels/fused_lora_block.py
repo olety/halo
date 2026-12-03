@@ -46,19 +46,31 @@ def _norm_launch(width: int) -> dict:
     return {"BLOCK": block, "num_warps": 16 if block >= 8192 else 8 if block >= 2048 else 4}
 
 
-# The row count changes with every micro-batch shape; specialized, each class of it would compile its own binary.
+# ``norm(x)``; with HAS_RES ``residual + norm(x)``, rounding where eager rounds (the norm, then the sum); with HAS_NEXT
+# also the next norm of that sum into ``y``. The row count changes with every micro-batch shape; specialized, each
+# class of it would compile its own binary.
 @triton.jit(do_not_specialize=["n_rows"])
-def _centered_rms_norm_fwd_kernel(
-    x_ptr, w_ptr, out_ptr, rstd_ptr, n_rows, width, stride_x, stride_out, eps, BLOCK: tl.constexpr
-):
+def _norm_fwd_kernel(
+    x_ptr, res_ptr, w_ptr, next_w_ptr, out_ptr, y_ptr, rstd_ptr, next_rstd_ptr, n_rows, width, eps, next_eps,
+    HAS_RES: tl.constexpr, HAS_NEXT: tl.constexpr, BLOCK: tl.constexpr,
+):  # fmt: skip
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     mask = cols < width
-    x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
-    rstd = 1.0 / tl.sqrt(tl.sum(x * x, axis=0) / width + eps)
-    scale = 1.0 + tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    tl.store(out_ptr + row * stride_out + cols, x * rstd * scale, mask=mask)
+    x = tl.load(x_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(x * x, axis=0) / width + eps)
+    out = x * rstd * (1.0 + tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32))
+    if HAS_RES:
+        res = tl.load(res_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+        out = (out.to(out_ptr.dtype.element_ty).to(tl.float32) + res).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row * width + cols, out, mask=mask)
     tl.store(rstd_ptr + row, rstd)
+    if HAS_NEXT:
+        h = out.to(tl.float32)
+        next_rstd = tl.rsqrt(tl.sum(h * h, axis=0) / width + next_eps)
+        next_scale = 1.0 + tl.load(next_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        tl.store(y_ptr + row * width + cols, h * next_rstd * next_scale, mask=mask)
+        tl.store(next_rstd_ptr + row, next_rstd)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -88,9 +100,10 @@ class _CenteredRMSNorm(torch.autograd.Function):
         n_rows, width = rows.shape
         out = torch.empty((n_rows, width), device=x.device, dtype=x.dtype)
         rstd = torch.empty(n_rows, device=x.device, dtype=torch.float32)
-        _centered_rms_norm_fwd_kernel[(n_rows,)](
-            rows, weight, out, rstd, n_rows, width, rows.stride(0), out.stride(0), eps, **_norm_launch(width)
-        )
+        _norm_fwd_kernel[(n_rows,)](
+            rows, rows, weight, weight, out, out, rstd, rstd, n_rows, width, eps, eps, HAS_RES=False, HAS_NEXT=False,
+            **_norm_launch(width),
+        )  # fmt: skip
         ctx.save_for_backward(rows, weight, rstd)
         ctx.shape = x.shape
         return out.view(x.shape)
@@ -132,43 +145,6 @@ def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torc
 
 
 @triton.jit(do_not_specialize=["n_rows"])
-def _norm_residual_fwd_kernel(x_ptr, res_ptr, w_ptr, out_ptr, rstd_ptr, n_rows, width, eps, BLOCK: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, BLOCK)
-    mask = cols < width
-    x = tl.load(x_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
-    rstd = 1.0 / tl.sqrt(tl.sum(x * x, axis=0) / width + eps)
-    scale = 1.0 + tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    normed = (x * rstd * scale).to(out_ptr.dtype.element_ty).to(tl.float32)
-    res = tl.load(res_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
-    tl.store(out_ptr + row * width + cols, res + normed, mask=mask)
-    tl.store(rstd_ptr + row, rstd)
-
-
-@triton.jit(do_not_specialize=["n_rows"])
-def _norm_residual_norm_fwd_kernel(
-    x_ptr, res_ptr, w_ptr, next_w_ptr, h_ptr, y_ptr, rstd_ptr, next_rstd_ptr, n_rows, width, eps, next_eps,
-    BLOCK: tl.constexpr,
-):  # fmt: skip
-    row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, BLOCK)
-    mask = cols < width
-    x = tl.load(x_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
-    rstd = 1.0 / tl.sqrt(tl.sum(x * x, axis=0) / width + eps)
-    scale = 1.0 + tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    normed = (x * rstd * scale).to(h_ptr.dtype.element_ty).to(tl.float32)
-    res = tl.load(res_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
-    h = (res + normed).to(h_ptr.dtype.element_ty)
-    tl.store(h_ptr + row * width + cols, h, mask=mask)
-    h = h.to(tl.float32)
-    next_rstd = 1.0 / tl.sqrt(tl.sum(h * h, axis=0) / width + next_eps)
-    next_scale = 1.0 + tl.load(next_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    tl.store(y_ptr + row * width + cols, h * next_rstd * next_scale, mask=mask)
-    tl.store(rstd_ptr + row, rstd)
-    tl.store(next_rstd_ptr + row, next_rstd)
-
-
-@triton.jit(do_not_specialize=["n_rows"])
 def _norm_residual_norm_bwd_kernel(
     x_ptr, h_ptr, w_ptr, next_w_ptr, rstd_ptr, next_rstd_ptr, dh_ptr, dy_ptr, dres_ptr, dx_ptr, n_rows, width,
     HAS_DH: tl.constexpr, BLOCK: tl.constexpr,
@@ -204,7 +180,10 @@ class _NormResidual(torch.autograd.Function):
         n_rows, width = rows.shape
         out = torch.empty_like(rows)
         rstd = torch.empty(n_rows, device=x.device, dtype=torch.float32)
-        _norm_residual_fwd_kernel[(n_rows,)](rows, res, weight, out, rstd, n_rows, width, eps, **_norm_launch(width))
+        _norm_fwd_kernel[(n_rows,)](
+            rows, res, weight, weight, out, out, rstd, rstd, n_rows, width, eps, eps, HAS_RES=True, HAS_NEXT=False,
+            **_norm_launch(width),
+        )  # fmt: skip
         ctx.save_for_backward(rows, weight, rstd)
         ctx.shape = x.shape
         return out.view(x.shape)
@@ -230,9 +209,9 @@ class _NormResidualNorm(torch.autograd.Function):
         n_rows, width = rows.shape
         h, y = torch.empty_like(rows), torch.empty_like(rows)
         rstd, next_rstd = (torch.empty(n_rows, device=x.device, dtype=torch.float32) for _ in range(2))
-        _norm_residual_norm_fwd_kernel[(n_rows,)](
-            rows, res, weight, next_weight, h, y, rstd, next_rstd, n_rows, width, eps, next_eps,
-            **_norm_launch(width),
+        _norm_fwd_kernel[(n_rows,)](
+            rows, res, weight, next_weight, h, y, rstd, next_rstd, n_rows, width, eps, next_eps, HAS_RES=True,
+            HAS_NEXT=True, **_norm_launch(width),
         )  # fmt: skip
         ctx.save_for_backward(rows, h, weight, next_weight, rstd, next_rstd)
         ctx.shape = x.shape
@@ -292,12 +271,6 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
 
 
-def rotate_half_transposed(x: torch.Tensor) -> torch.Tensor:
-    """The adjoint of :func:`rotate_half`: ``<rotate_half(a), b> == <a, rotate_half_transposed(b)>``."""
-    half = x.shape[-1] // 2
-    return torch.cat((x[..., half:], -x[..., :half]), dim=-1)
-
-
 def qk_norm_rope_eager(
     x: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None, scale: float | None, eps: float
 ) -> torch.Tensor:
@@ -322,45 +295,17 @@ def qk_norm_rope(
     otherwise. ``x`` is ``[batch, heads, seq, head_dim]`` (the projection's ``[batch, seq, heads, head_dim]``
     transposed, as the attention holds it); ``cos``/``sin`` are ``[batch, seq, head_dim]``, or None in a NoPE
     layer."""
-    if kernels_apply(x):
+    tables_fit = cos is None or (cos.shape[0] in (1, x.shape[0]) and cos.shape[1:] == sin.shape[1:] == x.shape[2:])
+    if kernels_apply(x) and tables_fit:
         return _QKNormRope.apply(x, cos, sin, 1.0 if scale is None else scale, eps)
     return qk_norm_rope_eager(x, cos, sin, scale, eps)
 
 
-def qk_norm_rope_reference(
-    x: torch.Tensor, cos: torch.Tensor | None, sin: torch.Tensor | None, scale: float, eps: float
-) -> torch.Tensor:
-    """The fused path's math in one dtype (``cos``/``sin`` broadcast against ``x`` as given), for the closed-form
-    backward's tests."""
-    normed = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * scale
-    if cos is None:
-        return normed
-    return normed * cos + rotate_half(normed) * sin
-
-
-def qk_norm_rope_backward(
-    x: torch.Tensor,
-    grad_out: torch.Tensor,
-    cos: torch.Tensor | None,
-    sin: torch.Tensor | None,
-    scale: float,
-    eps: float,
-) -> torch.Tensor:
-    """The gradient of :func:`qk_norm_rope_reference` with respect to ``x``, in closed form from ``x`` alone (nothing
-    but the input is saved): RoPE's adjoint, the scale, then the weightless RMSNorm's ``rstd * (g - x_hat * mean(g *
-    x_hat))``. The Triton backward computes the same per row."""
-    grad_normed = grad_out if cos is None else grad_out * cos + rotate_half_transposed(grad_out * sin)
-    rstd = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
-    x_hat = x * rstd
-    g = grad_normed * scale
-    return rstd * (g - x_hat * (g * x_hat).mean(-1, keepdim=True))
-
-
 # Each program takes one token's BLOCK_H heads as a [BLOCK_H, head_dim] tile (eight of Glimmer's 32 query heads, both
 # key heads); the token count changes with every micro-batch shape, so it is not specialized.
-@triton.jit(do_not_specialize=["n_tokens"])
+@triton.jit(do_not_specialize=["n_tokens", "seq", "cos_stride", "sin_stride"])
 def _qk_norm_rope_fwd_kernel(
-    x_ptr, cos_ptr, sin_ptr, out_ptr, n_tokens, heads, scale, eps,
+    x_ptr, cos_ptr, sin_ptr, out_ptr, n_tokens, seq, cos_stride, sin_stride, heads, scale, eps,
     HEAD_DIM: tl.constexpr, BLOCK_H: tl.constexpr, HAS_ROPE: tl.constexpr,
 ):  # fmt: skip
     token = tl.program_id(0).to(tl.int64)  # of a contiguous [tokens, heads, head_dim]
@@ -369,23 +314,24 @@ def _qk_norm_rope_fwd_kernel(
     mask = (h < heads)[:, None]
     rows = (token * heads + h)[:, None] * HEAD_DIM
     x = tl.load(x_ptr + rows + d[None, :], mask=mask, other=0.0).to(tl.float32)
-    factor = scale / tl.sqrt(tl.sum(x * x, axis=1) / HEAD_DIM + eps)
+    factor = scale * tl.rsqrt(tl.sum(x * x, axis=1) / HEAD_DIM + eps)
     if HAS_ROPE:
         half: tl.constexpr = HEAD_DIM // 2
         partner = tl.where(d < half, d + half, d - half)
         sign = tl.where(d < half, -1.0, 1.0)  # rotate_half(x)[d] = sign[d] * x[partner[d]]
         x_partner = tl.load(x_ptr + rows + partner[None, :], mask=mask, other=0.0).to(tl.float32)
-        cos = tl.load(cos_ptr + token * HEAD_DIM + d).to(tl.float32)[None, :]
-        sin = tl.load(sin_ptr + token * HEAD_DIM + d).to(tl.float32)[None, :]
+        position = (token % seq) * HEAD_DIM + d
+        cos = tl.load(cos_ptr + (token // seq) * cos_stride + position).to(tl.float32)[None, :]
+        sin = tl.load(sin_ptr + (token // seq) * sin_stride + position).to(tl.float32)[None, :]
         out = (x * cos + sign[None, :] * x_partner * sin) * factor[:, None]
     else:
         out = x * factor[:, None]
     tl.store(out_ptr + rows + d[None, :], out, mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_tokens"])
+@triton.jit(do_not_specialize=["n_tokens", "seq", "cos_stride", "sin_stride"])
 def _qk_norm_rope_bwd_kernel(
-    x_ptr, cos_ptr, sin_ptr, dout_ptr, dx_ptr, n_tokens, heads, scale, eps,
+    x_ptr, cos_ptr, sin_ptr, dout_ptr, dx_ptr, n_tokens, seq, cos_stride, sin_stride, heads, scale, eps,
     HEAD_DIM: tl.constexpr, BLOCK_H: tl.constexpr, HAS_ROPE: tl.constexpr,
 ):  # fmt: skip
     token = tl.program_id(0).to(tl.int64)
@@ -395,13 +341,14 @@ def _qk_norm_rope_bwd_kernel(
     rows = (token * heads + h)[:, None] * HEAD_DIM
     x = tl.load(x_ptr + rows + d[None, :], mask=mask, other=0.0).to(tl.float32)
     dout = tl.load(dout_ptr + rows + d[None, :], mask=mask, other=0.0).to(tl.float32)
-    rstd = 1.0 / tl.sqrt(tl.sum(x * x, axis=1) / HEAD_DIM + eps)
+    rstd = tl.rsqrt(tl.sum(x * x, axis=1) / HEAD_DIM + eps)
     if HAS_ROPE:
         half: tl.constexpr = HEAD_DIM // 2
         partner = tl.where(d < half, d + half, d - half)
         sign = tl.where(d < half, -1.0, 1.0)
-        cos = tl.load(cos_ptr + token * HEAD_DIM + d).to(tl.float32)[None, :]
-        sin_partner = tl.load(sin_ptr + token * HEAD_DIM + partner).to(tl.float32)[None, :]
+        position = (token % seq) * HEAD_DIM
+        cos = tl.load(cos_ptr + (token // seq) * cos_stride + position + d).to(tl.float32)[None, :]
+        sin_partner = tl.load(sin_ptr + (token // seq) * sin_stride + position + partner).to(tl.float32)[None, :]
         dout_partner = tl.load(dout_ptr + rows + partner[None, :], mask=mask, other=0.0).to(tl.float32)
         # RoPE's adjoint: dout * cos + rotate_half_transposed(dout * sin), the second term -sign[d] * (dout * sin)[p].
         g = (dout * cos - sign[None, :] * dout_partner * sin_partner) * scale
@@ -417,9 +364,12 @@ def _qk_launch(tokens: int, heads: int) -> tuple[tuple[int, int], dict]:
     return (tokens, triton.cdiv(heads, block_h)), {"BLOCK_H": block_h, "num_warps": 4}
 
 
-def _rope_tables(x: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
-    """``[batch, seq, head_dim]`` contiguous, broadcast over the batch when the table holds one row."""
-    return table.expand(x.shape[0], x.shape[1], x.shape[3]).contiguous()
+def _rope_table(table: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """A ``[batch or 1, seq, head_dim]`` table with contiguous rows, and its batch stride: 0 for one row serving the
+    whole batch, so it is read in place, neither copied nor saved per call."""
+    if table.stride(-1) != 1 or table.stride(-2) != table.shape[-1]:
+        table = table.contiguous()
+    return table, table.stride(0) if table.shape[0] > 1 else 0
 
 
 class _QKNormRope(torch.autograd.Function):
@@ -432,29 +382,27 @@ class _QKNormRope(torch.autograd.Function):
         batch, seq, heads, head_dim = x.shape
         tokens = batch * seq
         has_rope = cos is not None
-        if has_rope:
-            cos, sin = _rope_tables(x, cos), _rope_tables(x, sin)
+        (cos, cos_stride), (sin, sin_stride) = (_rope_table(cos), _rope_table(sin)) if has_rope else ((x, 0), (x, 0))
         out = torch.empty_like(x)
         grid, launch = _qk_launch(tokens, heads)
         _qk_norm_rope_fwd_kernel[grid](
-            x, cos if has_rope else x, sin if has_rope else x, out, tokens, heads, scale, eps,
+            x, cos, sin, out, tokens, seq, cos_stride, sin_stride, heads, scale, eps,
             HEAD_DIM=head_dim, HAS_ROPE=has_rope, **launch,
         )  # fmt: skip
-        ctx.save_for_backward(x, *((cos, sin) if has_rope else ()))
-        ctx.scale, ctx.eps, ctx.has_rope = scale, eps, has_rope
+        ctx.save_for_backward(x, cos, sin)
+        ctx.scale, ctx.eps, ctx.has_rope, ctx.strides = scale, eps, has_rope, (cos_stride, sin_stride)
         return out.transpose(1, 2)
 
     @staticmethod
     def backward(ctx, grad_out):
-        x, *tables = ctx.saved_tensors
-        cos, sin = tables if ctx.has_rope else (x, x)
+        x, cos, sin = ctx.saved_tensors
         batch, seq, heads, head_dim = x.shape
         tokens = batch * seq
         dx = torch.empty_like(x)
         grid, launch = _qk_launch(tokens, heads)
         _qk_norm_rope_bwd_kernel[grid](
-            x, cos, sin, grad_out.transpose(1, 2).contiguous(), dx, tokens, heads, ctx.scale, ctx.eps,
-            HEAD_DIM=head_dim, HAS_ROPE=ctx.has_rope, **launch,
+            x, cos, sin, grad_out.transpose(1, 2).contiguous(), dx, tokens, seq, *ctx.strides, heads, ctx.scale,
+            ctx.eps, HEAD_DIM=head_dim, HAS_ROPE=ctx.has_rope, **launch,
         )  # fmt: skip
         return dx.transpose(1, 2), None, None, None, None
 
@@ -560,6 +508,7 @@ class _LoRAAdd(torch.autograd.Function):
         _lora_add_fwd_kernel[grid](
             base, lora, out, numel, scaling,
             LORA_BF16=lora.dtype == torch.bfloat16, SUM_BF16=sum_dtype == torch.bfloat16, BLOCK=_ELEMENTWISE_BLOCK,
+            enable_fp_fusion=False,  # eager rounds lora * scaling before the add; a fused multiply-add would not
         )  # fmt: skip
         ctx.scaling, ctx.lora_dtype = scaling, lora.dtype
         return out

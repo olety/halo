@@ -1,6 +1,7 @@
 """The fused LoRA decoder block for Muse Glimmer's text layers: the layer's forward with PEFT's LoRA Linear inlined
 in the eager order, its eager chains run as the kernels of ``halo.kernels.fused_lora_block``, the frozen q, k, v and
-attention gate weights packed for one input-gradient GEMM; and the gates that refuse what it does not reproduce."""
+attention gate weights packed for one input-gradient GEMM; the gates that refuse what it does not reproduce, and one
+log line per model saying what its layers run."""
 
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 TEXT_MODEL_TYPE = "muse_glimmer_text"
 DECODER_LAYER_CLASS = "MuseGlimmerTextDecoderLayer"
+SUBMODULE_CLASSES = (("self_attn", "MuseGlimmerTextAttention"), ("mlp", "MuseGlimmerTextMLP"))
 # The projections of one packed GEMM, in packing order, as (submodule, attribute) of a decoder layer.
 PACKED_ATTENTION_PROJECTIONS = (
     ("self_attn", "q_proj"),
@@ -49,10 +51,14 @@ ADAPTED_PROJECTIONS = (
     ("mlp", "down_proj"),
 )
 UNADAPTED_PROJECTIONS = (("self_attn", "gate_proj"),)
+_ADAPTED_NAMES = tuple(".".join(path) for path in ADAPTED_PROJECTIONS)
 _REFUSAL = "_halo_fused_lora_block_refusal"
+_ADAPTERS = "_halo_fused_lora_block_adapters"
+_PACKED = "_halo_fused_lora_block_packed"
 _GLU_COMBINE = "_halo_fused_lora_block_glu_combine"
 _INSTALLED = "_halo_fused_lora_block"
 _ADAPTER_DTYPE = "_halo_fused_lora_block_adapter_dtype"
+_CENSUS = "_halo_fused_lora_block_census"
 
 
 # --- packing -------------------------------------------------------------------------------------------------------
@@ -60,17 +66,11 @@ _ADAPTER_DTYPE = "_halo_fused_lora_block_adapter_dtype"
 
 def pack_frozen_weights(weights: Sequence[torch.Tensor]) -> tuple[torch.Tensor, tuple[int, ...]]:
     """``nn.Linear`` weights ``[out_i, in]`` over one input, stacked on the output axis into ``[sum(out_i), in]``,
-    with each block's width for :func:`split_packed_output`."""
+    with each block's width."""
     widths = tuple(weight.shape[0] for weight in weights)
     if len({weight.shape[1:] for weight in weights}) != 1 or len({weight.dtype for weight in weights}) != 1:
         raise ValueError(f"packed weights need one input width and dtype, got {[tuple(w.shape) for w in weights]}")
     return torch.cat([weight.detach() for weight in weights], dim=0).contiguous(), widths
-
-
-def split_packed_output(packed: torch.Tensor, widths: Sequence[int]) -> tuple[torch.Tensor, ...]:
-    """Views of each projection's columns of a packed GEMM's ``[..., sum(widths)]`` output (or rows of the packed
-    weight, with ``packed`` transposed): no copy."""
-    return packed.split(tuple(widths), dim=-1)
 
 
 def unpack_frozen_weights(packed: torch.Tensor, widths: Sequence[int]) -> tuple[torch.Tensor, ...]:
@@ -175,8 +175,17 @@ NORMS = ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layerno
 NORM_CLASS = "MuseGlimmerTextCenteredRMSNorm"
 
 
+def _hooked(module: object) -> bool:
+    """A forward or backward hook, or an instance ``forward``: what the block's inlined forward would skip."""
+    hooks = ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks", "_backward_pre_hooks")
+    return isinstance(module, nn.Module) and (any(getattr(module, h) for h in hooks) or "forward" in vars(module))
+
+
 def layer_refusal(name: str, layer: nn.Module) -> str | None:
-    """Why the block would not reproduce this decoder layer as PEFT wrapped it, or None."""
+    """Why the block would not reproduce this decoder layer as PEFT and the trainer set it up, or None."""
+    for attribute, expected in SUBMODULE_CLASSES:
+        if type(getattr(layer, attribute, None)).__name__ != expected:
+            return f"{name}.{attribute} is not a {expected}"
     for norm in NORMS:
         if type(getattr(layer, norm, None)).__name__ != NORM_CLASS:
             return f"{name}.{norm} is not a {NORM_CLASS}"
@@ -188,6 +197,13 @@ def layer_refusal(name: str, layer: nn.Module) -> str | None:
     for path in UNADAPTED_PROJECTIONS:
         if reason := _frozen_linear_refusal(f"{name}.{'.'.join(path)}", _projection(layer, path)):
             return reason
+    projections = [_projection(layer, path) for path in ADAPTED_PROJECTIONS + UNADAPTED_PROJECTIONS]
+    bypassed = [layer.self_attn, layer.mlp, layer.self_attn.qk_norm, layer.mlp.act_fn, *map(_base_linear, projections)]
+    if any(map(_hooked, [*bypassed, *projections, *(getattr(layer, norm) for norm in NORMS)])):
+        return f"{name} has a hook or an instance forward on a module the block skips (ZeRO-3, offload, a patch)"
+    # By name: this layer imports nothing of torch.distributed. Checked at the first call, after any sharding.
+    if any(type(p).__name__ == "DTensor" for p in layer.parameters()):
+        return f"{name} holds a sharded (DTensor) parameter: the block packs whole local weights, without TP or FSDP2"
     adapter_params = {
         id(p)
         for path in ADAPTED_PROJECTIONS
@@ -210,27 +226,56 @@ def model_refusal(model: nn.Module, *, use_liger_kernel: bool, use_fp8: bool) ->
     text_config = config.get_text_config() if config is not None else None
     if getattr(text_config, "model_type", None) != TEXT_MODEL_TYPE:
         return f"text model type {getattr(text_config, 'model_type', None)!r}, not {TEXT_MODEL_TYPE!r}"
-    # By name: this layer imports nothing of torch.distributed.
-    if any(type(p).__name__ == "DTensor" for p in model.parameters()):
-        return "a sharded (DTensor) parameter: the block packs whole local weights, without TP or FSDP2"
+    head_dim = getattr(text_config, "head_dim", 0)
+    if head_dim < 2 or head_dim & (head_dim - 1):
+        return f"head_dim {head_dim}: the QK kernel tiles a power-of-two head"
     if not _decoder_layers(model):
         return f"no {DECODER_LAYER_CLASS} in the model"
     return None
 
 
-def fused_lora_block_refusal(model: nn.Module, *, use_liger_kernel: bool, use_fp8: bool) -> str | None:
-    """Why the fused block would not reproduce this model's training step, or None when every text decoder layer is
-    Glimmer's with a plain frozen-base LoRA adapter on the reference recipe's seven projections."""
-    if reason := model_refusal(model, use_liger_kernel=use_liger_kernel, use_fp8=use_fp8):
-        return reason
-    for name, layer in _decoder_layers(model):
-        if reason := layer_refusal(name, layer):
-            return reason
-    return None
-
-
 def _decoder_layers(model: nn.Module) -> list[tuple[str, nn.Module]]:
     return [(n, m) for n, m in model.named_modules() if type(m).__name__ == DECODER_LAYER_CLASS]
+
+
+# --- the census: what each layer runs, in one log line per model ------------------------------------------------
+
+
+class _Census:
+    """Each text decoder layer's outcome at its first call (and again when its adapters change), logged when every
+    layer has reported, if the counts changed; the calls the block hands back warn once each."""
+
+    def __init__(self, layers: int) -> None:
+        self.layers, self.outcomes, self.fresh, self.logged, self.warned = layers, {}, set(), None, set()
+        self.adapter_dtype = None
+
+    def report(self, layer: nn.Module, refusal: str, packed: bool, x: torch.Tensor) -> None:
+        self.outcomes[id(layer)] = (refusal, packed)
+        self.fresh.add(id(layer))
+        if not refusal:
+            query = layer.self_attn.q_proj
+            self.adapter_dtype = query.lora_A[query.active_adapters[0]].weight.dtype
+        reasons = sorted({r for r, _ in self.outcomes.values() if r})
+        fused = [p for r, p in self.outcomes.values() if not r]
+        counts = (len(fused), sum(fused), len(self.outcomes) - len(fused))
+        if len(self.fresh) < self.layers:
+            return
+        self.fresh = set()
+        if counts == self.logged:
+            return
+        self.logged = counts
+        device = x.device.type
+        autocast = torch.get_autocast_dtype(device) if torch.is_autocast_enabled(device) else "off"
+        (logger.warning if counts[2] else logger.info)(
+            f"Fused LoRA block: {counts[0]} of {self.layers} text decoder layers fused, {counts[1]} of them with q, k, "
+            f"v and the attention gate packed, {counts[2]} refused{': ' if reasons else ''}{'; '.join(reasons[:3])}. "
+            f"Triton kernels {'on' if kernels_apply(x) else 'off'}, adapters {self.adapter_dtype}, autocast {autocast}."
+        )
+
+    def warn_once(self, key: str, message: str) -> None:
+        if key not in self.warned:
+            self.warned.add(key)
+            logger.warning(message)
 
 
 # --- the block -----------------------------------------------------------------------------------------------------
@@ -243,18 +288,21 @@ def _lora_output(module: LoraLinear, x: torch.Tensor, base: torch.Tensor) -> tor
         return base
     adapter = module.active_adapters[0]
     lora_a, lora_b = module.lora_A[adapter], module.lora_B[adapter]
-    if x.dtype != lora_a.weight.dtype:  # PEFT's _cast_input_dtype
+    if x.dtype != lora_a.weight.dtype and module.cast_input_dtype_enabled:  # PEFT's _cast_input_dtype
         x = x.to(lora_a.weight.dtype)
     return lora_add(base, lora_b(lora_a(module.lora_dropout[adapter](x))), module.scaling[adapter])
 
 
-def _packed_attention_inputs(layer: nn.Module, x: torch.Tensor) -> tuple[torch.Tensor, ...] | None:
-    """The base outputs of ``q, k, v`` and the attention gate over ``x`` with one packed input gradient, where the
-    kernels apply and the weights share their storage; else None, and the eager order runs."""
+def _attention_input_pack(layer: nn.Module, x: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...]] | None:
+    """The packed ``q | k | v | attention gate`` weight and its widths where the kernels apply, the weights share one
+    storage and an active autocast runs in their dtype (the backward's GEMM runs outside it); else None."""
     weights = [_base_linear(_projection(layer, path)).weight for path in PACKED_ATTENTION_PROJECTIONS]
-    if kernels_apply(x) and (packed := packed_weight(weights)) is not None:
-        return _PackedFrozenLinears.apply(x, packed, tuple(w.shape[0] for w in weights))
-    return None
+    device = x.device.type
+    autocast = torch.get_autocast_dtype(device) if torch.is_autocast_enabled(device) else weights[0].dtype
+    if not kernels_apply(x) or autocast != weights[0].dtype:
+        return None
+    packed = packed_weight(weights)
+    return None if packed is None else (packed, tuple(w.shape[0] for w in weights))
 
 
 def _adapted_linear(module: LoraLinear, x: torch.Tensor) -> torch.Tensor:
@@ -280,17 +328,28 @@ def fused_decoder_layer_forward(
       plan's selective modes and its measured memory see the same matmuls; no TorchDispatchMode of its own.
     - Where the kernels do not apply (CPU, or ``HALO_FUSED_LORA_BLOCK_KERNELS=0``) the eager chains run with the
       weights unpacked, in the eager order, so the forward and backward are the eager layer's bit for bit."""
-    refusal = getattr(layer, _REFUSAL, None)
-    if refusal is None:
+    census = getattr(layer, _CENSUS)
+    # Checked at the first call and again whenever the projections or their active adapters change (a forward before
+    # PEFT wraps the layer must not keep it refused).
+    adapters = tuple((id(m), getattr(m, "active_adapters", None)) for m in map(layer.get_submodule, _ADAPTED_NAMES))
+    if getattr(layer, _ADAPTERS, None) != adapters:
+        setattr(layer, _ADAPTERS, adapters)
         refusal = layer_refusal(type(layer).__name__, layer) or ""
         setattr(layer, _REFUSAL, refusal)
-        if refusal:
-            logger.warning(f"The fused LoRA block keeps this layer's own forward: {refusal}")
-        # Probed once: the fused SwiGLU where the activation is exactly SiLU, else the layer's own act_fn product.
-        setattr(layer, _GLU_COMBINE, resolve_fused_glu_mul(layer.mlp.act_fn))
-        if not refusal and (dtype := getattr(layer, _ADAPTER_DTYPE, None)) is not None:
-            cast_adapters(layer, dtype)
+        if not refusal:
+            # Probed once: the fused SwiGLU where the activation is exactly SiLU, else the layer's act_fn product.
+            setattr(layer, _GLU_COMBINE, resolve_fused_glu_mul(layer.mlp.act_fn))
+            if (dtype := getattr(layer, _ADAPTER_DTYPE, None)) is not None:
+                cast_adapters(layer, dtype)
+        setattr(layer, _PACKED, not refusal and _attention_input_pack(layer, hidden_states) is not None)
+        census.report(layer, refusal, getattr(layer, _PACKED), hidden_states)
+    refusal = getattr(layer, _REFUSAL)
     past_key_values = kwargs.pop("past_key_values", None)
+    if not refusal and (cache is not None or past_key_values is not None):
+        census.warn_once(
+            "cache",
+            ("The fused LoRA block hands calls with a cache (generation, use_cache) to the layers' own forward."),
+        )
     if refusal or cache is not None or past_key_values is not None:
         return original_forward(
             hidden_states,
@@ -307,9 +366,18 @@ def fused_decoder_layer_forward(
 
     # The eager order (each projection's base, then its adapter; the gate after the attention) is the one autograd sums
     # the input's gradient in, so the eager path keeps it to stay bit for bit.
-    packed = _packed_attention_inputs(layer, x)
+    packed = _attention_input_pack(layer, x)
+    if packed is None and getattr(layer, _PACKED):
+        setattr(layer, _PACKED, False)
+        census.warn_once(
+            "packing",
+            (
+                "A layer of the fused LoRA block lost its packed q, k, v and attention gate weights (a .to() or a "
+                "re-materialization gave each its own storage); it runs them unpacked."
+            ),
+        )
     if packed is not None:
-        q_base, k_base, v_base, gate = packed
+        q_base, k_base, v_base, gate = _PackedFrozenLinears.apply(x, *packed)
         query = _lora_output(attn.q_proj, x, q_base)
         key = _lora_output(attn.k_proj, x, k_base)
         value = _lora_output(attn.v_proj, x, v_base)
@@ -374,13 +442,17 @@ def install_fused_lora_blocks(
 ) -> str | None:
     """Gives every Glimmer text decoder layer of ``model`` the fused block's forward and packs its frozen attention
     input weights, before or after the adapters wrap it. Returns why it installed nothing, or None. Each layer checks
-    its adapters at its first call and keeps its own forward if they do not pass (:func:`layer_refusal`). With
+    its adapters at its first call and keeps its own forward if they do not pass (:func:`layer_refusal`); one log line
+    per model then gives the counts of fused, packed and refused layers. With
     ``adapter_dtype`` (an opt-in mode: bf16 beside the default, the adapters' own dtype), each passing layer casts its
     adapters at that first call, which comes before the first optimizer step. Idempotent."""
     if reason := model_refusal(model, use_liger_kernel=use_liger_kernel, use_fp8=use_fp8):
         return reason
-    for _, module in _decoder_layers(model):
+    layers = _decoder_layers(model)
+    census = _Census(len(layers))
+    for _, module in layers:
         setattr(module, _ADAPTER_DTYPE, adapter_dtype)
+        setattr(module, _CENSUS, census)
         if getattr(module, _INSTALLED, False):
             continue
         pack_attention_input_weights(module)
@@ -388,40 +460,3 @@ def install_fused_lora_blocks(
         module.forward = functools.partial(fused_decoder_layer_forward, module, module.forward)
         setattr(module, _INSTALLED, True)
     return None
-
-
-def warm_fused_lora_block_kernels(model: nn.Module) -> None:
-    """Compiles every kernel the block launches at this model's widths (16 tokens, both head counts, RoPE and NoPE
-    layers, fp32 and bf16 adapters), so none compiles mid-run. CUDA only."""
-    first = next(model.parameters())
-    if not first.is_cuda:
-        return
-    config = model.config.get_text_config()
-    device, dtype = first.device, torch.bfloat16
-    hidden, head_dim, tokens = config.hidden_size, config.head_dim, 16
-
-    def backward(*outputs: torch.Tensor) -> None:
-        torch.autograd.backward(outputs, [torch.ones_like(o) for o in outputs])
-
-    with torch.inference_mode(False), torch.enable_grad():
-        x = torch.randn(1, tokens, hidden, device=device, dtype=dtype, requires_grad=True)
-        weight = torch.zeros(hidden, device=device, dtype=dtype)
-        backward(centered_rms_norm(x, weight, 1e-6))
-        residual = torch.randn_like(x, requires_grad=True)
-        backward(norm_residual_add(x, residual, weight, 1e-6))
-        backward(*norm_residual_add_norm(x, residual, weight, 1e-6, weight, 1e-6))
-        table = torch.randn(1, tokens, head_dim, device=device, dtype=dtype)
-        for heads in {config.num_attention_heads, config.num_key_value_heads}:
-            for rope in (True, False):
-                q = torch.randn(1, tokens, heads, head_dim, device=device, dtype=dtype, requires_grad=True)
-                backward(qk_norm_rope(q.transpose(1, 2), table if rope else None, table if rope else None, 1.0, 1e-6))
-        width = config.num_attention_heads * head_dim
-        a, g = (torch.randn(1, tokens, width, device=device, dtype=dtype, requires_grad=True) for _ in range(2))
-        backward(sigmoid_gate(a, g))
-        for lora_dtype in (torch.float32, torch.bfloat16):
-            base = torch.randn(1, tokens, hidden, device=device, dtype=dtype, requires_grad=True)
-            lora = torch.randn(1, tokens, hidden, device=device, dtype=lora_dtype, requires_grad=True)
-            backward(lora_add(base, lora, 2.0))
-        gate_up = torch.randn(2, 1, tokens, config.intermediate_size, device=device, dtype=dtype, requires_grad=True)
-        combine = resolve_fused_glu_mul(torch.nn.functional.silu)
-        backward(combine(gate_up[0], gate_up[1]))

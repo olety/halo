@@ -1,7 +1,10 @@
 """The fused LoRA block on a tiny Muse Glimmer: the frozen projections packed side by side give back each weight bit for
-bit and each projection's output from one GEMM; the gates refuse every model or run the block does not reproduce; the
-installed block's training step is the eager layer's bit for bit on CPU, in every checkpointing-plan mode, and within
-fp32 rounding with its Triton kernels under the interpreter."""
+bit and each projection's output from one GEMM; the gates refuse every model or run the block does not reproduce; one
+log line per model counts what the layers run, and every call the block hands back warns; the installed block's
+training step is the eager layer's bit for bit on CPU (also in bf16 under autocast), in every checkpointing-plan mode,
+and within rounding with its Triton kernels under the interpreter."""
+
+import logging
 
 import pytest
 import torch
@@ -11,15 +14,14 @@ from peft import LoraConfig, get_peft_model
 from halo.models import gradient_checkpointing_plan
 from halo.models.fused_lora_block import (
     PACKED_ATTENTION_PROJECTIONS,
-    fused_lora_block_refusal,
     install_fused_lora_blocks,
     pack_frozen_weights,
     packed_weight,
-    split_packed_output,
     unpack_frozen_weights,
 )
 from halo.models.gradient_checkpointing_plan import LayerCheckpointingMode, apply_checkpointing_policy
-from tests.common.fused_lora_block_models import adapted, glimmer, installed_pair, pair_findings
+from tests.common.fused_lora_block_models import adapted, batch, glimmer, installed_pair, pair_findings
+from tests.common.fused_lora_block_reference import fused_lora_block_refusal, split_packed_output
 from tests.common.repo import probe_findings
 from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MUSE_GLIMMER_FAMILY, tiny_family_model
 
@@ -78,6 +80,23 @@ def _set_norm_trainable(model):
     return model
 
 
+def _hook_mlp(model):
+    _first_layer(model).mlp.register_forward_pre_hook(lambda module, args: None)
+    return model
+
+
+def _patch_up_proj_forward(model):
+    base = _first_layer(model).mlp.up_proj.get_base_layer()
+    base.forward = base.forward
+    return model
+
+
+def _subclass_attention(model):
+    attn = _first_layer(model).self_attn
+    attn.__class__ = type("PatchedAttention", (type(attn),), {})
+    return model
+
+
 @pytest.mark.parametrize(
     ("build", "flags", "reason"),
     [
@@ -98,6 +117,14 @@ def _set_norm_trainable(model):
         (lambda: _adapted(use_dora=True), {}, "LoRA variant"),
         (lambda: _adapted(lora_dropout=0.0), {}, None),
         (lambda: _set_norm_trainable(_adapted()), {}, "trains base parameters"),
+        (lambda: _hook_mlp(_adapted()), {}, "a hook or an instance forward"),
+        (lambda: _patch_up_proj_forward(_adapted()), {}, "a hook or an instance forward"),
+        (lambda: _subclass_attention(_adapted()), {}, "self_attn is not a MuseGlimmerTextAttention"),
+        (
+            lambda: _adapted(tiny_family_model(TINY_MUSE_GLIMMER_FAMILY, overrides={"head_dim": 12})),
+            {},
+            "power-of-two head",
+        ),
     ],
     ids=[
         "fp8",
@@ -109,6 +136,10 @@ def _set_norm_trainable(model):
         "dora",
         "no-dropout",
         "trainable-norm",
+        "hooked-mlp",
+        "instance-forward",
+        "attention-subclass",
+        "head-dim-12",
     ],
 )
 def test_the_gates_refuse_what_the_block_does_not_reproduce(build, flags, reason):
@@ -128,6 +159,58 @@ def test_the_installed_block_is_the_eager_layer_bit_for_bit(install_before_adapt
     bit, LoRA dropout live (the same masks from the same RNG stream), RoPE and NoPE layers both run."""
     reference, fused = installed_pair(install_before_adapters=install_before_adapters)
     assert pair_findings(reference, fused, rtol=0, atol=0) == []
+
+
+def test_the_block_is_the_eager_layer_bit_for_bit_in_bf16_under_autocast():
+    """The row's own case: a bf16 model, PEFT's fp32 adapters, the forward under bf16 autocast (the trainer's bf16
+    mixed precision), so each adapter's product comes back in bf16 and the LoRA sum takes its bf16 branch."""
+    reference, fused = installed_pair(dtype=torch.bfloat16)
+    assert {p.dtype for n, p in fused.named_parameters() if "lora_" in n} == {torch.float32}
+    assert pair_findings(reference, fused, rtol=0, atol=0, autocast=torch.bfloat16) == []
+
+
+def _census(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("Fused LoRA block:")]
+
+
+def test_one_line_per_model_counts_what_the_layers_run(caplog):
+    caplog.set_level(logging.INFO, logger="halo.models.fused_lora_block")
+    reference, fused = installed_pair()
+    assert pair_findings(reference, fused, rtol=0, atol=0) == []
+    assert _census(caplog) == [
+        "Fused LoRA block: 4 of 4 text decoder layers fused, 0 of them with q, k, v and the attention gate packed, "
+        "0 refused. Triton kernels off, adapters torch.float32, autocast off."
+    ]
+
+
+def test_a_forward_before_the_adapters_wrap_does_not_keep_the_layers_refused(caplog):
+    """A forward between install and PEFT's wrapping refuses every layer (no adapter yet), and says so; once wrapped,
+    each layer checks again and the step is the eager one bit for bit."""
+    caplog.set_level(logging.INFO, logger="halo.models.fused_lora_block")
+    reference = adapted(glimmer())
+    model = glimmer()
+    assert install_fused_lora_blocks(model, use_liger_kernel=False) is None
+    with torch.no_grad():
+        model(input_ids=batch(reference)[0], use_cache=False)
+    fused = adapted(model)
+    fused.load_state_dict(reference.state_dict())
+    reference.train(), fused.train()
+    assert pair_findings(reference, fused, rtol=0, atol=0) == []
+    first, second = _census(caplog)
+    assert first.startswith("Fused LoRA block: 0 of 4 text decoder layers fused") and "not a PEFT LoRA Linear" in first
+    assert second.startswith("Fused LoRA block: 4 of 4 text decoder layers fused")
+
+
+def test_a_call_with_a_cache_runs_the_layers_own_forward_and_warns_once(caplog):
+    caplog.set_level(logging.INFO, logger="halo.models.fused_lora_block")
+    reference, fused = installed_pair()
+    ids = batch(reference)[0]
+    with torch.no_grad():
+        expected = reference.eval()(input_ids=ids, use_cache=True).logits
+        for _ in range(2):
+            assert torch.equal(fused.eval()(input_ids=ids, use_cache=True).logits, expected)
+    warnings = [r.getMessage() for r in caplog.records if "hands calls with a cache" in r.getMessage()]
+    assert len(warnings) == 1
 
 
 def test_the_bf16_adapter_mode_casts_each_adapter_at_its_first_call_and_keeps_its_parameters():
@@ -203,21 +286,68 @@ def test_the_block_installs_on_glimmer_only_and_without_fp8_or_liger():
 
 _MARKER = "FUSED_BLOCK_MISMATCHES:"
 _PROBE = """
+import copy
+import logging
 import os
 os.environ["TRITON_INTERPRET"] = "1"
 import torch
 from halo.kernels.fused_lora_block import kernels_apply
-from tests.common.fused_lora_block_models import installed_pair, pair_findings
+from tests.common.fused_lora_block_models import installed_pair, loss_and_grads, batch, pair_findings
+messages = []
+handler = logging.Handler()
+handler.emit = lambda record: messages.append(record.getMessage())
+logging.getLogger("halo.models.fused_lora_block").addHandler(handler)
+logging.getLogger("halo.models.fused_lora_block").setLevel(logging.INFO)
 findings = [] if kernels_apply(torch.zeros(1)) else ["the kernels do not apply under the interpreter"]
 reference, fused = installed_pair()
 findings += pair_findings(reference, fused, rtol=2e-4, atol=1e-5)
+census = "Fused LoRA block: 4 of 4 text decoder layers fused, 4 of them with q, k, v and the attention gate packed"
+if not any(m.startswith(census) and "Triton kernels on" in m for m in messages):
+    findings.append(f"census: {messages}")
+# In bf16 the interpreter casts fp32 to bf16 by truncation (Triton on CUDA rounds to nearest even), so the kernels'
+# gradients are held to eager's own distance from an fp32 step on the same weights: at most twice it, as truncation's
+# error bound is twice rounding's.
+def bf16_findings(label, reference, fused):
+    ids, labels = batch(reference)
+    truth_loss, truth = loss_and_grads(copy.deepcopy(reference).float(), ids, labels)
+    eager_loss, eager = loss_and_grads(reference, ids, labels, torch.bfloat16)
+    loss, grads = loss_and_grads(fused, ids, labels, torch.bfloat16)
+
+    def distance(found):
+        return (sum((found[n] - truth[n]).double().norm() ** 2 for n in truth) / sum(t.double().norm() ** 2 for t in truth.values())).sqrt().item()
+
+    if grads.keys() != truth.keys() or abs(loss - truth_loss) > 1e-3 * abs(truth_loss) or distance(grads) > 2 * distance(eager):
+        return [f"{label}: loss {loss.item()} vs {truth_loss.item()}, {distance(grads):.3g} vs eager {distance(eager):.3g}"]
+    return []
+
+
+# The row's case: bf16 base, fp32 adapters, bf16 autocast; the LoRA sum takes its bf16 branch.
+findings += bf16_findings("bf16 base under autocast", *installed_pair(dtype=torch.bfloat16))
+if not any(m.startswith(census) and "autocast torch.bfloat16" in m for m in messages):
+    findings.append(f"census under autocast: {messages[-1:]}")
+# An fp32 base under bf16 autocast: the packed input gradient would mix dtypes outside autocast, so the layers run
+# unpacked (the census says 0 packed).
+findings += bf16_findings("fp32 base under autocast", *installed_pair())
+if not any("0 of them with q, k, v" in m and "autocast torch.bfloat16" in m for m in messages):
+    findings.append(f"fp32 base under autocast census: {messages[-1:]}")
+# Each weight given its own storage (as a copying .to() would): the layers run unpacked, and say so once.
+fused = installed_pair(dtype=torch.bfloat16)[1]
+loss_and_grads(fused, *batch(fused), torch.bfloat16)  # packed at the first call
+with torch.no_grad():
+    for parameter in fused.parameters():
+        parameter.data = parameter.data.clone()
+loss_and_grads(fused, *batch(fused), torch.bfloat16)
+if sum("lost its packed" in m for m in messages) != 1:
+    findings.append(f"packing lost: {messages[-2:]}")
 print(MARKER + "|".join(findings))
 """
 
 
 def test_the_block_with_its_kernels_matches_the_eager_layer_under_the_interpreter():
     """Every kernel the block launches (norms, QK norm + RoPE, the sigmoid gate, the LoRA sums, the packed input
-    gradient) under Triton's interpreter in a fresh process: loss and gradients within fp32 rounding of eager's."""
+    gradient) under Triton's interpreter in a fresh process: loss and gradients within fp32 rounding of eager's, and
+    within bf16 rounding for a bf16 model under autocast; the census counts every layer fused and packed, and a layer
+    whose weights lost their shared storage warns once."""
     assert probe_findings(_PROBE.replace("MARKER", repr(_MARKER)), _MARKER) == []
 
 

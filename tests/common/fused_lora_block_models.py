@@ -19,9 +19,9 @@ ROW_TARGETS = (
 LAYERS = 4
 
 
-def glimmer(layers: int = LAYERS) -> nn.Module:
+def glimmer(layers: int = LAYERS, dtype: torch.dtype = torch.float32) -> nn.Module:
     torch.manual_seed(0)
-    return tiny_family_model(TINY_MUSE_GLIMMER_FAMILY, overrides={"num_hidden_layers": layers})
+    return tiny_family_model(TINY_MUSE_GLIMMER_FAMILY, overrides={"num_hidden_layers": layers}).to(dtype)
 
 
 def adapted(model: nn.Module | None = None, **lora) -> nn.Module:
@@ -32,14 +32,18 @@ def adapted(model: nn.Module | None = None, **lora) -> nn.Module:
 
 
 def installed_pair(
-    *, install_before_adapters: bool = True, layers: int = LAYERS, adapter_dtype: torch.dtype | None = None
+    *,
+    install_before_adapters: bool = True,
+    layers: int = LAYERS,
+    adapter_dtype: torch.dtype | None = None,
+    dtype: torch.dtype = torch.float32,
 ) -> tuple[nn.Module, nn.Module]:
     """``(reference, fused)``: the same adapted model twice, the block installed on the second before the adapters
     wrap it (as the SFT script installs it) or after; every lora_B drawn non-zero so the adapters change the output.
     With ``adapter_dtype`` the block casts the fused model's adapters at their first call, and the reference's are
-    cast here."""
-    reference = adapted(glimmer(layers))
-    model = glimmer(layers)
+    cast here. ``dtype`` is the base model's (PEFT keeps the adapters in fp32 over bf16)."""
+    reference = adapted(glimmer(layers, dtype))
+    model = glimmer(layers, dtype)
     if install_before_adapters:
         assert install_fused_lora_blocks(model, use_liger_kernel=False, adapter_dtype=adapter_dtype) is None
         fused = adapted(model)
@@ -66,20 +70,26 @@ def batch(model: nn.Module, rows: int = 2, length: int = 12) -> tuple[torch.Tens
     return ids, ids.clone()
 
 
-def loss_and_grads(model: nn.Module, ids: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, dict]:
-    """One training forward and backward from the same RNG state, so both models draw the same dropout masks."""
+def loss_and_grads(
+    model: nn.Module, ids: torch.Tensor, labels: torch.Tensor, autocast: torch.dtype | None = None
+) -> tuple[torch.Tensor, dict]:
+    """One training forward and backward from the same RNG state, so both models draw the same dropout masks; with
+    ``autocast`` the forward runs under it, as the trainer runs a bf16 run's."""
     model.zero_grad(set_to_none=True)
     torch.manual_seed(4)
-    loss = model(input_ids=ids, labels=labels, use_cache=False).loss
+    with torch.autocast("cpu", dtype=autocast or torch.bfloat16, enabled=autocast is not None):
+        loss = model(input_ids=ids, labels=labels, use_cache=False).loss
     loss.backward()
     return loss.detach(), {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
 
 
-def pair_findings(reference: nn.Module, fused: nn.Module, *, rtol: float, atol: float) -> list[str]:
+def pair_findings(
+    reference: nn.Module, fused: nn.Module, *, rtol: float, atol: float, autocast: torch.dtype | None = None
+) -> list[str]:
     """What differs between the two models' loss and gradients beyond the tolerance (0, 0: bit for bit)."""
     ids, labels = batch(reference)
-    expected_loss, expected = loss_and_grads(reference, ids, labels)
-    loss, grads = loss_and_grads(fused, ids, labels)
+    expected_loss, expected = loss_and_grads(reference, ids, labels, autocast)
+    loss, grads = loss_and_grads(fused, ids, labels, autocast)
     findings = []
     if grads.keys() != expected.keys():
         findings.append(f"gradient names differ: {sorted(grads.keys() ^ expected.keys())[:4]}")
