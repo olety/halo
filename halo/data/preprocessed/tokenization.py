@@ -6,6 +6,8 @@ from collections.abc import Callable
 from typing import Any
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 import torch
 from datasets import Dataset, Features
 from jinja2 import TemplateError
@@ -22,10 +24,18 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.coordinated_map import (
+    coordinated_dataset_transform,
+    coordinated_filter,
+    coordinated_map,
+    file_backed,
+    resolve_map_num_proc,
+)
+from halo.data.pipeline.map_cache_key import function_cache_id
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import (
     TEXT_ROW_VALUE_TYPES,
+    bake_text_rows,
     build_chat_row_processor,
     build_text_batch_processor,
     build_text_row_features,
@@ -43,6 +53,7 @@ from halo.data.vlm_render import (
     run_vlm_processor,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.model_loading.byte_level_bpe import ByteLevelBpeEncoder, resolve_byte_level_bpe_encoder
 from halo.model_loading.model_preparation import find_generation_config
 from halo.model_loading.tokenizer_backend import (
     install_processor_backend,
@@ -54,8 +65,12 @@ from halo.model_loading.tokenizer_setup import (
     reject_unrendered_reasoning_effort,
     resolve_tokenizer,
 )
+from halo.runtime.consensus import rank_consensus
 
 logger = logging.getLogger(__name__)
+
+# The one-call bake writes int32 list offsets: its texts' bytes plus one EOS per row, which bound its ids, stay below.
+_ONE_CALL_BOUND = 2**31
 
 # Per-row data failures, dropped with a warning. Image errors are named rather than ``OSError``, so a full disk aborts.
 _VLM_ROW_DATA_ERRORS = (
@@ -173,10 +188,12 @@ def _row_processor(
     tokenizer: PreTrainedTokenizer,
     eos_token_ids: frozenset[int] | None,
     batched: bool,
+    byte_level_bpe_encoder: ByteLevelBpeEncoder | None = None,
 ) -> Callable:
     """A packed raw-text artifact leaves the overflow to the strategy; ``batched`` takes the text map's batched form."""
     if config.mode == "text":
-        build = build_text_batch_processor if batched else build_text_row_processor
+        batch = functools.partial(build_text_batch_processor, byte_level_bpe_encoder=byte_level_bpe_encoder)
+        build = batch if batched else build_text_row_processor
         return build(
             tokenizer=tokenizer,
             max_length=config.max_length,
@@ -255,6 +272,39 @@ def _per_row_text_reason(dataset: Dataset, tokenizer: PreTrainedTokenizer) -> st
     return None
 
 
+def _one_call_reason(dataset: Dataset, text_field: str) -> str | None:
+    """Why the batch map's rows of ``dataset`` are not baked in one call of the C encoder, or None."""
+    if text_field not in dataset.column_names:
+        return f"it has no column {text_field!r}"
+    column = dataset.data.column(text_field)
+    if not (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
+        return f"its column {text_field!r} holds {column.type}, not strings"
+    text_bytes = pc.sum(pc.binary_length(column)).as_py() or 0
+    if not text_bytes:
+        return "it holds no text"
+    if text_bytes + len(column) >= _ONE_CALL_BOUND:
+        return "its texts and their EOS ids reach 2**31"
+    return None
+
+
+def _bake_in_one_call(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizer,
+    encoder: ByteLevelBpeEncoder,
+    config: PreprocessingConfig,
+    split_name: str,
+) -> Dataset:
+    """The batch map's rows, baked by the load rank in one call on the map's worker count of threads and written to
+    the cache, keyed by the input, the tokenizer, the knobs and the bake's code (the encoder left out); every rank then
+    reads that file."""
+    knobs = {"max_length": config.max_length, "text_field": config.text_field, "append_eos": config.append_eos}
+    knobs["truncate"] = not config.pack_sequences
+    threads = resolve_map_num_proc(config.num_proc)
+    bake = functools.partial(bake_text_rows, dataset, tokenizer, encoder, **knobs, threads=threads)
+    extras = {**knobs, "tokenizer": tokenizer, "code": function_cache_id(bake_text_rows)}
+    return coordinated_dataset_transform(dataset, bake, f"tokenizing {split_name}", extras)
+
+
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -276,6 +326,10 @@ def tokenize_dataset(
     if per_row_reason:
         logger.info(f"Tokenizing {split_name} per row: {per_row_reason}.")
     batched = config.mode == "text" and per_row_reason is None
+    encoder = resolve_byte_level_bpe_encoder(tokenizer) if batched else None
+    one_call_reason = _one_call_reason(dataset, config.text_field) if encoder else "no C encoder"
+    if encoder and one_call_reason:
+        logger.warning(f"Tokenizing {split_name} through the batch map, not in one call: {one_call_reason}.")
     # A text batch emits no row it rejects; its fixed column types keep a worker whose rows all drop typed. Its stock
     # fast tokenizer encodes slower unpickled in a worker than as built, so forked workers take the one built here.
     text_map = (
@@ -283,15 +337,20 @@ def tokenize_dataset(
         if batched
         else {}
     )
-    tokenized = coordinated_map(
-        dataset,
-        _row_processor(config, tokenizer, eos_token_ids, batched),
-        desc=f"tokenizing {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
-        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
-        remove_columns=list(dataset.column_names),
-        **text_map,
-    )
+    num_proc = resolve_map_num_proc(config.num_proc)
+    # Every rank takes the path the others take, so their coordinated operations stay in step.
+    if batched and rank_consensus(one_call_reason is None).all_ok:
+        tokenized = _bake_in_one_call(dataset, tokenizer, encoder, config, split_name)
+    else:
+        tokenized = coordinated_map(
+            file_backed(dataset, num_proc),
+            _row_processor(config, tokenizer, eos_token_ids, batched, encoder),
+            desc=f"tokenizing {split_name}",
+            num_proc=num_proc,
+            # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+            remove_columns=list(dataset.column_names),
+            **text_map,
+        )
     rejection = {
         "stage": "tokenization",
         "cause": (

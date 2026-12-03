@@ -4,6 +4,8 @@ of a batch of raw texts, each with the ids of its own call."""
 
 from __future__ import annotations
 
+import concurrent.futures
+import functools
 import io
 import logging
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -213,3 +215,13 @@ def encode_texts(tokenizer: PreTrainedTokenizer, texts: list[str]) -> list[list[
     ids = [encoding.ids for encoding in batch]
     tokenizer._eventual_warn_about_too_long_sequence(max(ids, key=len), None, True)
     return ids
+
+
+def encode_text_batches(
+    tokenizer: PreTrainedTokenizerFast, batches: list[list[str]], threads: int
+) -> list[list[list[int]]]:
+    """Each batch's ids as :func:`encode_texts` gives them for a stock fast tokenizer, without its warning, on up to
+    ``threads`` threads: the backend is set up once, before any thread encodes, and its batch call releases the GIL."""
+    encode = functools.partial(_untruncated_backend(tokenizer).encode_batch_fast, add_special_tokens=False)
+    with concurrent.futures.ThreadPoolExecutor(max(1, min(threads, len(batches)))) as pool:
+        return [[encoding.ids for encoding in batch] for batch in pool.map(encode, batches)]

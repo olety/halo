@@ -1,7 +1,7 @@
 """A C encoder of byte-level BPE tokenizers with the Qwen2 pre-tokenizer, for the raw-text bake: the ids
 :func:`encode_texts` gives, from ``byte_level_bpe.c`` compiled once per process into a temporary directory removed as
-soon as the library is loaded. Its non-ASCII spans go through :func:`encode_texts`; a tokenizer it does not cover, or a
-host without a C compiler, keeps the Rust backend, with a warning."""
+soon as the library is loaded. It encodes an Arrow string column on threads; the spans it leaves go through the Rust
+backend. A tokenizer it does not cover, or a host without a C compiler, keeps the Rust backend, with a warning."""
 
 import concurrent.futures
 import ctypes
@@ -20,7 +20,7 @@ import numpy as np
 import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
-from halo.model_loading.tokenizer_backend import encode_texts, is_stock_fast_tokenizer
+from halo.model_loading.tokenizer_backend import encode_text_batches, is_stock_fast_tokenizer
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +38,10 @@ _P, _I64, _I32 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32
 _SIGNATURES = {
     "bpe_build": (_P, [_P, _P, _P, _P, _I64, _P, _P, _I32]),
     "bpe_free": (None, [_P]),
-    "bpe_encode": (_I64, [_P, _P, _P, _I64]),
-    "bpe_spans": (_I64, [_P, _P]),
-    "bpe_gather": (_I64, [_P, _I64, _P, _P, _I64, _I32, _P, _I64, _P, _P, _P]),
+    "bpe_add_self_tokens": (_I64, [_P, _P, _P, _P, _I64]),
+    "bpe_encode": (_I64, [_P, _P, _P, _P, _I64, _I32]),
+    "bpe_spans": (_I64, [_P, _I32, _P]),
+    "bpe_gather": (_I64, [_P, _P, _P, _P, _I64, _I32, _P, _I64, _P, _P, _P]),
 }
 
 
@@ -51,6 +52,10 @@ def _byte_characters() -> list[str]:
     shifted = (byte for byte in range(256) if byte not in printable)
     characters = {byte: chr(byte) for byte in printable} | {byte: chr(256 + n) for n, byte in enumerate(shifted)}
     return [characters[byte] for byte in range(256)]
+
+
+# A vocabulary entry's characters back to its bytes, each as the Latin-1 character of that byte.
+_BYTE_OF_CHARACTER = str.maketrans({character: chr(byte) for byte, character in enumerate(_byte_characters())})
 
 
 def _merge_pairs(model: dict) -> list[list[str]]:
@@ -113,7 +118,7 @@ def _compiled_library() -> ctypes.CDLL:
         raise OSError("no C compiler (cc or gcc) on PATH")
     with tempfile.TemporaryDirectory(prefix="halo-byte-level-bpe-") as directory:
         target = str(Path(directory) / "byte_level_bpe.so")
-        command = [compiler, "-O3", "-shared", "-fPIC", "-std=c11", "-o", target, str(_SOURCE)]
+        command = [compiler, "-O3", "-shared", "-fPIC", "-std=c11", "-pthread", "-o", target, str(_SOURCE)]
         subprocess.run(command, check=True, capture_output=True, text=True)
         library = ctypes.CDLL(target)
     for name, (result, arguments) in _SIGNATURES.items():
@@ -145,39 +150,62 @@ class ByteLevelBpeEncoder:
         model = library.bpe_build(*tables, merges.shape[1], *_addresses(added_bytes, added_offsets), len(added))
         if not model:
             raise MemoryError("bpe_build could not allocate the encoder's tables")
+        weakref.finalize(self, library.bpe_free, model)
+        # An entry holding a character outside the byte table reads as other bytes; the C side keeps an entry only
+        # where those bytes' own BPE gives its id, so the table holds exact ids either way.
+        tokens = np.frombuffer(
+            "".join(vocab).translate(_BYTE_OF_CHARACTER).encode("latin-1", "replace") + b"\0", np.uint8
+        )
+        token_offsets = np.array([0, *itertools.accumulate(map(len, vocab))], np.int64)
+        token_ids = np.fromiter(vocab.values(), np.int32, len(vocab))
+        if library.bpe_add_self_tokens(model, *_addresses(tokens, token_offsets, token_ids), len(vocab)) < 0:
+            raise MemoryError("bpe_add_self_tokens could not allocate the encoder's token table")
         self._tokenizer, self._library, self._model = tokenizer, library, model
         self._added_tokens = _added_tokens(tokenizer)
         self._lock = threading.Lock()
-        weakref.finalize(self, library.bpe_free, model)
 
-    def encode_rows(self, texts: list[str], eos: list[int], cap: int | None) -> tuple[np.ndarray, np.ndarray]:
-        """Each text's ids as :func:`encode_texts` gives them, as ``ids[:cap] + eos``, a row left empty dropped: the
-        kept rows' int32 ids back to back and their int64 offsets. Warns of a text over ``model_max_length`` as the
-        tokenizer's call does; raises where the tokenizer's added tokens changed since the encoder was built."""
+    def encode_column(
+        self, column: pa.Array | pa.ChunkedArray, eos: list[int], cap: int | None, threads: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Each non-empty string of ``column`` encoded as :func:`encode_texts` encodes it, on ``threads`` threads, as
+        ``ids[:cap] + eos``; a null, an empty string or a row left empty yields no row. Returns the kept rows' int32
+        ids back to back and their int64 offsets. Warns of a text over ``model_max_length`` as the tokenizer's call
+        does; raises where the tokenizer's added tokens changed since the encoder was built."""
         if _added_tokens(self._tokenizer) != self._added_tokens:
             raise RuntimeError("the tokenizer's added tokens changed after its C encoder was built; build it again")
-        array = pa.array(texts, pa.large_string())
-        offsets = np.frombuffer(array.buffers()[1], np.int64)[: len(texts) + 1]
+        chunks = (
+            (pa.chunked_array([column]) if isinstance(column, pa.Array) else column).cast(pa.large_string()).chunks
+        )
+        array = chunks[0] if len(chunks) == 1 else pa.concat_arrays([pa.array([], pa.large_string()), *chunks])
+        offsets = np.frombuffer(array.buffers()[1] or np.zeros(1, np.int64), np.int64)[array.offset :][
+            : len(array) + 1
+        ]
         data = np.frombuffer(array.buffers()[2] or b"\0", np.uint8)
-        library, model = self._library, self._model
+        keep = offsets[1:] > offsets[:-1]
+        if array.null_count:
+            keep &= array.is_valid().to_numpy(zero_copy_only=False)
+        starts, ends, eos_ids = offsets[:-1][keep], offsets[1:][keep], np.array(eos, np.int32)
+        library, model, rows = self._library, self._model, len(starts)
         with self._lock:
-            entries = library.bpe_encode(model, *_addresses(data, offsets), len(texts))
-            spans = np.empty(2 * library.bpe_spans(model, None), np.int64)
-            library.bpe_spans(model, spans.ctypes.data)
-            span_texts = [data[start:end].tobytes().decode() for start, end in spans.reshape(-1, 2).tolist()]
-            span_rows = encode_texts(self._tokenizer, span_texts)
-            span_offsets = np.zeros(len(span_rows) + 1, np.int64)
-            np.cumsum([len(row) for row in span_rows], out=span_offsets[1:])
+            if library.bpe_encode(model, *_addresses(data, starts, ends), rows, threads) < 0:
+                raise MemoryError("the C encoder could not grow its buffers")
+            spans = [np.empty(2 * library.bpe_spans(model, worker, None), np.int64) for worker in range(threads)]
+            for worker, pairs in enumerate(spans):
+                library.bpe_spans(model, worker, pairs.ctypes.data)
+            texts = [[data[a:b].tobytes().decode() for a, b in pairs.reshape(-1, 2).tolist()] for pairs in spans]
+            span_rows = [ids for batch in encode_text_batches(self._tokenizer, texts, threads) for ids in batch]
+            span_base = np.cumsum([0, *map(len, texts)], dtype=np.int64)
+            span_offsets = np.cumsum([0, *map(len, span_rows)], dtype=np.int64)
             span_ids = np.fromiter(itertools.chain.from_iterable(span_rows), np.int32, int(span_offsets[-1]))
-            eos_ids = np.array(eos, np.int32)
-            ids = np.empty(entries - len(span_rows) + len(span_ids) + len(texts) * len(eos), np.int32)
-            row_offsets, longest = np.empty(len(texts) + 1, np.int64), np.zeros(1, np.int64)
             bounded = 0 if cap is None else min(max(cap, -(2**62)), 2**62)
-            arguments = [model, len(texts), *_addresses(span_offsets, span_ids), bounded, cap is not None]
-            outputs = _addresses(ids, row_offsets, longest)
-            kept = library.bpe_gather(*arguments, eos_ids.ctypes.data, len(eos), *outputs)
-        self._tokenizer._eventual_warn_about_too_long_sequence(range(int(longest[0])), None, True)
-        return ids[: row_offsets[kept]], row_offsets[: kept + 1]
+            arguments = [*_addresses(span_base, span_offsets, span_ids), bounded, cap is not None, eos_ids.ctypes.data]
+            lengths = np.empty(rows, np.int64)
+            longest = library.bpe_gather(model, *arguments, len(eos), lengths.ctypes.data, None, None)
+            out_starts = np.concatenate(([0], np.cumsum(lengths)))
+            ids = np.empty(int(out_starts[-1]), np.int32)
+            library.bpe_gather(model, *arguments, len(eos), *_addresses(lengths, out_starts, ids))
+        self._tokenizer._eventual_warn_about_too_long_sequence(range(longest), None, True)
+        return ids, np.concatenate(([0], np.cumsum(lengths[lengths > 0])))
 
     def __reduce__(self):
         return resolve_byte_level_bpe_encoder, (self._tokenizer,)

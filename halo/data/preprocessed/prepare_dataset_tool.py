@@ -23,7 +23,7 @@ from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
-from halo.data.sources.loading import load_dataset_from_source, split_train_test
+from halo.data.sources.loading import load_dataset_from_source, load_parquet_in_memory, split_train_test
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
@@ -111,7 +111,7 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_dataset_from_source(args.input)
+    dataset = load_parquet_in_memory(args.input) or load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):
         if args.test_size:

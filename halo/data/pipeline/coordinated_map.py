@@ -24,6 +24,7 @@ from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
 from halo.data.pipeline.map_cache_key import (
+    CACHE_KEY_ATTR,
     map_cache_file_name,
     packed_cache_file_name,
     stamp_cache_key,
@@ -97,6 +98,9 @@ def _resolve_dataset_num_proc() -> int:
 
 DATASET_NUM_PROC = _resolve_dataset_num_proc()
 
+# An in-memory table over this size is written to a file before a multi-process map: datasets pickles it to each worker.
+_IN_MEMORY_MAP_BYTES = 64 << 20
+
 
 def resolve_map_num_proc(configured: int | None) -> int:
     """Unset means the toolkit default, not 1 worker."""
@@ -110,6 +114,28 @@ def _maps_in_workers(num_proc: int | None) -> bool:
 
 def datasets_cache_dir() -> str:
     return os.environ.get("HF_DATASETS_CACHE") or str(datasets.config.HF_DATASETS_CACHE)
+
+
+def file_backed(dataset: Dataset, num_proc: int | None) -> Dataset:
+    """``dataset``, or, where a multi-process map would pickle its in-memory table of over 64 MiB to every worker, its
+    rows written once to an Arrow file in the datasets cache named by its fingerprint and mapped from there, the cache
+    stamp kept. A formatted dataset stays as it is."""
+    if not _maps_in_workers(num_proc) or dataset.cache_files or dataset.format["type"] is not None:
+        return dataset
+    if dataset.data.nbytes <= _IN_MEMORY_MAP_BYTES:
+        return dataset
+    path = os.path.join(datasets_cache_dir(), f"in-memory-{dataset._fingerprint}.arrow")
+    if not os.path.exists(path):
+        table = dataset.data.table if dataset._indices is None else dataset.data.table.take(dataset._indices.column(0))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        scratch = f"{path}.tmp-{uuid.uuid4().hex}"
+        with pa.ipc.new_stream(scratch, table.schema) as writer:
+            writer.write_table(table)
+        os.replace(scratch, path)
+    backed = Dataset.from_file(path, info=dataset.info, split=dataset.split)
+    if getattr(dataset, CACHE_KEY_ATTR, None):
+        stamp_cache_key(backed, getattr(dataset, CACHE_KEY_ATTR))
+    return backed
 
 
 def ensure_cache_dir() -> str:

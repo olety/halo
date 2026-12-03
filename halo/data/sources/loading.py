@@ -5,6 +5,8 @@ import os
 import pickle
 from collections.abc import Mapping
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
@@ -57,6 +59,16 @@ _DEFAULT_DATA_SEED = 42
 # Separates the ``conversation`` fallback from a declared column, the only one worth failing on.
 _UNDECLARED = object()
 
+# A local parquet file up to this size, of plain columns, is read straight into memory: no builder, no Arrow copy.
+_IN_MEMORY_PARQUET_BYTES = 2**30
+_PLAIN_TYPES = (
+    pa.types.is_string,
+    pa.types.is_large_string,
+    pa.types.is_integer,
+    pa.types.is_floating,
+    pa.types.is_boolean,
+)
+
 
 def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
     """S3 URI, Hub (``id:config`` suffix) or local path, auto-detected."""
@@ -102,6 +114,25 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
 
     else:
         raise ValueError(f"Unknown dataset source type: {source_type} for path: {path}")
+
+
+def load_parquet_in_memory(path: str) -> DatasetDict | None:
+    """A local parquet file of at most 1 GiB whose columns all hold strings, numbers or booleans, read into memory as
+    its ``train`` split, fingerprinted and cache-stamped by its path, size and mtime, so every rank and run keys it
+    alike; else None. A multi-process map reads it through :func:`file_backed`, written to a file."""
+    source_type, _bucket, key = parse_dataset_source(path)
+    if source_type != "local" or data_file_builder(key) != "parquet" or not os.path.isfile(key):
+        return None
+    stat = os.stat(key)
+    types = pq.read_schema(key).types
+    if stat.st_size > _IN_MEMORY_PARQUET_BYTES or not all(any(plain(t) for plain in _PLAIN_TYPES) for t in types):
+        return None
+    if is_global_main_process():
+        logger.info(f"Loading dataset from local file: {key}")
+    fingerprint = hashlib.md5(f"{os.path.abspath(key)}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()
+    dataset = Dataset(pq.read_table(key, memory_map=True), fingerprint=fingerprint)
+    stamp_cache_key(dataset, f"parquet_{fingerprint}")
+    return DatasetDict({"train": dataset})
 
 
 def load_dataset_split(source: str, *, split: str, config: str | None = None) -> Dataset:

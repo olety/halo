@@ -12,12 +12,15 @@ import string
 import subprocess
 from pathlib import Path
 
+import numpy as np
+import pyarrow as pa
 import pytest
 from datasets import Dataset
 from tokenizers import normalizers, processors
 
 from halo.data.pipeline import text_rows
 from halo.data.pipeline.map_cache_key import map_cache_file_name
+from halo.data.preprocessed import tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.model_loading import byte_level_bpe
@@ -59,8 +62,9 @@ def encoder(tokenizer):
     return resolve_byte_level_bpe_encoder(tokenizer)
 
 
-def _rows(encoder, texts, eos=(), cap=None):
-    ids, offsets = encoder.encode_rows(texts, list(eos), cap)
+def _rows(encoder, texts, eos=(), cap=None, threads=1):
+    column = texts if isinstance(texts, pa.Array | pa.ChunkedArray) else pa.array(texts, pa.large_string())
+    ids, offsets = encoder.encode_column(column, list(eos), cap, threads)
     return [ids[start:end].tolist() for start, end in itertools.pairwise(offsets)]
 
 
@@ -94,8 +98,11 @@ def test_named_texts_beside_a_cut_encode_as_the_rust_backend(tokenizer, encoder)
 
 def _sent_to_rust(monkeypatch) -> list[str]:
     sent = []
+    batches = byte_level_bpe.encode_text_batches
     monkeypatch.setattr(
-        byte_level_bpe, "encode_texts", lambda tok, texts: sent.extend(texts) or encode_texts(tok, texts)
+        byte_level_bpe,
+        "encode_text_batches",
+        lambda tok, texts, threads: sent.extend(t for batch in texts for t in batch) or batches(tok, texts, threads),
     )
     return sent
 
@@ -160,12 +167,11 @@ def test_an_encoder_refuses_a_tokenizer_whose_added_tokens_changed(tokenizer):
     changed.add_tokens(["hello"])
     assert encode_texts(changed, ["say hello"]) != encode_texts(tokenizer, ["say hello"])
     with pytest.raises(RuntimeError, match="added tokens changed after its C encoder was built"):
-        encoder.encode_rows(["say hello"], [], None)
+        _rows(encoder, ["say hello"])
 
 
-def test_the_map_cache_name_is_the_same_with_and_without_the_encoder(tokenizer, monkeypatch):
-    native = text_rows.build_text_batch_processor(tokenizer, max_length=16)
-    monkeypatch.setattr(text_rows, "resolve_byte_level_bpe_encoder", lambda tokenizer: None)
+def test_the_map_cache_name_is_the_same_with_and_without_the_encoder(tokenizer, encoder):
+    native = text_rows.build_text_batch_processor(tokenizer, max_length=16, byte_level_bpe_encoder=encoder)
     rust = text_rows.build_text_batch_processor(tokenizer, max_length=16)
     assert native.keywords["byte_level_bpe_encoder"] is not None and rust.keywords["byte_level_bpe_encoder"] is None
     source = Dataset.from_dict({"text": ["a"]})
@@ -177,19 +183,88 @@ def test_an_unpickled_encoder_is_rebuilt_and_encodes_alike(encoder):
     assert _rows(pickle.loads(pickle.dumps(encoder)), texts) == _rows(encoder, texts)
 
 
-@pytest.mark.parametrize("num_proc", [1, 2])
-def test_the_text_bake_writes_the_rust_backend_rows_through_the_encoder(
+def _bakes_in_one_call(monkeypatch) -> list[int]:
+    threads = []
+    bake = tokenization.bake_text_rows
+    monkeypatch.setattr(
+        tokenization,
+        "bake_text_rows",
+        lambda *args, **kwargs: threads.append(kwargs["threads"]) or bake(*args, **kwargs),
+    )
+    return threads
+
+
+@pytest.mark.parametrize("num_proc", [1, 2, 4, 16])
+def test_the_text_bake_writes_the_rust_backend_rows_in_one_call_on_each_thread_count(
     tokenizer, encoder, monkeypatch, tmp_path, num_proc
 ):
     assert encoder is not None
-    source = Dataset.from_dict({"text": [*_fuzz(3000, seed=num_proc), "", None, " \n"]})
+    texts = [*_fuzz(3000, seed=num_proc), "", None, " \n"]
+    source = Dataset.from_dict({"text": texts})
     config = PreprocessingConfig(
         model_name_or_path="test/model", mode="text", max_length=16, append_eos=True, num_proc=num_proc
     )
+    threads = _bakes_in_one_call(monkeypatch)
     baked = tokenize_dataset(source, tokenizer, config).with_format("arrow")[:]
+    assert threads == [num_proc]
+    eos = [tokenizer.eos_token_id]
+    assert baked["input_ids"].to_pylist() == [
+        ids[:15] + eos for ids in encode_texts(tokenizer, [t for t in texts if t])
+    ]
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "rust"))
-    monkeypatch.setattr(text_rows, "resolve_byte_level_bpe_encoder", lambda tokenizer: None)
-    assert baked == tokenize_dataset(source, tokenizer, config).with_format("arrow")[:]
+    monkeypatch.setattr(tokenization, "resolve_byte_level_bpe_encoder", lambda tokenizer: None)
+    rust = PreprocessingConfig(
+        model_name_or_path="test/model", mode="text", max_length=16, append_eos=True, num_proc=2
+    )
+    assert baked == tokenize_dataset(source, tokenizer, rust).with_format("arrow")[:]
+    assert threads == [num_proc]
+
+
+def test_texts_past_the_one_call_bound_bake_through_the_map_with_the_encoder_and_a_warning(
+    tokenizer, encoder, monkeypatch, caplog
+):
+    source = Dataset.from_dict({"text": _fuzz(1500, seed=17)})
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=1)
+    baked = tokenize_dataset(source, tokenizer, config).with_format("arrow")[:]
+    monkeypatch.setattr(tokenization, "_ONE_CALL_BOUND", 100)
+    threads, encoded = _bakes_in_one_call(monkeypatch), []
+    encode = byte_level_bpe.ByteLevelBpeEncoder.encode_column
+    monkeypatch.setattr(
+        byte_level_bpe.ByteLevelBpeEncoder, "encode_column", lambda *a: encoded.append(a[-1]) or encode(*a)
+    )
+    with caplog.at_level(logging.WARNING, logger=tokenization.__name__):
+        assert tokenize_dataset(source, tokenizer, config).with_format("arrow")[:] == baked
+    assert threads == [] and encoded and set(encoded) == {1}
+    assert "through the batch map, not in one call: its texts and their EOS ids reach 2**31." in caplog.text
+
+
+@pytest.mark.parametrize("kind", [pa.string(), pa.large_string()])
+def test_a_column_of_slices_chunks_nulls_and_empty_strings_encodes_its_other_strings(tokenizer, encoder, kind):
+    values = [None if n % 7 == 0 else "" if n % 11 == 0 else text for n, text in enumerate(_fuzz(900, seed=21))]
+    whole = pa.array(values, kind)
+    chunks = pa.chunked_array([whole.slice(0, 250), whole.slice(250, 1), whole.slice(251, 0), whole.slice(251)], kind)
+    eos = [tokenizer.eos_token_id]
+    expected = [ids + eos for ids in encode_texts(tokenizer, [text for text in values if text])]
+    assert _rows(encoder, chunks, eos, threads=3) == expected
+    sliced = [ids + eos for ids in encode_texts(tokenizer, [text for text in values[100:400] if text])]
+    assert _rows(encoder, whole.slice(100, 300), eos, threads=2) == sliced
+    # A null's bytes need not be empty: it yields no row all the same.
+    validity = pa.py_buffer(np.packbits([1, 0, 1], bitorder="little").tobytes())
+    offsets = pa.py_buffer(np.array([0, 2, 4, 6], np.int64 if kind == pa.large_string() else np.int32).tobytes())
+    masked = pa.Array.from_buffers(kind, 3, [validity, offsets, pa.py_buffer(b"abcdef")], null_count=1)
+    assert _rows(encoder, masked) == encode_texts(tokenizer, ["ab", "ef"])
+
+
+def test_the_token_table_takes_only_tokens_whose_own_bpe_gives_them(tokenizer):
+    spec = json.loads(tokenizer.backend_tokenizer.to_str())
+    encoder = byte_level_bpe.ByteLevelBpeEncoder(tokenizer, spec, byte_level_bpe._compiled_library())
+    the, hello, world = tokenizer.convert_tokens_to_ids(["the", "hello", "Ġworld"])
+    tokens = np.frombuffer(b"thehello world", np.uint8)
+    offsets, ids = np.array([0, 3, 8, 14], np.int64), np.array([hello, hello, the], np.int32)
+    added = encoder._library.bpe_add_self_tokens(encoder._model, *byte_level_bpe._addresses(tokens, offsets, ids), 3)
+    assert added == 1
+    texts = ["the hello world", "then theworld hello"]
+    assert _rows(encoder, texts, threads=2) == encode_texts(tokenizer, texts)
 
 
 def _bake_on_rank(rank: int, out: str) -> None:

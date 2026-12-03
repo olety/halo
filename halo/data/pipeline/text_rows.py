@@ -2,12 +2,13 @@
 batch."""
 
 import functools
+import hashlib
 from collections.abc import Callable, Iterator
 from typing import Any
 
 import numpy as np
 import pyarrow as pa
-from datasets import Features, List, Value
+from datasets import Dataset, DatasetInfo, Features, List, Value
 from transformers import PreTrainedTokenizer
 
 from halo.data.chat_render import (
@@ -23,7 +24,7 @@ from halo.data.conversation import (
     resolve_json_value,
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row
-from halo.model_loading.byte_level_bpe import ByteLevelBpeEncoder, resolve_byte_level_bpe_encoder
+from halo.model_loading.byte_level_bpe import ByteLevelBpeEncoder
 from halo.model_loading.tokenizer_backend import encode_texts
 from halo.models.introspection.context_window import is_bounded_length
 
@@ -212,6 +213,22 @@ def _character_bounded_chunks(texts: list[str], budget: int) -> Iterator[list[st
         yield texts[start:]
 
 
+def _text_rows_table(input_ids: pa.ListArray, value_types: dict[str, str]) -> pa.Table:
+    """The text map's table of ``input_ids``; the all-ones mask shares their offsets and never passes through Python."""
+    mask_values = np.ones(len(input_ids.values), np.dtype(value_types["attention_mask"]))
+    attention_mask = pa.ListArray.from_arrays(input_ids.offsets, pa.array(mask_values))
+    return pa.Table.from_arrays([input_ids, attention_mask], schema=build_text_row_features(value_types).arrow_schema)
+
+
+def _encoded_lists(encoded: list[tuple[np.ndarray, np.ndarray]], value_types: dict[str, str]) -> pa.ListArray:
+    """The rows of :meth:`ByteLevelBpeEncoder.encode_column` results, without passing them through Python."""
+    ids_type = build_text_row_features(value_types).arrow_schema.field("input_ids").type
+    lists = [
+        pa.ListArray.from_arrays(pa.array(at, pa.int32()), pa.array(ids, ids_type.value_type)) for ids, at in encoded
+    ]
+    return lists[0] if len(lists) == 1 else pa.concat_arrays([pa.array([], type=ids_type), *lists])
+
+
 def _tokenize_text_batch(
     batch: dict[str, list],
     tokenizer: PreTrainedTokenizer,
@@ -221,25 +238,24 @@ def _tokenize_text_batch(
     value_types: dict[str, str],
     byte_level_bpe_encoder: ByteLevelBpeEncoder | None = None,
 ) -> pa.Table:
-    """The batch's kept rows as an Arrow table; the all-ones mask shares the ids' offsets and never passes through
-    Python, nor do ``byte_level_bpe_encoder``'s ids. A batch without ``text_field`` keeps no row."""
+    """The batch's kept rows as an Arrow table; ``byte_level_bpe_encoder``'s ids never pass through Python. A batch
+    without ``text_field`` keeps no row."""
     texts = [text for text in batch.get(text_field) or () if isinstance(text, str) and text]
-    schema = build_text_row_features(value_types).arrow_schema
-    ids_type = schema.field("input_ids").type
     chunks = _character_bounded_chunks(texts, _ENCODE_CHARACTER_BUDGET)
     if byte_level_bpe_encoder is None:
         rows = [row for chunk in chunks for ids in encode_texts(tokenizer, chunk) if (row := ids[:cap] + eos)]
-        input_ids = pa.array(rows, type=ids_type)
-    else:
-        encoded = (byte_level_bpe_encoder.encode_rows(chunk, eos, cap) for chunk in chunks)
-        lists = [
-            pa.ListArray.from_arrays(pa.array(at, pa.int32()), pa.array(ids, ids_type.value_type))
-            for ids, at in encoded
-        ]
-        input_ids = pa.concat_arrays([pa.array([], type=ids_type), *lists])
-    mask_values = np.ones(len(input_ids.values), np.dtype(value_types["attention_mask"]))
-    attention_mask = pa.ListArray.from_arrays(input_ids.offsets, pa.array(mask_values))
-    return pa.Table.from_arrays([input_ids, attention_mask], schema=schema)
+        ids_type = build_text_row_features(value_types).arrow_schema.field("input_ids").type
+        return _text_rows_table(pa.array(rows, type=ids_type), value_types)
+    encoded = [
+        byte_level_bpe_encoder.encode_column(pa.array(chunk, pa.large_string()), eos, cap, 1) for chunk in chunks
+    ]
+    return _text_rows_table(_encoded_lists(encoded, value_types), value_types)
+
+
+def _eos_and_cap(tokenizer: PreTrainedTokenizer, max_length: int, append_eos: bool, truncate: bool):
+    eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
+    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+    return eos, (max_length - len(eos) if truncate else None)
 
 
 def build_text_batch_processor(
@@ -248,15 +264,14 @@ def build_text_batch_processor(
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
+    byte_level_bpe_encoder: ByteLevelBpeEncoder | None = None,
 ) -> Callable[[dict[str, list]], pa.Table]:
     """Batched map for raw-text (pretraining) documents: each text encoded as the tokenizer's call on it alone, a
     trailing EOS per document so packing keeps boundaries. A non-string or empty text, or one left with no token, yields
     no row, so the map needs no filter after it. ``truncate=False`` when packing leaves the overflow to the strategy
     (``bfd_split`` keeps it, ``bfd`` drops it). The map takes :func:`build_text_row_features` of
-    :data:`TEXT_ROW_VALUE_TYPES`. A tokenizer the C encoder covers encodes through it, built here, before any worker."""
-    eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
-    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-    cap = max_length - len(eos) if truncate else None
+    :data:`TEXT_ROW_VALUE_TYPES`. Given ``byte_level_bpe_encoder``, the rows encode through it."""
+    eos, cap = _eos_and_cap(tokenizer, max_length, append_eos, truncate)
     return functools.partial(
         _tokenize_text_batch,
         tokenizer=tokenizer,
@@ -264,5 +279,27 @@ def build_text_batch_processor(
         eos=eos,
         cap=cap,
         value_types=dict(TEXT_ROW_VALUE_TYPES),
-        byte_level_bpe_encoder=resolve_byte_level_bpe_encoder(tokenizer),
+        byte_level_bpe_encoder=byte_level_bpe_encoder,
     )
+
+
+def bake_text_rows(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizer,
+    byte_level_bpe_encoder: ByteLevelBpeEncoder,
+    max_length: int,
+    text_field: str,
+    append_eos: bool,
+    truncate: bool,
+    threads: int,
+) -> Dataset:
+    """The rows :func:`build_text_batch_processor`'s map writes for ``dataset``, in memory, from one call of
+    ``byte_level_bpe_encoder`` on ``threads`` threads over the Arrow buffers of ``text_field``."""
+    eos, cap = _eos_and_cap(tokenizer, max_length, append_eos, truncate)
+    column = dataset.data.column(text_field)
+    if dataset._indices is not None:
+        column = column.take(dataset._indices.column(0))
+    encoded = byte_level_bpe_encoder.encode_column(column, eos, cap, threads)
+    table = _text_rows_table(_encoded_lists([encoded], TEXT_ROW_VALUE_TYPES), TEXT_ROW_VALUE_TYPES)
+    info = DatasetInfo(features=build_text_row_features(TEXT_ROW_VALUE_TYPES))
+    return Dataset(table, info=info, fingerprint=hashlib.md5(f"text-rows-{dataset._fingerprint}".encode()).hexdigest())
