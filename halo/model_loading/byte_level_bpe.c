@@ -1,8 +1,10 @@
-/* Byte-level BPE with the Qwen2 pre-tokenizer regex, for the ASCII parts of a batch of texts. The non-ASCII parts
- * come back to the caller as spans, for the Rust tokenizer to encode, and bpe_gather splices them in. A cut at k
- * (0 < k < n), where t[k-1] is an ASCII letter or digit, t[k] is ASCII and not both are letters, is one no regex match
- * holds across, no lookahead reads past and NFC leaves alone, so a text's ids are those of its two sides apart. A text
- * that holds an added token is one span. Ids follow tokenizers' (rank, position) merge queue and stale-entry rule. */
+/* Byte-level BPE with the Qwen2 pre-tokenizer regex, for the parts of a batch of texts that hold only ASCII and simple
+ * characters (U+00A0-U+00FF, U+2010-U+2027, U+2030-U+205E: NFC-stable, combining class 0). The parts around any other
+ * character come back to the caller as spans, for the Rust tokenizer to encode, and bpe_gather splices them in. A cut
+ * at k (0 < k < n), where t[k-1] is an ASCII letter or digit, t[k] is ASCII and not both are letters, is one no regex
+ * match holds across, no lookahead reads past and NFC leaves alone, so a text's ids are those of its two sides apart.
+ * A text that holds an added token is one span. Ids follow tokenizers' (rank, position) merge queue and stale-entry
+ * rule. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,7 +21,7 @@ typedef struct { int32_t id, prev, next, len; } symbol;
 typedef struct { int32_t rank, pos, merged; } queued_merge;
 
 typedef struct {
-    uint8_t byte_class[256];
+    uint8_t byte_class[256], latin1_class[96];  /* latin1_class: U+00A0-U+00FF */
     int32_t byte_ids[256];
     merge_entry *merges;
     uint64_t merge_mask;
@@ -152,29 +154,54 @@ static void emit_word(bpe_model *m, const uint8_t *p, int64_t n) {
     }
 }
 
+/* The regex class of the character at t[i] (i < e), and its byte length in *len: an ASCII one by byte_class, a simple
+ * one by latin1_class or as OTHER (all of U+2010-U+2027 and U+2030-U+205E); any other character is HIGH. */
+static uint8_t char_class(const bpe_model *m, const uint8_t *t, int64_t i, int64_t e, int64_t *len) {
+    *len = 1;
+    if (t[i] < 0x80) return m->byte_class[t[i]];
+    if ((t[i] == 0xC2 || t[i] == 0xC3) && i + 1 < e && (t[i] == 0xC3 || t[i + 1] >= 0xA0)) {
+        *len = 2;
+        return m->latin1_class[((t[i] & 0x1F) << 6 | (t[i + 1] & 0x3F)) - 0xA0];
+    }
+    if (t[i] == 0xE2 && i + 2 < e) {
+        uint32_t c = 0x2000 | (uint32_t)(t[i + 1] & 0x3F) << 6 | (t[i + 2] & 0x3F);
+        if ((c >= 0x2010 && c <= 0x2027) || (c >= 0x2030 && c <= 0x205E)) {
+            *len = 3;
+            return OTHER;
+        }
+    }
+    return HIGH;
+}
+
+static uint8_t class_at(const bpe_model *m, const uint8_t *t, int64_t i, int64_t e) {
+    int64_t len;
+    return i < e ? char_class(m, t, i, e, &len) : 0;
+}
+
 /* (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
- * over t[s:e], read as a whole string. */
-static void encode_ascii(bpe_model *m, const uint8_t *t, int64_t s, int64_t e) {
-    const uint8_t *k = m->byte_class;
-    for (int64_t i = s, j; i < e; i = j) {
+ * over t[s:e], read as a whole string of ASCII and simple characters, stepping by whole characters. */
+static void encode_region(bpe_model *m, const uint8_t *t, int64_t s, int64_t e) {
+    for (int64_t i = s, j, n, step; i < e; i = j) {
         uint8_t c = t[i], d = i + 1 < e ? t[i + 1] | 0x20 : 0, d2 = i + 2 < e ? t[i + 2] | 0x20 : 0;
+        uint8_t k = char_class(m, t, i, e, &n), next = class_at(m, t, i + n, e);
         if (c == '\'' && (d == 's' || d == 't' || d == 'm' || d == 'd')) {
             j = i + 2;
         } else if (c == '\'' && ((d == 'r' && d2 == 'e') || (d == 'v' && d2 == 'e') || (d == 'l' && d2 == 'l'))) {
             j = i + 3;
-        } else if (k[c] == LETTER || ((k[c] == SPACE || k[c] == OTHER) && i + 1 < e && k[t[i + 1]] == LETTER)) {
-            for (j = i + 1; j < e && k[t[j]] == LETTER; j++) {}
-        } else if (k[c] == DIGIT) {
-            j = i + 1;
-        } else if (k[c] == OTHER || (c == ' ' && i + 1 < e && k[t[i + 1]] == OTHER)) {
-            for (j = i + 1; j < e && k[t[j]] == OTHER; j++) {}
-            while (j < e && k[t[j]] == NEWLINE) j++;
+        } else if (k == LETTER || ((k == SPACE || k == OTHER) && next == LETTER)) {
+            for (j = i + n; j < e && char_class(m, t, j, e, &step) == LETTER; j += step) {}
+        } else if (k == DIGIT) {
+            j = i + n;
+        } else if (k == OTHER || (c == ' ' && next == OTHER)) {
+            for (j = i + n; j < e && char_class(m, t, j, e, &step) == OTHER; j += step) {}
+            while (j < e && m->byte_class[t[j]] == NEWLINE) j++;
         } else {
-            int64_t last_newline = -1;
-            for (j = i; j < e && (k[t[j]] == SPACE || k[t[j]] == NEWLINE); j++)
-                if (k[t[j]] == NEWLINE) last_newline = j;
+            int64_t last_newline = -1, last = i;
+            for (j = i; j < e && (k = char_class(m, t, j, e, &step), k == SPACE || k == NEWLINE); last = j, j += step)
+                if (k == NEWLINE) last_newline = j;
             if (last_newline != -1) j = last_newline + 1;
-            else if (j < e && j - i > 1) j--;
+            else if (j < e && last > i) j = last;
+            if (j == i) abort();  /* unreachable: a region holds ASCII and simple characters only */
         }
         emit_word(m, t + i, j - i);
     }
@@ -216,15 +243,15 @@ static void encode_text(bpe_model *m, const uint8_t *data, int64_t base, int64_t
         return;
     }
     for (int64_t start = 0;;) {
-        int64_t high = start;
-        while (high < n && t[high] < 0x80) high++;
+        int64_t high = start, len;
+        while (high < n && char_class(m, t, high, n, &len) != HIGH) high += len;
         if (high == n) {
-            encode_ascii(m, t, start, n);
+            encode_region(m, t, start, n);
             return;
         }
         int64_t cut = high - 1;
         while (cut > start && !is_cut(m, t, cut)) cut--;
-        encode_ascii(m, t, start, cut > start ? cut : start);
+        encode_region(m, t, start, cut > start ? cut : start);
         int64_t end = high + 1;
         while (end < n && !is_cut(m, t, end)) end++;
         push_span(m, base + (cut > start ? cut : start), base + end);
@@ -251,6 +278,10 @@ bpe_model *bpe_build(const int32_t *byte_ids, const int32_t *left, const int32_t
                          : (c == '\r' || c == '\n') ? NEWLINE : (c == ' ' || (c >= '\t' && c <= '\f')) ? SPACE : OTHER;
         m->byte_ids[c] = byte_ids[c];
     }
+    for (int c = 0xA0; c <= 0xFF; c++)  /* \p{L}: ª µ º and the letters but × ÷; \p{N}: ² ³ ¹ ¼ ½ ¾; White_Space: NBSP */
+        m->latin1_class[c - 0xA0] = c == 0xA0 ? SPACE
+                                  : c == 0xAA || c == 0xB5 || c == 0xBA || (c >= 0xC0 && c != 0xD7 && c != 0xF7) ? LETTER
+                                  : c == 0xB2 || c == 0xB3 || c == 0xB9 || (c >= 0xBC && c <= 0xBE) ? DIGIT : OTHER;
     uint64_t cap = 2;
     while (cap < (uint64_t)n_merges * 2) cap *= 2;
     m->merges = malloc(cap * sizeof(merge_entry));

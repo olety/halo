@@ -33,6 +33,9 @@ from tests.cpu.word_level_tokenizer import build_word_level_tokenizer
 _EDGE = list("aZstrvel07' \t\n\r\v\f.<|\0\x1c")
 _WIDE = ["é", "é", "́", " ", "\u0085", " ", "　", "中文", "🚀", "K", ";", "ſ", "’"]
 _WIDE += list("\u0661\u00b2\u2163\u0338\u1fef\u2029\u2000\u1680\u200b\ufeff\u00ad\uac00")
+_WIDE += list("“”–—…ª²¼\u00ad×")
+# The characters the C encoder reads itself: Latin-1 Supplement and two runs of General Punctuation.
+_SIMPLE = [chr(code) for code in (*range(0xA0, 0x100), *range(0x2010, 0x2028), *range(0x2030, 0x205F))]
 # Texts beside a cut the fuzz draws rarely: contractions of three characters, digits and composing marks next to
 # ASCII, Unicode whitespace, whitespace runs beside a span, and words past the 32 bytes the cache keeps.
 _NAMED = ["'re", "'rE", "'VE", "'Ll", "1\u0661", "12\u0662 3", "a1\u00b2", "x\u2163y", "a<\u0338b", "x=\u0338"]
@@ -87,6 +90,33 @@ def test_named_texts_beside_a_cut_encode_as_the_rust_backend(tokenizer, encoder)
     rng = random.Random(17)
     texts = _NAMED + ["".join(rng.choices(string.ascii_lowercase, k=20)) for _ in range(20)]
     assert _rows(encoder, texts) == encode_texts(tokenizer, texts)
+
+
+def _sent_to_rust(monkeypatch) -> list[str]:
+    sent = []
+    monkeypatch.setattr(
+        byte_level_bpe, "encode_texts", lambda tok, texts: sent.extend(texts) or encode_texts(tok, texts)
+    )
+    return sent
+
+
+def test_simple_characters_encode_in_c_as_the_rust_backend(tokenizer, encoder, monkeypatch):
+    texts = (
+        _SIMPLE
+        + [a + c + b for c in _SIMPLE for a in _EDGE for b in _EDGE]
+        + [c + d for c in _SIMPLE for d in _SIMPLE]
+    )
+    sent = _sent_to_rust(monkeypatch)
+    assert _rows(encoder, texts) == encode_texts(tokenizer, texts)
+    assert sent == []
+
+
+def test_a_combining_mark_goes_to_rust_with_the_simple_character_before_it(tokenizer, encoder, monkeypatch):
+    marks = ["\u0301", "\u0338"]
+    texts = [a + c + mark + b for c in _SIMPLE for mark in marks for a, b in (("x", " y"), (" ", "."), ("1", "1"))]
+    sent = _sent_to_rust(monkeypatch)
+    assert _rows(encoder, texts) == encode_texts(tokenizer, texts)
+    assert all(any(c + mark in span for span in sent) for c in _SIMPLE for mark in marks)
 
 
 def test_a_batch_holding_each_text_twice_encodes_both_copies_alike(tokenizer, encoder):
@@ -204,9 +234,9 @@ _SPEC_CHANGES = {
 @pytest.mark.parametrize(("change", "reason"), _SPEC_CHANGES.values(), ids=_SPEC_CHANGES.keys())
 def test_a_serialized_tokenizer_out_of_the_encoder_scope_is_refused(tokenizer, change, reason):
     spec = json.loads(tokenizer.backend_tokenizer.to_str())
-    assert byte_level_bpe._unsupported_reason(spec) is None
+    assert byte_level_bpe._unsupported_reason(spec, byte_level_bpe._merge_ids(spec["model"])) is None
     change(spec)
-    assert byte_level_bpe._unsupported_reason(spec).startswith(reason)
+    assert byte_level_bpe._unsupported_reason(spec, byte_level_bpe._merge_ids(spec["model"])).startswith(reason)
 
 
 def _silent_failure(command, **kwargs):

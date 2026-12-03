@@ -3,6 +3,7 @@
 soon as the library is loaded. Its non-ASCII spans go through :func:`encode_texts`; a tokenizer it does not cover, or a
 host without a C compiler, keeps the Rust backend, with a warning."""
 
+import concurrent.futures
 import ctypes
 import functools
 import itertools
@@ -56,6 +57,14 @@ def _merge_pairs(model: dict) -> list[list[str]]:
     return [pair.split(" ", 1) if isinstance(pair, str) else pair for pair in model["merges"]]
 
 
+def _merge_ids(model: dict) -> np.ndarray | None:
+    """Each merge's left, right and merged ids as three rows, or None where a merge names a token outside the
+    vocabulary."""
+    vocab = model["vocab"]
+    ids = [vocab.get(name) for a, b in _merge_pairs(model) for name in (a, b, a + b)]
+    return None if None in ids else np.array(ids, np.int64).reshape(-1, 3).T.copy()
+
+
 def _adds_ids_without_specials(processor: dict | None) -> bool:
     """Whether ``processor`` changes a single sequence's ids with special tokens off: ByteLevel, a template holding the
     sequence once, and a chain of them do not."""
@@ -69,8 +78,9 @@ def _adds_ids_without_specials(processor: dict | None) -> bool:
     )
 
 
-def _unsupported_reason(spec: dict) -> str | None:
-    """Why the tokenizer serialized as ``spec`` is not one the C encoder reproduces id for id, or None."""
+def _unsupported_reason(spec: dict, merges: np.ndarray | None) -> str | None:
+    """Why the tokenizer serialized as ``spec``, its merges' ids ``merges``, is not one the C encoder reproduces id for
+    id, or None."""
     # Truncation and padding set on the backend need no refusal: encode_texts clears both before every encode.
     model, pre = spec["model"], spec.get("pre_tokenizer") or {}
     steps, vocab = pre.get("pretokenizers") or [], model["vocab"]
@@ -85,7 +95,7 @@ def _unsupported_reason(spec: dict) -> str | None:
         return "its model is not a plain BPE (dropout, byte fallback, ignored merges or a subword prefix)"
     if model.get("end_of_word_suffix") or not set(_byte_characters()) <= vocab.keys():
         return "its BPE appends an end-of-word suffix or lacks a byte"
-    if any(a not in vocab or b not in vocab or a + b not in vocab for a, b in _merge_pairs(model)):
+    if merges is None:
         return "a merge names a token outside its vocabulary"
     if any(added["normalized"] for added in spec["added_tokens"]):
         return "it matches an added token after normalization"
@@ -125,16 +135,15 @@ def _addresses(*arrays: np.ndarray) -> list[int]:
 class ByteLevelBpeEncoder:
     """One tokenizer's C encoder in this process. It pickles as the tokenizer, rebuilt where it is unpickled."""
 
-    def __init__(self, tokenizer: PreTrainedTokenizer, spec: dict, library: ctypes.CDLL):
+    def __init__(self, tokenizer: PreTrainedTokenizer, spec: dict, merges: np.ndarray, library: ctypes.CDLL):
         vocab = spec["model"]["vocab"]
-        pairs = _merge_pairs(spec["model"])
         byte_ids = np.array([vocab[character] for character in _byte_characters()], np.int32)
-        merges = np.array([(vocab[a], vocab[b], vocab[a + b]) for a, b in pairs], np.int32).reshape(-1, 3).T.copy()
+        merges = merges.astype(np.int32)
         added = [token["content"].encode() for token in spec["added_tokens"]]
         added_bytes = np.frombuffer(b"".join(added) + b"\0", np.uint8)
         added_offsets = np.array([0, *itertools.accumulate(map(len, added))], np.int32)
         tables = _addresses(byte_ids, *merges)
-        model = library.bpe_build(*tables, len(pairs), *_addresses(added_bytes, added_offsets), len(added))
+        model = library.bpe_build(*tables, merges.shape[1], *_addresses(added_bytes, added_offsets), len(added))
         if not model:
             raise MemoryError("bpe_build could not allocate the encoder's tables")
         self._tokenizer, self._library, self._model = tokenizer, library, model
@@ -177,14 +186,20 @@ class ByteLevelBpeEncoder:
 
 def resolve_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> ByteLevelBpeEncoder | None:
     """The C encoder of ``tokenizer``, or None, with a warning, where it cannot give the Rust backend's ids: a tokenizer
-    of another shape, or no C compiler."""
-    spec = json.loads(tokenizer.backend_tokenizer.to_str()) if is_stock_fast_tokenizer(tokenizer) else None
-    reason = _unsupported_reason(spec) if spec else f"{type(tokenizer).__name__} is not a stock fast tokenizer"
-    if reason is None:
-        try:
-            return ByteLevelBpeEncoder(tokenizer, spec, _compiled_library())
-        except (OSError, AttributeError, subprocess.CalledProcessError) as exc:
-            lines = (getattr(exc, "stderr", None) or "").strip().splitlines()
-            reason = f"byte_level_bpe.c did not build ({lines[0] if lines else exc})"
+    of another shape, or no C compiler. The compiler runs on a thread, joined before return, while the tokenizer is read."""
+    stock = is_stock_fast_tokenizer(tokenizer)
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        library = pool.submit(_compiled_library) if stock else None
+        spec = json.loads(tokenizer.backend_tokenizer.to_str()) if stock else None
+        merges = _merge_ids(spec["model"]) if spec else None
+        reason = (
+            _unsupported_reason(spec, merges) if spec else f"{type(tokenizer).__name__} is not a stock fast tokenizer"
+        )
+        if reason is None:
+            try:
+                return ByteLevelBpeEncoder(tokenizer, spec, merges, library.result())
+            except (OSError, AttributeError, subprocess.CalledProcessError) as exc:
+                lines = (getattr(exc, "stderr", None) or "").strip().splitlines()
+                reason = f"byte_level_bpe.c did not build ({lines[0] if lines else exc})"
     logger.warning(f"Tokenizing raw text with the Rust backend alone: {reason}.")
     return None
