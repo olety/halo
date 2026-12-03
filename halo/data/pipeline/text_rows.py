@@ -23,6 +23,7 @@ from halo.data.conversation import (
     resolve_json_value,
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row
+from halo.model_loading.byte_level_bpe import ByteLevelBpeEncoder, resolve_byte_level_bpe_encoder
 from halo.model_loading.tokenizer_backend import encode_texts
 from halo.models.introspection.context_window import is_bounded_length
 
@@ -218,15 +219,20 @@ def _tokenize_text_batch(
     eos: list[int],
     cap: int | None,
     value_types: dict[str, str],
+    encoder: ByteLevelBpeEncoder | None = None,
 ) -> pa.Table:
     """The batch's kept rows as an Arrow table; the all-ones mask shares the ids' offsets and never passes through
-    Python. A batch without ``text_field`` keeps no row."""
+    Python, nor do ``encoder``'s ids. A batch without ``text_field`` keeps no row."""
     texts = [text for text in batch.get(text_field) or () if isinstance(text, str) and text]
-    rows = []
-    for chunk in _character_bounded_chunks(texts, _ENCODE_CHARACTER_BUDGET):
-        rows.extend(row for ids in encode_texts(tokenizer, chunk) if (row := ids[:cap] + eos))
     schema = build_text_row_features(value_types).arrow_schema
-    input_ids = pa.array(rows, type=schema.field("input_ids").type)
+    chunks = _character_bounded_chunks(texts, _ENCODE_CHARACTER_BUDGET)
+    if encoder is None:
+        rows = [row for chunk in chunks for ids in encode_texts(tokenizer, chunk) if (row := ids[:cap] + eos)]
+        input_ids = pa.array(rows, type=schema.field("input_ids").type)
+    else:
+        encoded = (encoder.encode_rows(chunk, eos, cap) for chunk in chunks)
+        lists = [pa.ListArray.from_arrays(offsets.astype(np.int32), ids) for ids, offsets in encoded]
+        input_ids = pa.concat_arrays([pa.array([], type=schema.field("input_ids").type), *lists])
     mask_values = np.ones(len(input_ids.values), np.dtype(value_types["attention_mask"]))
     attention_mask = pa.ListArray.from_arrays(input_ids.offsets, pa.array(mask_values))
     return pa.Table.from_arrays([input_ids, attention_mask], schema=schema)
@@ -243,7 +249,7 @@ def build_text_batch_processor(
     trailing EOS per document so packing keeps boundaries. A non-string or empty text, or one left with no token, yields
     no row, so the map needs no filter after it. ``truncate=False`` when packing leaves the overflow to the strategy
     (``bfd_split`` keeps it, ``bfd`` drops it). The map takes :func:`build_text_row_features` of
-    :data:`TEXT_ROW_VALUE_TYPES`."""
+    :data:`TEXT_ROW_VALUE_TYPES`. A tokenizer the C encoder covers encodes through it, built here, before any worker."""
     eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max_length - len(eos) if truncate else None
@@ -254,4 +260,5 @@ def build_text_batch_processor(
         eos=eos,
         cap=cap,
         value_types=dict(TEXT_ROW_VALUE_TYPES),
+        encoder=resolve_byte_level_bpe_encoder(tokenizer),
     )

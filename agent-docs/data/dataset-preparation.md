@@ -90,6 +90,14 @@ custom tokenizer, the gigatoken proxy), a vocabulary holding ids past `int32`, a
 `input_ids` or `attention_mask` (the per-row writer tries that column's type for the output column of the same name),
 and a formatted or indexed source.
 
+A byte-level BPE tokenizer with Qwen2's pre-tokenizer regex (the Qwen2 and Qwen3 families: NFC or no normalizer, no
+dropout, byte fallback or ignored merges, added tokens matched before normalization) encodes in the batch map through a
+C encoder (`halo/model_loading/byte_level_bpe.py`) with the same ids. Each process builds `byte_level_bpe.c` once, with
+the host's `cc`, into a temporary directory removed as soon as the library loads, when the map is set up and before it
+forks its workers. The encoder takes a document's ASCII stretches; each non-ASCII stretch, cut where neither the regex
+nor NFC reaches across, and a document holding an added token go to `encode_texts`. Any other tokenizer, or a host
+without a C compiler, keeps the Rust backend alone and logs a warning naming the reason.
+
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered
 assistant turn. The same two causes are caught again after the label bake, where a probe of the first

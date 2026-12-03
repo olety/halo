@@ -1,0 +1,154 @@
+"""A C encoder of byte-level BPE tokenizers with the Qwen2 pre-tokenizer, for the raw-text bake: the ids
+:func:`encode_texts` gives, from ``byte_level_bpe.c`` compiled once per process into a temporary directory removed as
+soon as the library is loaded. Its non-ASCII spans go through :func:`encode_texts`; a tokenizer it does not cover, or a
+host without a C compiler, keeps the Rust backend, with a warning."""
+
+import ctypes
+import functools
+import itertools
+import json
+import logging
+import shutil
+import subprocess
+import tempfile
+import threading
+import weakref
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+from transformers import PreTrainedTokenizer
+
+from halo.model_loading.tokenizer_backend import encode_texts, is_stock_fast_tokenizer
+
+logger = logging.getLogger(__name__)
+
+QWEN2_SPLIT_PATTERN = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+# The pre-tokenizer steps and BPE settings the C encoder reproduces, key by key.
+_PRE_TOKENIZER_STEPS = (
+    {"type": "Split", "pattern": {"Regex": QWEN2_SPLIT_PATTERN}, "behavior": "Isolated", "invert": False},
+    {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False},
+)
+_BPE_SETTINGS = {"type": "BPE", "dropout": None, "byte_fallback": False, "ignore_merges": False}
+_SOURCE = Path(__file__).with_suffix(".c")
+_P, _I64, _I32 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32
+_SIGNATURES = {
+    "bpe_build": (_P, [_P, _P, _P, _P, _I64, _P, _P, _I32]),
+    "bpe_free": (None, [_P]),
+    "bpe_encode": (_I64, [_P, _P, _P, _I64]),
+    "bpe_spans": (_I64, [_P, _P]),
+    "bpe_gather": (_I64, [_P, _I64, _P, _P, _I64, _I32, _P, _I64, _P, _P, _P]),
+}
+
+
+def _byte_characters() -> list[str]:
+    """The character ByteLevel writes for each byte, GPT-2's table: printable Latin-1 bytes stand for themselves, the
+    rest take code points from 256 up, in byte order."""
+    printable = [*range(ord("!"), ord("~") + 1), *range(ord("¡"), ord("¬") + 1), *range(ord("®"), ord("ÿ") + 1)]
+    shifted = (byte for byte in range(256) if byte not in printable)
+    characters = {byte: chr(byte) for byte in printable} | {byte: chr(256 + n) for n, byte in enumerate(shifted)}
+    return [characters[byte] for byte in range(256)]
+
+
+def _unsupported_reason(spec: dict) -> str | None:
+    """Why the tokenizer serialized as ``spec`` is not one the C encoder reproduces id for id, or None."""
+    model, steps = spec["model"], (spec.get("pre_tokenizer") or {}).get("pretokenizers") or []
+    if spec.get("normalizer") not in (None, {"type": "NFC"}):
+        return f"its normalizer {spec['normalizer'].get('type')} is neither NFC nor absent"
+    if len(steps) != 2 or any(
+        step.get(k) != v for step, want in zip(steps, _PRE_TOKENIZER_STEPS, strict=True) for k, v in want.items()
+    ):
+        return "its pre-tokenizer is not Qwen2's regex Split followed by a ByteLevel without its own regex"
+    if any(model.get(k) != v for k, v in _BPE_SETTINGS.items()) or model.get("continuing_subword_prefix"):
+        return "its model is not a plain BPE (dropout, byte fallback, ignored merges or a subword prefix)"
+    if model.get("end_of_word_suffix") or not set(_byte_characters()) <= model["vocab"].keys():
+        return "its BPE appends an end-of-word suffix or lacks a byte"
+    if any(added["normalized"] for added in spec["added_tokens"]):
+        return "it matches an added token after normalization"
+    return None
+
+
+@functools.cache
+def _compiled_library() -> ctypes.CDLL:
+    """``byte_level_bpe.c`` built with the host's C compiler and loaded; raises OSError or CalledProcessError."""
+    compiler = shutil.which("cc") or shutil.which("gcc")
+    if compiler is None:
+        raise OSError("no C compiler (cc or gcc) on PATH")
+    with tempfile.TemporaryDirectory(prefix="halo-byte-level-bpe-") as directory:
+        target = str(Path(directory) / "byte_level_bpe.so")
+        command = [compiler, "-O3", "-march=native", "-shared", "-fPIC", "-std=c11", "-o", target, str(_SOURCE)]
+        subprocess.run(command, check=True, capture_output=True, text=True)
+        library = ctypes.CDLL(target)
+    for name, (result, arguments) in _SIGNATURES.items():
+        getattr(library, name).restype, getattr(library, name).argtypes = result, arguments
+    return library
+
+
+def _addresses(*arrays: np.ndarray) -> list[int]:
+    return [array.ctypes.data for array in arrays]
+
+
+class ByteLevelBpeEncoder:
+    """One tokenizer's C encoder in this process. It pickles as the tokenizer, rebuilt where it is unpickled."""
+
+    def __init__(self, tokenizer: PreTrainedTokenizer, spec: dict, library: ctypes.CDLL):
+        vocab = spec["model"]["vocab"]
+        pairs = [pair.split(" ", 1) if isinstance(pair, str) else pair for pair in spec["model"]["merges"]]
+        byte_ids = np.array([vocab[character] for character in _byte_characters()], np.int32)
+        merges = np.array([(vocab[a], vocab[b], vocab[a + b]) for a, b in pairs], np.int32).reshape(-1, 3).T.copy()
+        added = [token["content"].encode() for token in spec["added_tokens"]]
+        added_bytes = np.frombuffer(b"".join(added) + b"\0", np.uint8)
+        added_offsets = np.array([0, *itertools.accumulate(map(len, added))], np.int32)
+        tables = _addresses(byte_ids, *merges)
+        model = library.bpe_build(*tables, len(pairs), *_addresses(added_bytes, added_offsets), len(added))
+        if not model:
+            raise MemoryError("bpe_build could not allocate the encoder's tables")
+        self._tokenizer, self._library, self._model = tokenizer, library, model
+        self._lock = threading.Lock()
+        weakref.finalize(self, library.bpe_free, model)
+
+    def encode_rows(self, texts: list[str], eos: list[int], cap: int | None) -> tuple[np.ndarray, np.ndarray]:
+        """Each text's ids as :func:`encode_texts` gives them, as ``ids[:cap] + eos``, a row left empty dropped: the
+        kept rows' int32 ids back to back and their int64 offsets. Warns of a text over ``model_max_length`` as the
+        tokenizer's call does."""
+        array = pa.array(texts, pa.large_string())
+        offsets = np.frombuffer(array.buffers()[1], np.int64)[: len(texts) + 1]
+        data = np.frombuffer(array.buffers()[2] or b"\0", np.uint8)
+        library, model = self._library, self._model
+        with self._lock:
+            entries = library.bpe_encode(model, *_addresses(data, offsets), len(texts))
+            spans = np.empty(2 * library.bpe_spans(model, None), np.int64)
+            library.bpe_spans(model, spans.ctypes.data)
+            span_texts = [data[start:end].tobytes().decode() for start, end in spans.reshape(-1, 2).tolist()]
+            span_rows = encode_texts(self._tokenizer, span_texts)
+            span_offsets = np.zeros(len(span_rows) + 1, np.int64)
+            np.cumsum([len(row) for row in span_rows], out=span_offsets[1:])
+            span_ids = np.fromiter(itertools.chain.from_iterable(span_rows), np.int32, int(span_offsets[-1]))
+            eos_ids = np.array(eos, np.int32)
+            ids = np.empty(entries - len(span_rows) + len(span_ids) + len(texts) * len(eos), np.int32)
+            row_offsets, longest = np.empty(len(texts) + 1, np.int64), np.zeros(1, np.int64)
+            arguments = [model, len(texts), *_addresses(span_offsets, span_ids), cap or 0, cap is not None]
+            outputs = _addresses(ids, row_offsets, longest)
+            kept = library.bpe_gather(*arguments, eos_ids.ctypes.data, len(eos), *outputs)
+        self._tokenizer._eventual_warn_about_too_long_sequence(range(int(longest[0])), None, True)
+        return ids[: row_offsets[kept]], row_offsets[: kept + 1]
+
+    def __reduce__(self):
+        return resolve_byte_level_bpe_encoder, (self._tokenizer,)
+
+
+def resolve_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> ByteLevelBpeEncoder | None:
+    """The C encoder of ``tokenizer``, or None, with a warning, where it cannot give the Rust backend's ids: a tokenizer
+    of another shape, or no C compiler."""
+    spec = json.loads(tokenizer.backend_tokenizer.to_str()) if is_stock_fast_tokenizer(tokenizer) else None
+    reason = _unsupported_reason(spec) if spec else f"{type(tokenizer).__name__} is not a stock fast tokenizer"
+    if reason is None:
+        try:
+            return ByteLevelBpeEncoder(tokenizer, spec, _compiled_library())
+        except (OSError, subprocess.CalledProcessError) as exc:
+            detail = exc.stderr.strip().splitlines()[0] if getattr(exc, "stderr", None) else exc
+            reason = f"byte_level_bpe.c did not build ({detail})"
+    logger.warning(f"Tokenizing raw text with the Rust backend alone: {reason}.")
+    return None
