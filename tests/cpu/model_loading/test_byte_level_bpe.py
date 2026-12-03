@@ -122,6 +122,15 @@ def test_the_batch_writes_its_declared_id_type_through_the_encoder(tokenizer, en
     assert text_rows._tokenize_text_batch(batch, **args, value_types=value_types, encoder=encoder) == rust
 
 
+def test_an_encoder_refuses_a_tokenizer_whose_added_tokens_changed(tokenizer):
+    changed = load_cached_tokenizer(QWEN3_0_6B)
+    encoder = resolve_byte_level_bpe_encoder(changed)
+    changed.add_tokens(["hello"])
+    assert encode_texts(changed, ["say hello"]) != encode_texts(tokenizer, ["say hello"])
+    with pytest.raises(RuntimeError, match="added tokens changed after its C encoder was built"):
+        encoder.encode_rows(["say hello"], [], None)
+
+
 def test_an_unpickled_encoder_is_rebuilt_and_encodes_alike(encoder):
     texts = _fuzz(200, seed=7)
     assert _rows(pickle.loads(pickle.dumps(encoder)), texts) == _rows(encoder, texts)

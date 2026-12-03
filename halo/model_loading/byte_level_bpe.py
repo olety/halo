@@ -112,6 +112,12 @@ def _compiled_library() -> ctypes.CDLL:
     return library
 
 
+def _added_tokens(tokenizer: PreTrainedTokenizer) -> list[tuple[int, str, bool]]:
+    """The tokenizer's added tokens as the encoder reads them: id, content, and whether matched after normalization."""
+    decoder = tokenizer.backend_tokenizer.get_added_tokens_decoder()
+    return sorted((index, token.content, token.normalized) for index, token in decoder.items())
+
+
 def _addresses(*arrays: np.ndarray) -> list[int]:
     return [array.ctypes.data for array in arrays]
 
@@ -132,13 +138,16 @@ class ByteLevelBpeEncoder:
         if not model:
             raise MemoryError("bpe_build could not allocate the encoder's tables")
         self._tokenizer, self._library, self._model = tokenizer, library, model
+        self._added_tokens = _added_tokens(tokenizer)
         self._lock = threading.Lock()
         weakref.finalize(self, library.bpe_free, model)
 
     def encode_rows(self, texts: list[str], eos: list[int], cap: int | None) -> tuple[np.ndarray, np.ndarray]:
         """Each text's ids as :func:`encode_texts` gives them, as ``ids[:cap] + eos``, a row left empty dropped: the
         kept rows' int32 ids back to back and their int64 offsets. Warns of a text over ``model_max_length`` as the
-        tokenizer's call does."""
+        tokenizer's call does; raises where the tokenizer's added tokens changed since the encoder was built."""
+        if _added_tokens(self._tokenizer) != self._added_tokens:
+            raise RuntimeError("the tokenizer's added tokens changed after its C encoder was built; build it again")
         array = pa.array(texts, pa.large_string())
         offsets = np.frombuffer(array.buffers()[1], np.int64)[: len(texts) + 1]
         data = np.frombuffer(array.buffers()[2] or b"\0", np.uint8)
