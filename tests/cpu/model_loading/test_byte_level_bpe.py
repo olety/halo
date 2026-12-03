@@ -8,6 +8,7 @@ import json
 import logging
 import pickle
 import random
+import string
 import subprocess
 from pathlib import Path
 
@@ -28,8 +29,14 @@ from tests.cpu.word_level_tokenizer import build_word_level_tokenizer
 
 # Characters each regex alternative and cut rule turns on, non-ASCII ones NFC or the regex's classes treat apart, and
 # added tokens whole and cut short.
-_EDGE = ["a", "Z", "s", "t", "e", "l", "0", "7", "'", " ", "\t", "\n", "\r", "\v", "\f", ".", "<", "|", "\0", "\x1c"]
+_EDGE = list("aZstrvel07' \t\n\r\v\f.<|\0\x1c")
 _WIDE = ["é", "é", "́", " ", "\u0085", " ", "　", "中文", "🚀", "K", ";", "ſ", "’"]
+_WIDE += list("\u0661\u00b2\u2163\u0338\u1fef\u2029\u2000\u1680\u200b\ufeff\u00ad\uac00")
+# Texts beside a cut the fuzz draws rarely: contractions of three characters, digits and composing marks next to
+# ASCII, Unicode whitespace, whitespace runs beside a span, and words past the 32 bytes the cache keeps.
+_NAMED = ["'re", "'rE", "'VE", "'Ll", "1\u0661", "12\u0662 3", "a1\u00b2", "x\u2163y", "a<\u0338b", "x=\u0338"]
+_NAMED += ["a\u1fef", "a\u2029 b", "z\u2000 z", "a\u1680\n", "a \u0085\r\n", "\u00e9a   ", "word\u3000", "x\n \u00e9"]
+_NAMED += ["a" * 33, "Supercalifragilisticexpialidocious!", "\u00e9" + "a" * 40 + " " + "b" * 40]
 _ADDED = ["<|im_start|>", "<|im_end|>", "<think>", "</think>", "<|im", "<thin"]
 
 
@@ -73,6 +80,22 @@ def test_texts_with_non_ascii_spans_and_added_tokens_encode_as_the_rust_backend(
     monkeypatch.setattr(tokenizer, "split_special_tokens", split_special_tokens)
     texts = _fuzz(4000, seed=split_special_tokens) + ["Ünïcodé — “quotes” 🚀 漢字 <|im_start|>user", "word " * 300]
     assert _rows(encoder, texts) == encode_texts(tokenizer, texts)
+
+
+def test_named_texts_beside_a_cut_encode_as_the_rust_backend(tokenizer, encoder):
+    rng = random.Random(17)
+    texts = _NAMED + ["".join(rng.choices(string.ascii_lowercase, k=20)) for _ in range(20)]
+    assert _rows(encoder, texts) == encode_texts(tokenizer, texts)
+
+
+def test_a_batch_holding_each_text_twice_encodes_both_copies_alike(tokenizer, encoder):
+    rng = random.Random(13)
+    words = [
+        " ".join("".join(rng.choices(string.ascii_letters, k=rng.randint(2, 40))) for _ in range(5))
+        for _ in range(2000)
+    ]
+    texts = words + _fuzz(2000, seed=13)
+    assert _rows(encoder, texts + texts) == encode_texts(tokenizer, texts) * 2
 
 
 @pytest.mark.parametrize("cap", [None, 0, 3, -2, 2**64, -(2**64)])
