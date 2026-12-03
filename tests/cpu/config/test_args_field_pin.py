@@ -151,6 +151,7 @@ _EXPECTED = {
     },
     "SFTScriptArguments": {
         "freeze_vision_tower": "False",
+        "fused_lora_block": "'auto'",
         "max_pixels": "None",
         "min_pixels": "None",
         "allow_cross_document_linear_attention": "False",

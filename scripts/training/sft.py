@@ -78,6 +78,7 @@ from halo.models.attention.tree import (
     resolve_tree_plan_options,
 )
 from halo.models.chunked_head_loss import install_chunked_head_loss
+from halo.models.fused_lora_block import install_fused_lora_blocks, warm_fused_lora_block_kernels
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
 from halo.runtime.ranks import is_global_main_process
@@ -466,6 +467,28 @@ def main():
             f"SFT scores a labelled training forward's loss over the head's logits in row chunks: a micro-batch holds "
             f"up to {max_micro_batch_rows} rows; a head with a trainable parameter keeps the dense loss (Liger is off)."
         )
+    # Before the adapters wrap the model: the block packs the frozen attention input weights now and reads the
+    # adapters at each layer's first call.
+    if (
+        args.fused_lora_block != "off"
+        and model_config.use_peft
+        and torch.cuda.is_available()
+        and not sft_config.use_cpu
+        and not (parallelism_config.is_cp_mode or parallelism_config.is_tp_mode or parallelism_config.is_pp_mode)
+        and install_fused_lora_blocks(
+            model,
+            use_liger_kernel=sft_config.use_liger_kernel,
+            adapter_dtype=torch.bfloat16 if args.fused_lora_block == "auto_bf16_adapters" else None,
+        )
+        is None
+    ):
+        warm_fused_lora_block_kernels(model)
+        if is_global_main_process():
+            logger.info(
+                "SFT runs each Muse Glimmer text decoder layer as the fused LoRA block: Triton kernels for the eager "
+                "norms, QK norm and RoPE, output gate, SwiGLU and LoRA sums; q, k, v and the attention gate packed "
+                "for one input-gradient GEMM."
+            )
 
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
     apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm)
