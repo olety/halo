@@ -4,9 +4,11 @@ and every triple of edge characters, texts with non-ASCII spans and added tokens
 and the warning that keeps the Rust backend where it cannot run."""
 
 import itertools
+import json
 import logging
 import pickle
 import random
+from pathlib import Path
 
 import pytest
 from datasets import Dataset
@@ -18,6 +20,7 @@ from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.model_loading import byte_level_bpe
 from halo.model_loading.byte_level_bpe import resolve_byte_level_bpe_encoder
 from halo.model_loading.tokenizer_backend import encode_texts
+from tests.common.gloo import run_gloo_ranks
 from tests.common.models import QWEN3_0_6B
 from tests.common.tokenizers import load_cached_tokenizer
 from tests.cpu.word_level_tokenizer import build_word_level_tokenizer
@@ -97,6 +100,20 @@ def test_the_text_bake_writes_the_rust_backend_rows_through_the_encoder(
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "rust"))
     monkeypatch.setattr(text_rows, "resolve_byte_level_bpe_encoder", lambda tokenizer: None)
     assert baked == tokenize_dataset(source, tokenizer, config).with_format("arrow")[:]
+
+
+def _bake_on_rank(rank: int, out: str) -> None:
+    source = Dataset.from_dict({"text": _fuzz(2000, seed=3)})
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=2)
+    rows = tokenize_dataset(source, load_cached_tokenizer(QWEN3_0_6B), config)["input_ids"]
+    Path(out, f"rank-{rank}.json").write_text(json.dumps(rows))
+
+
+def test_rank_zero_bakes_and_the_other_rank_reads_the_rust_backend_rows(tokenizer, tmp_path):
+    env = {"ACCELERATE_USE_CPU": "1", "HF_DATASETS_CACHE": str(tmp_path / "shared")}
+    run_gloo_ranks(_bake_on_rank, 2, str(tmp_path), env=env)
+    expected = [ids[:15] + [tokenizer.eos_token_id] for ids in encode_texts(tokenizer, _fuzz(2000, seed=3))]
+    assert [json.loads((tmp_path / f"rank-{rank}.json").read_text()) for rank in range(2)] == [expected, expected]
 
 
 def test_a_tokenizer_of_another_shape_keeps_the_rust_backend_with_a_warning(caplog):
