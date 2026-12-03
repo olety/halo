@@ -71,6 +71,7 @@ def _adds_ids_without_specials(processor: dict | None) -> bool:
 
 def _unsupported_reason(spec: dict) -> str | None:
     """Why the tokenizer serialized as ``spec`` is not one the C encoder reproduces id for id, or None."""
+    # Truncation and padding set on the backend need no refusal: encode_texts clears both before every encode.
     model, pre = spec["model"], spec.get("pre_tokenizer") or {}
     steps, vocab = pre.get("pretokenizers") or [], model["vocab"]
     if spec.get("normalizer") not in (None, {"type": "NFC"}):
