@@ -3,7 +3,6 @@ deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` 
 
 import concurrent.futures
 import contextlib
-import dataclasses
 import functools
 import inspect
 import io
@@ -24,6 +23,7 @@ import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, load_from_disk
 from datasets import fingerprint as hf_fingerprint
 from datasets.arrow_writer import ArrowWriter
+from datasets.utils.py_utils import asdict
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
@@ -467,7 +467,8 @@ def save_to_disk_on_threads(dataset: Dataset, path: str, num_shards: int) -> Non
     state = {key: vars(dataset)[key] for key in state_keys}
     state["_split"] = None if dataset.split is None else str(dataset.split)
     state["_data_files"] = [{"filename": name} for name in names]
-    info = dataclasses.asdict(dataset.info)
+    # datasets' own asdict, which leaves out the fields at their defaults.
+    info = asdict(dataset.info)
     os.makedirs(path, exist_ok=True)
     with concurrent.futures.ThreadPoolExecutor(num_shards, thread_name_prefix="shard-writer") as pool:
         writes = [
