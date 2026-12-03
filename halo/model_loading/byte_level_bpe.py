@@ -52,6 +52,10 @@ def _byte_characters() -> list[str]:
     return [characters[byte] for byte in range(256)]
 
 
+def _merge_pairs(model: dict) -> list[list[str]]:
+    return [pair.split(" ", 1) if isinstance(pair, str) else pair for pair in model["merges"]]
+
+
 def _adds_ids_without_specials(processor: dict | None) -> bool:
     """Whether ``processor`` changes a single sequence's ids with special tokens off: ByteLevel, a template holding the
     sequence once, and a chain of them do not."""
@@ -67,21 +71,25 @@ def _adds_ids_without_specials(processor: dict | None) -> bool:
 
 def _unsupported_reason(spec: dict) -> str | None:
     """Why the tokenizer serialized as ``spec`` is not one the C encoder reproduces id for id, or None."""
-    model, steps = spec["model"], (spec.get("pre_tokenizer") or {}).get("pretokenizers") or []
+    model, pre = spec["model"], spec.get("pre_tokenizer") or {}
+    steps, vocab = pre.get("pretokenizers") or [], model["vocab"]
     if spec.get("normalizer") not in (None, {"type": "NFC"}):
         return f"its normalizer {spec['normalizer'].get('type')} is neither NFC nor absent"
-    if len(steps) != 2 or any(
+    shaped = pre.get("type") == "Sequence" and len(steps) == 2
+    if not shaped or any(
         step.get(k) != v for step, want in zip(steps, _PRE_TOKENIZER_STEPS, strict=True) for k, v in want.items()
     ):
         return "its pre-tokenizer is not Qwen2's regex Split followed by a ByteLevel without its own regex"
     if any(model.get(k) != v for k, v in _BPE_SETTINGS.items()) or model.get("continuing_subword_prefix"):
         return "its model is not a plain BPE (dropout, byte fallback, ignored merges or a subword prefix)"
-    if model.get("end_of_word_suffix") or not set(_byte_characters()) <= model["vocab"].keys():
+    if model.get("end_of_word_suffix") or not set(_byte_characters()) <= vocab.keys():
         return "its BPE appends an end-of-word suffix or lacks a byte"
+    if any(a not in vocab or b not in vocab or a + b not in vocab for a, b in _merge_pairs(model)):
+        return "a merge names a token outside its vocabulary"
     if any(added["normalized"] for added in spec["added_tokens"]):
         return "it matches an added token after normalization"
-    if max(model["vocab"].values()) > np.iinfo(np.int32).max:
-        return "its vocabulary holds ids past int32"
+    if not 0 <= min(vocab.values()) <= max(vocab.values()) <= np.iinfo(np.int32).max:
+        return "its vocabulary holds ids outside int32"
     if _adds_ids_without_specials(spec.get("post_processor")):
         return "its post-processor changes a sequence's ids with special tokens off"
     return None
@@ -112,7 +120,7 @@ class ByteLevelBpeEncoder:
 
     def __init__(self, tokenizer: PreTrainedTokenizer, spec: dict, library: ctypes.CDLL):
         vocab = spec["model"]["vocab"]
-        pairs = [pair.split(" ", 1) if isinstance(pair, str) else pair for pair in spec["model"]["merges"]]
+        pairs = _merge_pairs(spec["model"])
         byte_ids = np.array([vocab[character] for character in _byte_characters()], np.int32)
         merges = np.array([(vocab[a], vocab[b], vocab[a + b]) for a, b in pairs], np.int32).reshape(-1, 3).T.copy()
         added = [token["content"].encode() for token in spec["added_tokens"]]

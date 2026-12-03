@@ -8,6 +8,7 @@ import json
 import logging
 import pickle
 import random
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -82,6 +83,22 @@ def test_rows_are_cut_as_a_slice_cuts_them_and_end_with_eos(tokenizer, encoder, 
     assert _rows(encoder, texts, (), cap) == [row for ids in encode_texts(tokenizer, texts) if (row := ids[:cap])]
 
 
+def test_truncation_and_padding_set_on_the_backend_leave_the_ids_alike(tokenizer):
+    configured = load_cached_tokenizer(QWEN3_0_6B)
+    configured.backend_tokenizer.enable_truncation(max_length=3)
+    configured.backend_tokenizer.enable_padding(length=64)
+    texts = _fuzz(300, seed=11)
+    assert _rows(resolve_byte_level_bpe_encoder(configured), texts) == encode_texts(tokenizer, texts)
+
+
+def test_the_batch_writes_its_declared_id_type_through_the_encoder(tokenizer, encoder):
+    batch = {"text": _fuzz(200, seed=5)}
+    value_types = {"input_ids": "int64", "attention_mask": "int8"}
+    args = {"tokenizer": tokenizer, "text_field": "text", "eos": [tokenizer.eos_token_id], "cap": 8}
+    rust = text_rows._tokenize_text_batch(batch, **args, value_types=value_types)
+    assert text_rows._tokenize_text_batch(batch, **args, value_types=value_types, encoder=encoder) == rust
+
+
 def test_an_unpickled_encoder_is_rebuilt_and_encodes_alike(encoder):
     texts = _fuzz(200, seed=7)
     assert _rows(pickle.loads(pickle.dumps(encoder)), texts) == _rows(encoder, texts)
@@ -130,12 +147,37 @@ def test_a_tokenizer_of_another_shape_keeps_the_rust_backend_with_a_warning(toke
     assert "Rust backend alone: its pre-tokenizer is not Qwen2's regex Split" in caplog.text
 
 
-@pytest.mark.parametrize("failure", ["no compiler", "broken source"])
+_SPEC_CHANGES = {
+    "pre-tokenizer type": (lambda spec: spec["pre_tokenizer"].update(type="Chain"), "its pre-tokenizer is not"),
+    "merge outside vocabulary": (
+        lambda spec: spec["model"]["merges"].append(["zqxjvw", "y"]),
+        "a merge names a token",
+    ),
+    "id past int32": (lambda spec: spec["model"]["vocab"].update(zq=2**31), "its vocabulary holds ids outside int32"),
+    "negative id": (lambda spec: spec["model"]["vocab"].update(zq=-1), "its vocabulary holds ids outside int32"),
+}
+
+
+@pytest.mark.parametrize(("change", "reason"), _SPEC_CHANGES.values(), ids=_SPEC_CHANGES.keys())
+def test_a_serialized_tokenizer_out_of_the_encoder_scope_is_refused(tokenizer, change, reason):
+    spec = json.loads(tokenizer.backend_tokenizer.to_str())
+    assert byte_level_bpe._unsupported_reason(spec) is None
+    change(spec)
+    assert byte_level_bpe._unsupported_reason(spec).startswith(reason)
+
+
+def _silent_failure(command, **kwargs):
+    raise subprocess.CalledProcessError(1, command[:1], "", " \n")
+
+
+@pytest.mark.parametrize("failure", ["no compiler", "broken source", "silent compiler"])
 def test_a_host_that_cannot_build_the_encoder_keeps_the_rust_backend_with_a_warning(
     tokenizer, monkeypatch, tmp_path, caplog, failure
 ):
     if failure == "no compiler":
         monkeypatch.setattr(byte_level_bpe.shutil, "which", lambda name: None)
+    elif failure == "silent compiler":
+        monkeypatch.setattr(byte_level_bpe.subprocess, "run", _silent_failure)
     else:
         broken = tmp_path / "byte_level_bpe.c"
         broken.write_text("int bpe_build(;\n")
@@ -147,7 +189,8 @@ def test_a_host_that_cannot_build_the_encoder_keeps_the_rust_backend_with_a_warn
     finally:
         byte_level_bpe._compiled_library.cache_clear()
     assert "Rust backend alone: byte_level_bpe.c did not build (" in caplog.text
-    assert ("no C compiler (cc or gcc) on PATH" if failure == "no compiler" else "byte_level_bpe.c:1:") in caplog.text
+    details = {"no compiler": "no C compiler (cc or gcc) on PATH", "broken source": "byte_level_bpe.c:1:"}
+    assert details.get(failure, "returned non-zero exit status 1.") in caplog.text
 
 
 if __name__ == "__main__":
