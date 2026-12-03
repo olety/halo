@@ -247,6 +247,24 @@ def test_invalid_utf8_is_refused_as_the_rust_path_refuses_it(encoder):
             _rows(encoder, column)
 
 
+def test_an_encode_that_raises_after_the_c_pass_frees_its_rows(tokenizer, monkeypatch):
+    encoder = resolve_byte_level_bpe_encoder(load_cached_tokenizer(QWEN3_0_6B))
+    released = []
+    release = encoder._library.bpe_release
+    monkeypatch.setattr(encoder._library, "bpe_release", lambda model: released.append(model) or release(model))
+
+    def failing(*args):
+        raise RuntimeError("the span encode failed")
+
+    monkeypatch.setattr(byte_level_bpe, "encode_text_batches", failing)
+    with pytest.raises(RuntimeError, match="the span encode failed"):
+        _rows(encoder, ["中文 beside ascii", "plain"], threads=2)
+    assert released == [encoder._model]
+    monkeypatch.undo()
+    texts = ["中文 beside ascii", "plain"]
+    assert _rows(encoder, texts, threads=2) == encode_texts(tokenizer, texts)
+
+
 def test_a_selection_and_a_split_that_keeps_no_id_bake_through_the_map(tokenizer, encoder, caplog):
     source = Dataset.from_dict({"text": ["", None, *_fuzz(300, seed=9)]})
     config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=1)

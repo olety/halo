@@ -201,26 +201,34 @@ class ByteLevelBpeEncoder:
             keep &= array.is_valid().to_numpy(zero_copy_only=False)
         starts, ends, eos_ids = offsets[:-1][keep], offsets[1:][keep], np.array(eos, np.int32)
         library, model, rows = self._library, self._model, len(starts)
+        # The encode's row and span buffers are freed however the call ends: a span that is not valid UTF-8, a Rust
+        # error or an allocation that fails after the C pass would otherwise keep them until the next encode.
         with self._lock:
-            if library.bpe_encode(model, *_addresses(data, starts, ends), rows, threads) < 0:
+            try:
+                if library.bpe_encode(model, *_addresses(data, starts, ends), rows, threads) < 0:
+                    raise MemoryError("the C encoder could not grow its buffers")
+                spans = [np.empty(2 * library.bpe_spans(model, worker, None), np.int64) for worker in range(threads)]
+                for worker, pairs in enumerate(spans):
+                    library.bpe_spans(model, worker, pairs.ctypes.data)
+                texts = [[data[a:b].tobytes().decode() for a, b in pairs.reshape(-1, 2).tolist()] for pairs in spans]
+                span_rows = [ids for batch in encode_text_batches(self._tokenizer, texts, threads) for ids in batch]
+                span_base = np.cumsum([0, *map(len, texts)], dtype=np.int64)
+                span_offsets = np.cumsum([0, *map(len, span_rows)], dtype=np.int64)
+                span_ids = np.fromiter(itertools.chain.from_iterable(span_rows), np.int32, int(span_offsets[-1]))
+                bounded = 0 if cap is None else min(max(cap, -(2**62)), 2**62)
+                arguments = [
+                    *_addresses(span_base, span_offsets, span_ids),
+                    bounded,
+                    cap is not None,
+                    eos_ids.ctypes.data,
+                ]
+                lengths = np.empty(rows, np.int64)
+                longest = library.bpe_gather(model, *arguments, len(eos), lengths.ctypes.data, None, None)
+                out_starts = np.concatenate(([0], np.cumsum(lengths)))
+                ids = np.empty(int(out_starts[-1]), np.int32)
+                library.bpe_gather(model, *arguments, len(eos), *_addresses(lengths, out_starts, ids))
+            finally:
                 library.bpe_release(model)
-                raise MemoryError("the C encoder could not grow its buffers")
-            spans = [np.empty(2 * library.bpe_spans(model, worker, None), np.int64) for worker in range(threads)]
-            for worker, pairs in enumerate(spans):
-                library.bpe_spans(model, worker, pairs.ctypes.data)
-            texts = [[data[a:b].tobytes().decode() for a, b in pairs.reshape(-1, 2).tolist()] for pairs in spans]
-            span_rows = [ids for batch in encode_text_batches(self._tokenizer, texts, threads) for ids in batch]
-            span_base = np.cumsum([0, *map(len, texts)], dtype=np.int64)
-            span_offsets = np.cumsum([0, *map(len, span_rows)], dtype=np.int64)
-            span_ids = np.fromiter(itertools.chain.from_iterable(span_rows), np.int32, int(span_offsets[-1]))
-            bounded = 0 if cap is None else min(max(cap, -(2**62)), 2**62)
-            arguments = [*_addresses(span_base, span_offsets, span_ids), bounded, cap is not None, eos_ids.ctypes.data]
-            lengths = np.empty(rows, np.int64)
-            longest = library.bpe_gather(model, *arguments, len(eos), lengths.ctypes.data, None, None)
-            out_starts = np.concatenate(([0], np.cumsum(lengths)))
-            ids = np.empty(int(out_starts[-1]), np.int32)
-            library.bpe_gather(model, *arguments, len(eos), *_addresses(lengths, out_starts, ids))
-            library.bpe_release(model)
         self._tokenizer._eventual_warn_about_too_long_sequence(range(longest), None, True)
         return ids, np.concatenate(([0], np.cumsum(lengths[lengths > 0])))
 
