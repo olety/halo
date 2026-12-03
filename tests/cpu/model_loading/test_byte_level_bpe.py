@@ -6,8 +6,10 @@ and the warning that keeps the Rust backend where it cannot run."""
 import itertools
 import json
 import logging
+import os
 import pickle
 import random
+import signal
 import string
 import subprocess
 import threading
@@ -18,6 +20,7 @@ import pyarrow as pa
 import pytest
 from datasets import Dataset
 from tokenizers import normalizers, processors
+from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import text_rows
 from halo.data.pipeline.map_cache_key import map_cache_file_name, stamp_cache_key, transform_cache_name
@@ -226,6 +229,42 @@ def test_the_cache_name_signed_on_the_prebuild_thread_is_the_one_computed_withou
     for tokenizer in (signed, plain):
         tokenizer.add_tokens(["hello"], special_tokens=True)
     assert name(signed) == name(plain) != expected and len(computed) == 2
+
+
+class _UnhashableFastTokenizer(PreTrainedTokenizerFast):
+    """A fast tokenizer that cannot be a dictionary key, as a class defining ``__eq__`` alone."""
+
+    __hash__ = None
+
+
+def test_a_tokenizer_that_cannot_be_a_weak_key_gets_its_signature_computed(tokenizer):
+    unhashable = _UnhashableFastTokenizer(tokenizer_object=tokenizer.backend_tokenizer)
+    serialized = unhashable.backend_tokenizer.to_str()
+    with pytest.raises(TypeError):
+        tokenizer_backend.sign_backend_ahead(unhashable, serialized)
+    expected = tokenizer_backend._content_signature(serialized)
+    assert tokenizer_backend.backend_content_signature(unhashable, serialized) == expected
+    assert tokenizer_backend.backend_content_signature(1, serialized) == expected  # no weak reference to an int
+    source = Dataset.from_dict({"text": ["a"]})
+    stamp_cache_key(source, "stamp")
+    assert transform_cache_name("tokenizing train", source, {"tokenizer": unhashable}, "run")
+
+
+def test_a_child_forked_while_a_thread_holds_the_signature_lock_reads_signatures(tokenizer):
+    serialized = tokenizer.backend_tokenizer.to_str()
+    tokenizer_backend.sign_backend_ahead(tokenizer, serialized)
+    with tokenizer_backend._signed_ahead_lock:
+        child = os.fork()
+        if child == 0:
+            code = 1
+            try:
+                signal.alarm(20)  # a child stuck on the copied lock dies here instead of hanging the run
+                signature = tokenizer_backend.backend_content_signature(tokenizer, serialized)
+                code = 0 if signature == tokenizer_backend._content_signature(serialized) else 2
+            finally:
+                os._exit(code)
+    _, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == 0, "the forked child could not read the signatures"
 
 
 def test_a_bake_that_takes_no_encoder_joins_the_prebuild_before_it_maps(tokenizer):

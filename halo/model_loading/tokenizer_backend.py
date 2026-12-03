@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import threading
 import weakref
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -64,6 +65,15 @@ _PER_CALL_BACKEND_STATE = ("padding", "truncation")
 # signature keeps no tokenizer alive.
 _signed_ahead: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _signed_ahead_lock = threading.Lock()
+
+
+def _renew_signed_ahead_lock() -> None:
+    """In a forked child: a fresh lock, since a parent thread the child does not have may have held the one copied."""
+    global _signed_ahead_lock
+    _signed_ahead_lock = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_renew_signed_ahead_lock)
 
 
 def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
@@ -246,8 +256,11 @@ def backend_content_signature(tokenizer: PreTrainedTokenizerFast, serialized: st
     """What ``tokenizer``'s Rust backend does to text, from ``serialized``, its ``to_str()``: an md5 prefix of that JSON
     without the per-call padding and truncation, its keys sorted. The signature :func:`sign_backend_ahead` computed for
     this object from this very string is read back instead of computed again."""
-    with _signed_ahead_lock:
-        signed = _signed_ahead.get(tokenizer)
+    try:
+        with _signed_ahead_lock:
+            signed = _signed_ahead.get(tokenizer)
+    except TypeError:  # a tokenizer that cannot be a weak dictionary key, so never signed ahead
+        signed = None
     if signed is not None and signed[0] == serialized:
         return signed[1]
     return _content_signature(serialized)
