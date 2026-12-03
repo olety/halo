@@ -20,11 +20,11 @@ from datasets import Dataset
 from tokenizers import normalizers, processors
 
 from halo.data.pipeline import text_rows
-from halo.data.pipeline.map_cache_key import map_cache_file_name
+from halo.data.pipeline.map_cache_key import map_cache_file_name, stamp_cache_key, transform_cache_name
 from halo.data.preprocessed import tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
-from halo.model_loading import byte_level_bpe
+from halo.model_loading import byte_level_bpe, tokenizer_backend
 from halo.model_loading.byte_level_bpe import resolve_byte_level_bpe_encoder
 from halo.model_loading.tokenizer_backend import encode_texts
 from tests.common.gloo import run_gloo_ranks
@@ -201,6 +201,31 @@ def test_a_prebuilt_encoder_serves_only_its_own_unchanged_tokenizer(caplog):
     with caplog.at_level(logging.WARNING, logger=byte_level_bpe.__name__):
         assert resolve_byte_level_bpe_encoder(twin) is None
     assert "its normalizer NFKC is neither NFC nor absent" in caplog.text
+
+
+def test_the_cache_name_signed_on_the_prebuild_thread_is_the_one_computed_without_it(monkeypatch):
+    signed, plain = load_cached_tokenizer(QWEN3_0_6B), load_cached_tokenizer(QWEN3_0_6B)
+    source = Dataset.from_dict({"text": ["a"]})
+    stamp_cache_key(source, "stamp")
+
+    def name(tokenizer):
+        return transform_cache_name("tokenizing train", source, {"tokenizer": tokenizer, "max_length": 16}, "run")
+
+    expected = name(plain)
+    _prebuild(signed)
+    byte_level_bpe.join_byte_level_bpe_prebuilds()
+    computed = []
+    content_signature = tokenizer_backend._content_signature
+
+    def counted(text):
+        computed.append(text)
+        return content_signature(text)
+
+    monkeypatch.setattr(tokenizer_backend, "_content_signature", counted)
+    assert name(signed) == expected and computed == []
+    for tokenizer in (signed, plain):
+        tokenizer.add_tokens(["hello"], special_tokens=True)
+    assert name(signed) == name(plain) != expected and len(computed) == 2
 
 
 def test_a_bake_that_takes_no_encoder_joins_the_prebuild_before_it_maps(tokenizer):

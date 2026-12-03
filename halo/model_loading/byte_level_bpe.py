@@ -22,7 +22,7 @@ import numpy as np
 import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
-from halo.model_loading.tokenizer_backend import encode_text_batches, is_stock_fast_tokenizer
+from halo.model_loading.tokenizer_backend import encode_text_batches, is_stock_fast_tokenizer, sign_backend_ahead
 
 logger = logging.getLogger(__name__)
 
@@ -251,7 +251,8 @@ def _serialized(tokenizer: PreTrainedTokenizer) -> str | None:
 
 class _Prebuild(threading.Thread):
     """An encoder build on its own thread, from a serialization read before it started; it reads nothing else of the
-    tokenizer. A build that raises leaves ``built`` None, and the caller builds again."""
+    tokenizer. A build that raises leaves ``built`` None, and the caller builds again. The thread then signs that
+    serialization for the map cache name (:func:`sign_backend_ahead`), which reads it back while it still holds."""
 
     def __init__(self, tokenizer: PreTrainedTokenizer, serialized: str):
         super().__init__(name="byte-level-bpe-prebuild")
@@ -260,6 +261,9 @@ class _Prebuild(threading.Thread):
     def run(self) -> None:
         with contextlib.suppress(Exception):
             self.built = _build_encoder(self.tokenizer, self.serialized)
+        # A tokenizer class that is no weak dictionary key is signed when the cache name is computed.
+        with contextlib.suppress(TypeError):
+            sign_backend_ahead(self.tokenizer, self.serialized)
 
 
 def join_byte_level_bpe_prebuilds() -> list[_Prebuild]:

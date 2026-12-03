@@ -16,6 +16,7 @@ from datasets import Dataset, DatasetDict
 from transformers import ProcessorMixin
 
 from halo.log import warn_once
+from halo.model_loading.tokenizer_backend import backend_content_signature
 
 logger = logging.getLogger(__name__)
 
@@ -34,10 +35,6 @@ _BACKEND_KEYWORDS = frozenset({"byte_level_bpe_encoder"})
 
 # Anything else takes the one-time skip warning.
 _SCALAR_TYPES = (str, int, float, bool, type(None))
-
-# Per-call state a fast tokenizer's serialized backend carries (any call with ``truncation=``/``padding=``
-# rewrites it): hashed, it would key on the last call and split the writer rank from its peers.
-_MUTABLE_BACKEND_STATE_KEYS = ("padding", "truncation")
 
 _unfingerprintable_warned: set[tuple[str, str]] = set()
 
@@ -89,10 +86,7 @@ def _tokenizer_content_sig(val: Any) -> str | None:
     try:
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
-            state = json.loads(backend.to_str())
-            for key in _MUTABLE_BACKEND_STATE_KEYS:
-                state.pop(key, None)
-            return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
+            return backend_content_signature(val, backend.to_str())
         get_vocab = getattr(val, "get_vocab", None)
         if callable(get_vocab):
             return hashlib.md5(json.dumps(sorted(get_vocab().items())).encode()).hexdigest()[:16]

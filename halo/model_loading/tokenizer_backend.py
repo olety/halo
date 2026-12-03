@@ -1,13 +1,18 @@
 """Pluggable text→ids backend for dataset tokenization: ``hf`` (default), or ``gigatoken`` (optional extra), a proxy
-encoding through gigatoken's Rust encoder after verifying on a probe set that both produce identical ids; and the encode
-of a batch of raw texts, each with the ids of its own call."""
+encoding through gigatoken's Rust encoder after verifying on a probe set that both produce identical ids; the encode
+of a batch of raw texts, each with the ids of its own call; and the content signature a map cache name keys a fast
+tokenizer's backend by."""
 
 from __future__ import annotations
 
 import concurrent.futures
 import functools
+import hashlib
 import io
+import json
 import logging
+import threading
+import weakref
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from multiprocess.reduction import ForkingPickler
@@ -51,6 +56,14 @@ _FAST_ENCODE_STEPS = (
 # The hooks pickle reads before an object's defaults: an override may rebuild a tokenizer other than the one pickled,
 # which a worker handed the mapping process's tokenizer would not see.
 _FAST_PICKLE_HOOKS = (PreTrainedTokenizerFast, ("__reduce__", "__reduce_ex__", "__getstate__", "__setstate__"))
+# Per-call state a fast tokenizer's serialized backend carries (any call with ``truncation=``/``padding=`` rewrites
+# it): hashed, it would key on the last call and split the writer rank from its peers.
+_PER_CALL_BACKEND_STATE = ("padding", "truncation")
+
+# Content signatures computed ahead, by tokenizer object: the serialization signed and its signature. Weak keys, so a
+# signature keeps no tokenizer alive.
+_signed_ahead: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_signed_ahead_lock = threading.Lock()
 
 
 def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
@@ -227,3 +240,30 @@ def encode_text_batches(
     encode = functools.partial(_untruncated_backend(tokenizer).encode_batch_fast, add_special_tokens=False)
     with concurrent.futures.ThreadPoolExecutor(max(1, min(threads, len(batches)))) as pool:
         return [[encoding.ids for encoding in batch] for batch in pool.map(encode, batches)]
+
+
+def backend_content_signature(tokenizer: PreTrainedTokenizerFast, serialized: str) -> str:
+    """What ``tokenizer``'s Rust backend does to text, from ``serialized``, its ``to_str()``: an md5 prefix of that JSON
+    without the per-call padding and truncation, its keys sorted. The signature :func:`sign_backend_ahead` computed for
+    this object from this very string is read back instead of computed again."""
+    with _signed_ahead_lock:
+        signed = _signed_ahead.get(tokenizer)
+    if signed is not None and signed[0] == serialized:
+        return signed[1]
+    return _content_signature(serialized)
+
+
+def sign_backend_ahead(tokenizer: PreTrainedTokenizerFast, serialized: str) -> None:
+    """Computes :func:`backend_content_signature` of ``serialized`` for ``tokenizer`` now, on a thread with time to
+    spare, for a map cache name to read back while the tokenizer still serializes as ``serialized``. Raises TypeError
+    for a tokenizer that cannot be a weak dictionary key."""
+    signature = _content_signature(serialized)
+    with _signed_ahead_lock:
+        _signed_ahead[tokenizer] = (serialized, signature)
+
+
+def _content_signature(serialized: str) -> str:
+    state = json.loads(serialized)
+    for key in _PER_CALL_BACKEND_STATE:
+        state.pop(key, None)
+    return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
