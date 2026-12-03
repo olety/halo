@@ -10,7 +10,7 @@ import pytest
 from datasets import Dataset, load_from_disk
 from datasets import fingerprint as hf_fingerprint
 
-from halo.data.pipeline.coordinated_map import coordinated_dataset_transform
+from halo.data.pipeline.coordinated_map import coordinated_dataset_transform, save_to_disk_on_threads
 from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR
 
 ROWS = 8
@@ -83,6 +83,37 @@ def test_a_failing_transform_leaves_no_staged_maps_behind(dirs):
 
     _assert_staged_and_removed(written, tmpdir, cache)
     assert _unlocked_entries(cache) == [], os.listdir(cache)
+
+
+@pytest.mark.parametrize("num_shards", [1, 2, 5])
+def test_shards_written_on_threads_are_the_files_save_to_disk_writes(tmp_path, num_shards):
+    rows = 2500  # several of datasets' 1,000-row write batches in a shard
+    source = Dataset.from_dict(
+        {"ids": [[row] * (row % 7) for row in range(rows)], "text": [f"r{row}" for row in range(rows)]}
+    )
+    threaded, reference = tmp_path / "threaded", tmp_path / "reference"
+
+    save_to_disk_on_threads(source, str(threaded), num_shards)
+    source.save_to_disk(str(reference), num_shards=num_shards)
+
+    names = sorted(os.listdir(reference))
+    assert sorted(os.listdir(threaded)) == names and len(names) == num_shards + 2, names
+    for name in names:
+        assert (threaded / name).read_bytes() == (reference / name).read_bytes(), name
+    assert load_from_disk(str(threaded)).with_format("arrow")[:] == source.with_format("arrow")[:]
+
+
+@pytest.mark.parametrize(("write_shards", "files"), [(1, 1), (3, 3), (2 * ROWS, ROWS)])
+def test_a_transform_written_in_shards_publishes_one_file_per_shard_and_at_most_one_per_row(dirs, write_shards, files):
+    source, _, _ = dirs
+    written: list[str] = []
+
+    prepared = coordinated_dataset_transform(
+        source, _mapping_transform(source, written), "staging", {}, write_shards=write_shards
+    )
+
+    assert prepared["x"] == [x + MAPS for x in range(ROWS)]
+    assert len(prepared.cache_files) == files, prepared.cache_files
 
 
 if __name__ == "__main__":

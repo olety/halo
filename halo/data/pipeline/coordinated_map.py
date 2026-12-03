@@ -1,10 +1,13 @@
 """Rank-coordinated dataset map, filter, whole-dataset transform and pack: the load rank runs each operation to a
 deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` to a directory all ranks share."""
 
+import concurrent.futures
 import contextlib
+import dataclasses
 import functools
 import inspect
 import io
+import json
 import logging
 import os
 import pickle
@@ -20,6 +23,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, load_from_disk
 from datasets import fingerprint as hf_fingerprint
+from datasets.arrow_writer import ArrowWriter
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
@@ -448,15 +452,60 @@ def scratch_dataset_maps(staging_dir: str):
             logger.warning(f"Could not remove the dataset-preparation staging directory {staging_dir}: {exc}")
 
 
+def save_to_disk_on_threads(dataset: Dataset, path: str, num_shards: int) -> None:
+    """Write ``dataset`` into ``path`` as ``dataset.save_to_disk(path, num_shards=num_shards)`` writes it, the same
+    files byte for byte, with each shard on its own thread: pyarrow releases the GIL while it copies and writes, and
+    no process is spawned."""
+    # The shard views are made on this thread: datasets fingerprints each one, and its hasher is not known to be
+    # thread-safe.
+    shards = [
+        dataset.shard(num_shards=num_shards, index=index, contiguous=True).with_format("arrow")
+        for index in range(num_shards)
+    ]
+    names = [f"data-{index:05d}-of-{num_shards:05d}.arrow" for index in range(num_shards)]
+    state_keys = ("_fingerprint", "_format_columns", "_format_kwargs", "_format_type", "_output_all_columns")
+    state = {key: vars(dataset)[key] for key in state_keys}
+    state["_split"] = None if dataset.split is None else str(dataset.split)
+    state["_data_files"] = [{"filename": name} for name in names]
+    info = dataclasses.asdict(dataset.info)
+    os.makedirs(path, exist_ok=True)
+    with concurrent.futures.ThreadPoolExecutor(num_shards, thread_name_prefix="shard-writer") as pool:
+        writes = [
+            pool.submit(_write_shard, shard, os.path.join(path, name))
+            for shard, name in zip(shards, names, strict=True)
+        ]
+        for write in writes:
+            write.result()
+    with open(os.path.join(path, datasets.config.DATASET_STATE_JSON_FILENAME), "w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=2, sort_keys=True)
+    with open(os.path.join(path, datasets.config.DATASET_INFO_FILENAME), "w", encoding="utf-8") as handle:
+        # Only the first level sorted, as datasets writes it: a deeper sort would reorder nested features' fields.
+        json.dump({key: info[key] for key in sorted(info)}, handle, indent=2)
+
+
+def _write_shard(shard: Dataset, path: str) -> None:
+    """One shard file, written in datasets' own batches by datasets' own writer."""
+    writer = ArrowWriter(features=shard.features, path=path, embed_local_files=True)
+    try:
+        for table in shard.iter(datasets.config.DEFAULT_MAX_BATCH_SIZE):
+            writer.write_table(table)
+        writer.finalize()
+    finally:
+        writer.close()
+
+
 def coordinated_dataset_transform(
     dataset: Dataset,
     transform: Callable[[], Dataset],
     operation_name: str,
     cache_key_extras: dict,
+    *,
+    write_shards: int = 1,
 ) -> Dataset:
     """COLLECTIVE: run a transform that cannot take a cache file (TRL's ``_prepare_dataset``, whose maps key random
     fingerprints) once per filesystem scope, publishing it for other ranks and later runs. ``transform`` runs on the
-    load rank alone, so it issues no collective."""
+    load rank alone, so it issues no collective. Above 1, ``write_shards`` writes the result as that many files (at
+    most one per row) on as many threads."""
     run_token = broadcast_from_rank0(uuid.uuid4().hex)
     target = os.path.join(
         ensure_cache_dir(), transform_cache_name(operation_name, dataset, cache_key_extras, run_token)
@@ -465,7 +514,12 @@ def coordinated_dataset_transform(
     def prepare_into(tmp_path: str) -> None:
         # Named like the publish's own temp dirs, so its stale-publish reaper collects one a crash left.
         with scratch_dataset_maps(f"{target}.tmp-{uuid.uuid4().hex}"):
-            transform().save_to_disk(tmp_path)
+            transformed = transform()
+            num_shards = min(write_shards, len(transformed))
+            if num_shards > 1:
+                save_to_disk_on_threads(transformed, tmp_path, num_shards)
+            else:
+                transformed.save_to_disk(tmp_path)
 
     def publish_and_load() -> Dataset:
         publish_cached_download(

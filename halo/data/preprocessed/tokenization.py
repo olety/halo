@@ -310,14 +310,14 @@ def _bake_in_one_call(
     split_name: str,
 ) -> Dataset:
     """The batch map's rows, baked by the load rank in one call on the map's worker count of threads and written to
-    the cache, keyed by the input, the tokenizer, the knobs and the bake's code (the encoder left out); every rank then
-    reads that file."""
+    the cache as one file per thread, keyed by the input, the tokenizer, the knobs and the bake's code (the encoder
+    left out); every rank then reads those files."""
     knobs = {"max_length": config.max_length, "text_field": config.text_field, "append_eos": config.append_eos}
     knobs["truncate"] = not config.pack_sequences
     threads = resolve_map_num_proc(config.num_proc)
     bake = functools.partial(bake_text_rows, dataset, tokenizer, encoder, **knobs, threads=threads)
     extras = {**knobs, "tokenizer": tokenizer, "code": function_cache_id(bake_text_rows)}
-    return coordinated_dataset_transform(dataset, bake, f"tokenizing {split_name}", extras)
+    return coordinated_dataset_transform(dataset, bake, f"tokenizing {split_name}", extras, write_shards=threads)
 
 
 def tokenize_dataset(

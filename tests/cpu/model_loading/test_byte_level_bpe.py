@@ -308,8 +308,10 @@ def test_the_text_bake_writes_the_rust_backend_rows_in_one_call_on_each_thread_c
         model_name_or_path="test/model", mode="text", max_length=16, append_eos=True, num_proc=num_proc
     )
     threads = _bakes_in_one_call(monkeypatch)
-    baked = tokenize_dataset(source, tokenizer, config).with_format("arrow")[:]
+    tokenized = tokenize_dataset(source, tokenizer, config)
+    baked = tokenized.with_format("arrow")[:]
     assert threads == [num_proc]
+    assert len(tokenized.cache_files) == num_proc, "the bake writes one file per thread"
     eos = [tokenizer.eos_token_id]
     assert baked["input_ids"].to_pylist() == [
         ids[:15] + eos for ids in encode_texts(tokenizer, [t for t in texts if t])
