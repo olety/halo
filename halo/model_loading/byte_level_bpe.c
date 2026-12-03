@@ -297,7 +297,7 @@ int64_t bpe_encode(bpe_model *m, const uint8_t *data, const int64_t *offsets, in
 
 /* The last batch's span count; with out, also its spans as (start, end) byte pairs. */
 int64_t bpe_spans(const bpe_model *m, int64_t *out) {
-    if (out) memcpy(out, m->spans, sizeof(int64_t) * 2 * (size_t)m->n_spans);
+    if (out && m->n_spans) memcpy(out, m->spans, sizeof(int64_t) * 2 * (size_t)m->n_spans);
     return m->n_spans;
 }
 
