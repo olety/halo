@@ -213,16 +213,12 @@ def test_a_call_with_a_cache_runs_the_layers_own_forward_and_warns_once(caplog):
     assert len(warnings) == 1
 
 
-def test_the_bf16_adapter_mode_casts_each_adapter_at_its_first_call_and_keeps_its_parameters():
-    """The opt-in mode: the step equals PEFT's with its adapters cast to bf16, bit for bit, and every adapter
-    weight is the same Parameter object as before (an optimizer built first still holds it)."""
-    reference, fused = installed_pair(adapter_dtype=torch.bfloat16)
-    adapters = {n: p for n, p in fused.named_parameters() if "lora_A" in n or "lora_B" in n}
-    assert {p.dtype for p in adapters.values()} == {torch.float32}
-    assert pair_findings(reference, fused, rtol=0, atol=0) == []
-    after = {n: p for n, p in fused.named_parameters() if "lora_A" in n or "lora_B" in n}
-    assert all(after[n] is p for n, p in adapters.items())
-    assert {p.dtype for p in after.values()} == {torch.bfloat16}
+def test_the_rows_own_case_is_the_eager_layer_bit_for_bit():
+    """The official row: a bf16 model, its adapters cast to bf16 as Halo's trainer casts them before the first step,
+    the forward under bf16 autocast (the trainer's mixed precision)."""
+    reference, fused = installed_pair(dtype=torch.bfloat16, adapter_dtype=torch.bfloat16)
+    assert {p.dtype for n, p in fused.named_parameters() if "lora_" in n} == {torch.bfloat16}
+    assert pair_findings(reference, fused, rtol=0, atol=0, autocast=torch.bfloat16) == []
 
 
 def test_the_bit_for_bit_check_fails_its_negative_control():
@@ -321,8 +317,17 @@ def bf16_findings(label, reference, fused):
     return []
 
 
-# The row's case: bf16 base, fp32 adapters, bf16 autocast; the LoRA sum takes its bf16 branch.
-findings += bf16_findings("bf16 base under autocast", *installed_pair(dtype=torch.bfloat16))
+# The row's case: bf16 base, bf16 adapters (the trainer's cast), bf16 autocast: each adapter's term is one addmm, and
+# no lora_B module runs, so no [tokens, out] product is held.
+lora_b_calls = []
+linear_forward = torch.nn.Linear.forward
+torch.nn.Linear.forward = lambda self, x: lora_b_calls.append(self) or linear_forward(self, x)
+reference, fused = installed_pair(dtype=torch.bfloat16, adapter_dtype=torch.bfloat16)
+lora_b = {id(m) for n, m in fused.named_modules() if n.endswith("lora_B.default")}
+findings += bf16_findings("bf16 base and adapters under autocast", reference, fused)
+torch.nn.Linear.forward = linear_forward
+if not lora_b or any(id(m) in lora_b for m in lora_b_calls):
+    findings.append(f"lora_B ran as a module {sum(id(m) in lora_b for m in lora_b_calls)} times")
 if not any(m.startswith(census) and "autocast torch.bfloat16" in m for m in messages):
     findings.append(f"census under autocast: {messages[-1:]}")
 # An fp32 base under bf16 autocast: the packed input gradient would mix dtypes outside autocast, so the layers run

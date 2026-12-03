@@ -336,18 +336,16 @@ class SFTScriptArguments(
             "Requires train_on_completions_only=True."
         },
     )
-    fused_lora_block: Literal["off", "auto", "auto_bf16_adapters"] = field(
+    fused_lora_block: Literal["off", "auto"] = field(
         default="auto",
         metadata={
-            "help": "auto: a Muse Glimmer LoRA run with Liger off, on CUDA without CP, TP or PP, runs each text "
-            "decoder layer as the fused LoRA block (install_fused_lora_blocks): the layer's eager norm, QK "
-            "norm and RoPE, output gate, SwiGLU, residual and LoRA sums as Triton kernels, the frozen q, k, v and "
-            "attention gate weights packed for one input-gradient GEMM; the adapters (their dtype, PEFT's fp32 by "
-            "default), their dropout and the checkpointing plan are unchanged. A layer whose adapters it does not "
-            "reproduce (DoRA, a LoRA bias, several active adapters, a trained base weight) keeps its own forward. "
-            "auto_bf16_adapters: the same, with each adapter's weights cast to bf16 at its layer's first call, so its "
-            "input is not cast up and its products run in bf16; it changes the run's numerics. off: the model's own "
-            "layers."
+            "help": "auto: a Muse Glimmer LoRA run with Liger off, on CUDA without CP, TP, PP, DeepSpeed or the "
+            "trainer's FSDP, runs each text decoder layer as the fused LoRA block (install_fused_lora_blocks): the "
+            "layer's eager norms, QK norm and RoPE, output gate, SwiGLU and residual sums as Triton kernels, each "
+            "adapter's term added in its base GEMM's epilogue, the frozen q, k, v and attention gate weights packed "
+            "for one input-gradient GEMM; the adapters, their dropout and the checkpointing plan are unchanged. A "
+            "layer whose adapters it does not reproduce (DoRA, a LoRA bias, several active adapters, a trained base "
+            "weight) keeps its own forward. off: the model's own layers."
         },
     )
 

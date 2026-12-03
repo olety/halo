@@ -1,8 +1,8 @@
 #!/usr/bin/env python
-"""The fused LoRA block's kernels (``halo/kernels/fused_lora_block.py``): each eager form against Glimmer's or PEFT's
+"""The fused LoRA block's kernels (``halo/kernels/fused_lora_block.py``): each eager form against Glimmer's
 own ops bit for bit, the closed-form QK-norm + scale + RoPE backward against fp64 autograd, and every Triton kernel
-under Triton's interpreter in a fresh process: the norm, the QK path and the sigmoid gate against fp64 autograd, the
-LoRA sum's backward against the eager ops bit for bit and its forward within the interpreter's bf16 cast."""
+under Triton's interpreter in a fresh process: the norm, both residual junctions, the QK path and the sigmoid gate
+against fp64 autograd."""
 
 import pytest
 import torch
@@ -12,7 +12,7 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     apply_rotary_pos_emb,
 )
 
-from halo.kernels.fused_lora_block import centered_rms_norm_eager, lora_add_eager, qk_norm_rope_eager, rotate_half
+from halo.kernels.fused_lora_block import centered_rms_norm_eager, qk_norm_rope_eager, rotate_half
 from tests.common.fused_lora_block_reference import (
     qk_norm_rope_backward,
     qk_norm_rope_reference,
@@ -81,30 +81,14 @@ def test_the_eager_norm_is_glimmers_module_bit_for_bit(dtype):
         assert torch.equal(centered_rms_norm_eager(x, module.weight, EPS), module(x))
 
 
-# The row's alpha / r, and rsLoRA's 16 / sqrt(8), whose product with an fp32 term is not exact.
-SCALINGS = (2.0, 16 / 8**0.5)
-
-
-@pytest.mark.parametrize("scaling", SCALINGS)
-@pytest.mark.parametrize("lora_dtype", [torch.float32, torch.bfloat16])
-def test_the_eager_lora_sum_is_pefts_tail(lora_dtype, scaling):
-    """PEFT: ``result = result + lora_B(...) * scaling``, then ``result.to(torch_result_dtype)``."""
-    generator = torch.Generator().manual_seed(4)
-    base = torch.randn(3, 5, 16, generator=generator).to(torch.bfloat16)
-    lora = torch.randn(3, 5, 16, generator=generator).to(lora_dtype)
-    result = base
-    result = result + lora * scaling
-    assert torch.equal(lora_add_eager(base, lora, scaling), result.to(torch.bfloat16))
-
-
 _MARKER = "FUSED_KERNEL_MISMATCHES:"
 _PROBE = """
 import os
 os.environ["TRITON_INTERPRET"] = "1"
 import torch
 from halo.kernels.fused_lora_block import (
-    _CenteredRMSNorm, _LoRAAdd, _NormResidual, _NormResidualNorm, _QKNormRope, _SigmoidGate, centered_rms_norm_eager,
-    lora_add_eager, sigmoid_gate_eager,
+    _CenteredRMSNorm, _NormResidual, _NormResidualNorm, _QKNormRope, _SigmoidGate, centered_rms_norm_eager,
+    sigmoid_gate_eager,
 )
 from tests.common.fused_lora_block_reference import qk_norm_rope_reference
 
@@ -208,28 +192,6 @@ for dtype in (torch.float32, torch.bfloat16):
     for name, g, w in zip(("dattn", "dgate"), got, want_grads):
         check(f"gate {name}", g, w, dtype)
 
-# The LoRA sum against the eager ops bit for bit: a bf16 base with fp32 (PEFT's default) and bf16 adapters, at the row's
-# scaling and at one whose product is not exact (on CUDA a fused multiply-add would differ there; GPU job G1 checks it).
-for lora_dtype, scaling in [(d, s) for d in (torch.float32, torch.bfloat16) for s in (2.0, 16 / 8**0.5)]:
-    generator = torch.Generator().manual_seed(6)
-    base = torch.randn(3, 700, generator=generator).to(torch.bfloat16)
-    lora = torch.randn(3, 700, generator=generator).to(lora_dtype)
-    grad = torch.randn(3, 700, generator=generator).to(torch.bfloat16)
-    pairs = []
-    for fn in (lambda b, l: _LoRAAdd.apply(b, l, scaling), lambda b, l: lora_add_eager(b, l, scaling)):
-        leaves = [base.clone().requires_grad_(True), lora.clone().requires_grad_(True)]
-        out = fn(*leaves)
-        pairs.append((out, *torch.autograd.grad(out, leaves, grad)))
-    # Bit for bit where no bf16 cast rounds; the interpreter casts fp32 to bf16 by truncation (Triton on CUDA rounds to
-    # nearest even), so the forward (the sum, and a bf16 term before it) and a bf16 lora gradient at a scaling that is
-    # not a power of two are held within one bf16 spacing per cast here (the GPU job G1: bit for bit).
-    for name, got, want in zip(("out", "dbase", "dlora"), *pairs):
-        if name == "out":
-            check_bf16_ulps(f"lora sum {lora_dtype} {scaling} out", got, want, base.abs() + lora.abs() * scaling, 2)
-        elif name == "dlora" and lora_dtype == torch.bfloat16 and scaling != 2.0:
-            check_bf16_ulps(f"lora sum {lora_dtype} {scaling} dlora", got, want, want, 1)
-        elif got.dtype != want.dtype or not torch.equal(got, want):
-            findings.append(f"lora sum {lora_dtype} {scaling} {name}: {got.dtype} vs {want.dtype}, not bit for bit")
 print(MARKER + "|".join(findings))
 """
 

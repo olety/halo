@@ -40,16 +40,16 @@ def installed_pair(
 ) -> tuple[nn.Module, nn.Module]:
     """``(reference, fused)``: the same adapted model twice, the block installed on the second before the adapters
     wrap it (as the SFT script installs it) or after; every lora_B drawn non-zero so the adapters change the output.
-    With ``adapter_dtype`` the block casts the fused model's adapters at their first call, and the reference's are
-    cast here. ``dtype`` is the base model's (PEFT keeps the adapters in fp32 over bf16)."""
+    ``dtype`` is the base model's (PEFT keeps the adapters in fp32 over bf16); ``adapter_dtype`` casts both models'
+    adapters as Halo's trainer does before the first step (bf16 in a bf16 run)."""
     reference = adapted(glimmer(layers, dtype))
     model = glimmer(layers, dtype)
     if install_before_adapters:
-        assert install_fused_lora_blocks(model, use_liger_kernel=False, adapter_dtype=adapter_dtype) is None
+        assert install_fused_lora_blocks(model, use_liger_kernel=False) is None
         fused = adapted(model)
     else:
         fused = adapted(model)
-        assert install_fused_lora_blocks(fused, use_liger_kernel=False, adapter_dtype=adapter_dtype) is None
+        assert install_fused_lora_blocks(fused, use_liger_kernel=False) is None
     generator = torch.Generator().manual_seed(2)
     with torch.no_grad():
         for name, parameter in reference.named_parameters():
@@ -61,6 +61,7 @@ def installed_pair(
             fused_parameters[name].copy_(parameter)
             if adapter_dtype is not None and ("lora_A" in name or "lora_B" in name):
                 parameter.data = parameter.data.to(adapter_dtype)
+                fused_parameters[name].data = fused_parameters[name].data.to(adapter_dtype)
     return reference.train(), fused.train()
 
 

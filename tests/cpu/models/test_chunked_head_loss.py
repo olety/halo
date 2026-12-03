@@ -1,15 +1,17 @@
-"""``install_chunked_head_loss``: a labelled training forward scores its loss over the head's logits in row chunks,
-equal to the model's own loss, gradients and token accuracy, and never projects more rows than a chunk; every other
-call is the model's own, and a model outside the audited plain-loss types keeps its forward."""
+"""``install_chunked_head_loss``: a labelled training forward scores its loss over the head's logits of the supervised
+rows in row chunks, equal to the model's own loss, gradients and token accuracy, projects each supervised row once and
+no other, and never more rows than a chunk; every other call is the model's own, and a model outside the audited
+plain-loss types keeps its forward."""
 
 import pytest
 import torch
 from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
 from halo.kernels import logprobs
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, cross_entropy_sum
 from halo.models import chunked_head_loss
 from halo.models.chunked_head_loss import install_chunked_head_loss
+from halo.models.head_transform import resolve_head_transform
 from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MUSE_GLIMMER_FAMILY, tiny_family_model
 
 FAMILIES = {"qwen3": TINY_DENSE_FAMILY, "muse_glimmer": TINY_MUSE_GLIMMER_FAMILY}
@@ -33,25 +35,27 @@ def _batch(model, rows: int = 2, length: int = 24):
     return ids, labels, supervised
 
 
-def _loss_and_grads(model, ids, labels, num_items):
+def _loss_and_grads(model, ids, labels, num_items, loss_weight=1.0):
     model.zero_grad(set_to_none=True)
     extra = {} if num_items is None else {"num_items_in_batch": num_items}
     outputs = model(input_ids=ids, labels=labels, use_cache=False, **extra)
-    outputs.loss.backward()
+    (outputs.loss * loss_weight).backward()
     grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
     return outputs, grads
 
 
+@pytest.mark.parametrize("loss_weight", [1.0, 0.3], ids=["unit-gradient", "rescaled-gradient"])
 @pytest.mark.parametrize("given_count", [True, False], ids=["sum-over-count", "mean"])
 @pytest.mark.parametrize("family", sorted(FAMILIES))
-def test_the_chunked_loss_is_the_models_own_loss_and_gradients(family, given_count, monkeypatch):
-    """Five rows per chunk, so the loss crosses several checkpointed chunks and no head call, forward or recompute,
-    projects more rows than one chunk; the Glimmer composite scales and softcaps its logits, which the chunks apply
-    as its forward does."""
+def test_the_chunked_loss_is_the_models_own_loss_and_gradients(family, given_count, loss_weight, monkeypatch):
+    """Five rows per chunk, so the loss crosses several chunks and no head call projects more rows than one chunk;
+    the head projects each supervised row once, besides the backbone forward's one position per sequence. The Glimmer
+    composite scales and softcaps its logits, which the chunks apply as its forward does. A loss gradient other than
+    one (gradient accumulation's) rescales the gradient taken in the forward."""
     reference, chunked = _model(family), _model(family)
     ids, labels, supervised = _batch(reference)
     num_items = supervised if given_count else None
-    expected, expected_grads = _loss_and_grads(reference, ids, labels, num_items)
+    expected, expected_grads = _loss_and_grads(reference, ids, labels, num_items, loss_weight)
     monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", CHUNK_ROWS * reference.config.get_text_config().vocab_size)
     assert install_chunked_head_loss(chunked, max_micro_batch_rows=None)
     rows = []
@@ -60,8 +64,8 @@ def test_the_chunked_loss_is_the_models_own_loss_and_gradients(family, given_cou
         rows.append(inputs[0].shape[:-1].numel())
 
     chunked.get_output_embeddings().register_forward_hook(count_rows)
-    outputs, grads = _loss_and_grads(chunked, ids, labels, num_items)
-    assert max(rows) <= CHUNK_ROWS and sum(rows) >= ids.numel()
+    outputs, grads = _loss_and_grads(chunked, ids, labels, num_items, loss_weight)
+    assert max(rows) <= CHUNK_ROWS and sum(rows) == supervised + ids.size(0)
     torch.testing.assert_close(outputs.loss, expected.loss, rtol=1e-5, atol=1e-6)
     assert grads and grads.keys() == expected_grads.keys()
     for name, grad in grads.items():
@@ -73,6 +77,30 @@ def test_the_chunked_loss_is_the_models_own_loss_and_gradients(family, given_cou
     # A field, so Accelerate's rebuild from the output's items and torch's pytree rebuild keep it.
     assert type(outputs)(dict(outputs.items())).token_accuracy is outputs.token_accuracy
     assert torch.utils._pytree.tree_map(lambda tensor: tensor, outputs).token_accuracy is outputs.token_accuracy
+
+
+def test_the_rows_case_gradient_taken_in_the_forward_is_autograds_own_bit_for_bit():
+    """The row's case, a bf16 model under bf16 autocast with a unit loss gradient: the loss and the hidden state's
+    gradient taken in the forward with 1 / count equal, to the bit, autograd's through the same rows' loss / count."""
+    model = _model("muse_glimmer").to(torch.bfloat16)
+    head, transform = model.get_output_embeddings(), resolve_head_transform(model)
+    text = model.config.get_text_config()
+    generator = torch.Generator().manual_seed(2)
+    targets = torch.randint(0, text.vocab_size, (12,), generator=generator)
+    targets[::3] = LABEL_IGNORE_INDEX
+    rows = (targets != LABEL_IGNORE_INDEX).nonzero().squeeze(1)
+    hidden = torch.randn(12, text.hidden_size, generator=generator).to(torch.bfloat16)
+    expected_hidden, hidden = hidden.clone().requires_grad_(), hidden.requires_grad_()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        part = expected_hidden.index_select(0, rows)
+        expected = cross_entropy_sum(transform.project(head, part), targets[rows]) / rows.numel()
+        scale = torch.ones(()) / rows.numel()
+        loss_sum, _ = chunked_head_loss._SupervisedHeadLoss.apply(hidden, rows, targets[rows], scale, head, transform)
+        loss = loss_sum / rows.numel()
+    expected.backward()
+    loss.backward()
+    assert torch.equal(loss, expected) and torch.equal(hidden.grad, expected_hidden.grad)
+    assert not hidden.grad[::3].any()
 
 
 def test_a_run_whose_micro_batch_cannot_fill_the_chunk_floor_keeps_its_forward(monkeypatch):

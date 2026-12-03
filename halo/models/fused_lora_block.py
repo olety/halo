@@ -21,7 +21,6 @@ from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.kernels.fused_lora_block import (
     centered_rms_norm,
     kernels_apply,
-    lora_add,
     norm_residual_add,
     norm_residual_add_norm,
     qk_norm_rope,
@@ -57,7 +56,6 @@ _ADAPTERS = "_halo_fused_lora_block_adapters"
 _PACKED = "_halo_fused_lora_block_packed"
 _GLU_COMBINE = "_halo_fused_lora_block_glu_combine"
 _INSTALLED = "_halo_fused_lora_block"
-_ADAPTER_DTYPE = "_halo_fused_lora_block_adapter_dtype"
 _CENSUS = "_halo_fused_lora_block_census"
 
 
@@ -199,7 +197,8 @@ def layer_refusal(name: str, layer: nn.Module) -> str | None:
             return reason
     projections = [_projection(layer, path) for path in ADAPTED_PROJECTIONS + UNADAPTED_PROJECTIONS]
     bypassed = [layer.self_attn, layer.mlp, layer.self_attn.qk_norm, layer.mlp.act_fn, *map(_base_linear, projections)]
-    if any(map(_hooked, [*bypassed, *projections, *(getattr(layer, norm) for norm in NORMS)])):
+    lora_b = [m.lora_B[m.active_adapters[0]] for m in projections if type(m) is LoraLinear]
+    if any(map(_hooked, [*bypassed, *projections, *lora_b, *(getattr(layer, norm) for norm in NORMS)])):
         return f"{name} has a hook or an instance forward on a module the block skips (ZeRO-3, offload, a patch)"
     # By name: this layer imports nothing of torch.distributed. Checked at the first call, after any sharding.
     if any(type(p).__name__ == "DTensor" for p in layer.parameters()):
@@ -283,14 +282,21 @@ class _Census:
 
 def _lora_output(module: LoraLinear, x: torch.Tensor, base: torch.Tensor) -> torch.Tensor:
     """PEFT's ``Linear.forward`` after its base layer, for one plain adapter: ``x`` cast to the adapter's dtype, its
-    dropout module, ``lora_B(lora_A(.))``, then the scaled sum cast back to the base output's dtype."""
+    dropout module and ``lora_A``, then ``base + lora_B(h) * scaling`` in the base output's dtype. Where the kernels
+    apply and ``base``, ``h`` and ``lora_B`` share a dtype, that sum is one ``addmm`` (out of place, so a matmul
+    output the checkpointing plan keeps is never written): one rounding where eager rounds three times, and neither
+    the ``[tokens, out]`` product nor its gradient is ever held; its backward scales the rank-wide gradients."""
     if module.disable_adapters or module.merged:
         return base
     adapter = module.active_adapters[0]
     lora_a, lora_b = module.lora_A[adapter], module.lora_B[adapter]
     if x.dtype != lora_a.weight.dtype and module.cast_input_dtype_enabled:  # PEFT's _cast_input_dtype
         x = x.to(lora_a.weight.dtype)
-    return lora_add(base, lora_b(lora_a(module.lora_dropout[adapter](x))), module.scaling[adapter])
+    h, scaling = lora_a(module.lora_dropout[adapter](x)), module.scaling[adapter]
+    if kernels_apply(base) and base.dtype == h.dtype == lora_b.weight.dtype:
+        rows, rank = base.reshape(-1, base.shape[-1]), h.reshape(-1, h.shape[-1])
+        return torch.addmm(rows, rank, lora_b.weight.t(), alpha=scaling).view(base.shape)
+    return (base + lora_b(h) * scaling).to(base.dtype)
 
 
 def _attention_input_pack(layer: nn.Module, x: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...]] | None:
@@ -339,8 +345,6 @@ def fused_decoder_layer_forward(
         if not refusal:
             # Probed once: the fused SwiGLU where the activation is exactly SiLU, else the layer's act_fn product.
             setattr(layer, _GLU_COMBINE, resolve_fused_glu_mul(layer.mlp.act_fn))
-            if (dtype := getattr(layer, _ADAPTER_DTYPE, None)) is not None:
-                cast_adapters(layer, dtype)
         setattr(layer, _PACKED, not refusal and _attention_input_pack(layer, hidden_states) is not None)
         census.report(layer, refusal, getattr(layer, _PACKED), hidden_states)
     refusal = getattr(layer, _REFUSAL)
@@ -426,32 +430,16 @@ def fused_decoder_layer_forward(
     return norm_residual_add(mlp_out, residual, norm.weight, norm.eps)
 
 
-def cast_adapters(layer: nn.Module, dtype: torch.dtype) -> None:
-    """The layer's active LoRA A and B weights in ``dtype``, in place: the same Parameter objects (an optimizer built
-    before keeps them), their data cast. PEFT keeps them in fp32 over a bf16 model; in bf16 the adapter's input is no
-    longer cast up, and its products run as bf16 GEMMs."""
-    for path in ADAPTED_PROJECTIONS:
-        module = _projection(layer, path)
-        adapter = module.active_adapters[0]
-        for linear in (module.lora_A[adapter], module.lora_B[adapter]):
-            linear.weight.data = linear.weight.data.to(dtype)
-
-
-def install_fused_lora_blocks(
-    model: nn.Module, *, use_liger_kernel: bool, use_fp8: bool = False, adapter_dtype: torch.dtype | None = None
-) -> str | None:
+def install_fused_lora_blocks(model: nn.Module, *, use_liger_kernel: bool, use_fp8: bool = False) -> str | None:
     """Gives every Glimmer text decoder layer of ``model`` the fused block's forward and packs its frozen attention
     input weights, before or after the adapters wrap it. Returns why it installed nothing, or None. Each layer checks
     its adapters at its first call and keeps its own forward if they do not pass (:func:`layer_refusal`); one log line
-    per model then gives the counts of fused, packed and refused layers. With
-    ``adapter_dtype`` (an opt-in mode: bf16 beside the default, the adapters' own dtype), each passing layer casts its
-    adapters at that first call, which comes before the first optimizer step. Idempotent."""
+    per model then gives the counts of fused, packed and refused layers. Idempotent."""
     if reason := model_refusal(model, use_liger_kernel=use_liger_kernel, use_fp8=use_fp8):
         return reason
     layers = _decoder_layers(model)
     census = _Census(len(layers))
     for _, module in layers:
-        setattr(module, _ADAPTER_DTYPE, adapter_dtype)
         setattr(module, _CENSUS, census)
         if getattr(module, _INSTALLED, False):
             continue

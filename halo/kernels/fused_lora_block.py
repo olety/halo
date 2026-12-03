@@ -1,7 +1,7 @@
 """Kernels of the fused LoRA decoder block for Muse Glimmer: Triton passes with fp32 math for the eager chains of
-``MuseGlimmerTextDecoderLayer`` and PEFT's LoRA Linear (the norms and residual junctions, the QK norm and RoPE, the
-output gate, the LoRA sum), each beside the eager form it replaces. They run on CUDA tensors, or on CPU tensors under
-``TRITON_INTERPRET=1``; elsewhere, or under ``HALO_FUSED_LORA_BLOCK_KERNELS=0``, each function runs its eager form."""
+``MuseGlimmerTextDecoderLayer`` (the norms and residual junctions, the QK norm and RoPE, the output gate), each beside
+the eager form it replaces. They run on CUDA tensors, or on CPU tensors under ``TRITON_INTERPRET=1``; elsewhere, or
+under ``HALO_FUSED_LORA_BLOCK_KERNELS=0``, each function runs its eager form."""
 
 from __future__ import annotations
 
@@ -463,71 +463,3 @@ def sigmoid_gate(attn: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     if kernels_apply(attn) and attn.shape == gate.shape:
         return _SigmoidGate.apply(attn, gate)
     return sigmoid_gate_eager(attn, gate)
-
-
-# --- PEFT's LoRA sum -----------------------------------------------------------------------------------------------
-
-
-def lora_add_eager(base: torch.Tensor, lora: torch.Tensor, scaling: float) -> torch.Tensor:
-    """PEFT's ``Linear.forward`` tail: ``result = result + lora_B(...) * scaling``, then ``result.to(result dtype)``."""
-    return (base + lora * scaling).to(base.dtype)
-
-
-@triton.jit(do_not_specialize=["numel"])
-def _lora_add_fwd_kernel(
-    base_ptr, lora_ptr, out_ptr, numel, scaling, LORA_BF16: tl.constexpr, SUM_BF16: tl.constexpr, BLOCK: tl.constexpr
-):
-    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offsets < numel
-    base = tl.load(base_ptr + offsets, mask=mask).to(tl.float32)
-    term = tl.load(lora_ptr + offsets, mask=mask).to(tl.float32) * scaling
-    if LORA_BF16:  # torch rounds ``lora * scaling`` to the lora dtype
-        term = term.to(tl.bfloat16).to(tl.float32)
-    total = base + term
-    if SUM_BF16:
-        total = total.to(tl.bfloat16).to(tl.float32)
-    tl.store(out_ptr + offsets, total, mask=mask)
-
-
-@triton.jit(do_not_specialize=["numel"])
-def _scaled_cast_kernel(src_ptr, out_ptr, numel, scaling, BLOCK: tl.constexpr):
-    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offsets < numel
-    value = tl.load(src_ptr + offsets, mask=mask)
-    tl.store(out_ptr + offsets, value.to(out_ptr.dtype.element_ty).to(tl.float32) * scaling, mask=mask)
-
-
-class _LoRAAdd(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, base, lora, scaling: float):
-        base, lora = base.contiguous(), lora.contiguous()
-        out = torch.empty_like(base)
-        numel = base.numel()
-        grid = (triton.cdiv(numel, _ELEMENTWISE_BLOCK),)
-        sum_dtype = torch.promote_types(base.dtype, lora.dtype)
-        _lora_add_fwd_kernel[grid](
-            base, lora, out, numel, scaling,
-            LORA_BF16=lora.dtype == torch.bfloat16, SUM_BF16=sum_dtype == torch.bfloat16, BLOCK=_ELEMENTWISE_BLOCK,
-            enable_fp_fusion=False,  # eager rounds lora * scaling before the add; a fused multiply-add would not
-        )  # fmt: skip
-        ctx.scaling, ctx.lora_dtype = scaling, lora.dtype
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out):
-        # Eager: the cast's backward and the sum's give the base the gradient unchanged (exact, as it came in the base
-        # dtype) and ``grad.to(lora dtype) * scaling`` to the lora term.
-        grad_out = grad_out.contiguous()
-        dlora = torch.empty(grad_out.shape, device=grad_out.device, dtype=ctx.lora_dtype)
-        numel = grad_out.numel()
-        grid = (triton.cdiv(numel, _ELEMENTWISE_BLOCK),)
-        _scaled_cast_kernel[grid](grad_out, dlora, numel, ctx.scaling, BLOCK=_ELEMENTWISE_BLOCK)
-        return grad_out, dlora, None
-
-
-def lora_add(base: torch.Tensor, lora: torch.Tensor, scaling: float) -> torch.Tensor:
-    """:func:`lora_add_eager` in one pass where the kernels apply (bf16 or fp32 operands of one shape)."""
-    supported = {torch.bfloat16, torch.float32}
-    if kernels_apply(base) and base.shape == lora.shape and {base.dtype, lora.dtype} <= supported:
-        return _LoRAAdd.apply(base, lora, scaling)
-    return lora_add_eager(base, lora, scaling)

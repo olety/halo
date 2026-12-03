@@ -7,6 +7,7 @@ import torch
 from trl import SFTConfig
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
+from halo.callbacks.media_tower_offload import MediaTowerOffloadCallback
 from halo.callbacks.mtp import MtpAcceptanceGate
 from halo.callbacks.token_mix_checkpoint import TokenMixCheckpointCallback
 from halo.config_validation import reject_non_default_args
@@ -81,7 +82,7 @@ from halo.models.chunked_head_loss import install_chunked_head_loss
 from halo.models.fused_lora_block import install_fused_lora_blocks
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
     reject_unsupported_mtp_options,
@@ -477,11 +478,7 @@ def main():
         elif sft_config.deepspeed or sft_config.fsdp:
             refusal = "it runs without DeepSpeed or the trainer's FSDP"
         else:
-            refusal = install_fused_lora_blocks(
-                model,
-                use_liger_kernel=sft_config.use_liger_kernel,
-                adapter_dtype=torch.bfloat16 if args.fused_lora_block == "auto_bf16_adapters" else None,
-            )
+            refusal = install_fused_lora_blocks(model, use_liger_kernel=sft_config.use_liger_kernel)
         if is_global_main_process():
             logger.info(
                 "SFT installs the fused LoRA block on each Muse Glimmer text decoder layer."
@@ -563,6 +560,16 @@ def main():
     )
     if token_run:
         callbacks.append(TokenMixCheckpointCallback(token_mix.fingerprint()))
+    # No text batch reaches a composite's towers. A generation reads model.device, which is their first parameter's.
+    if (
+        not is_vlm
+        and generate_callback is None
+        and torch.cuda.is_available()
+        and not sft_config.use_cpu
+        and get_global_world_size() == 1
+        and not (sft_config.deepspeed or sft_config.fsdp)
+    ):
+        callbacks.append(MediaTowerOffloadCallback(model))
     if args.gates_mtp_acceptance:
         # The baseline: a resume scores the head it restored too, and the gate reads the log's first reading.
         sft_config.eval_on_start = True

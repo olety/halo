@@ -1,6 +1,7 @@
-"""A causal LM's training loss scored over its head's logits in row chunks, so a labelled training forward never holds
-the ``[tokens, vocab]`` logits plane: the forward a no-Liger SFT run on a GPU takes when its micro-batch is large
-(:func:`install_chunked_head_loss`), for the model types whose labelled forward adds nothing to the causal LM loss."""
+"""A causal LM's training loss scored over its frozen head's logits in row chunks of the supervised rows only, so a
+labelled training forward never holds the ``[tokens, vocab]`` logits plane and never projects a prompt row: the forward
+a no-Liger SFT run on a GPU takes when its micro-batch is large (:func:`install_chunked_head_loss`), for the model types
+whose labelled forward adds nothing to the causal LM loss."""
 
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.loss.loss_utils import ForCausalLMLoss
 
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, checkpointed_chunks, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform
 from halo.models.introspection.module_tree import hidden_state_backbone
 
@@ -41,27 +42,43 @@ def _with_token_accuracy(output_type: type) -> type:
 
 
 def _chunk_loss(head: nn.Module, transform: HeadTransform, hidden: torch.Tensor, targets: torch.Tensor):
-    """The chunk's fp32 cross-entropy sum under the model's own head path, and how many of its supervised targets the
-    argmax hits."""
+    """The chunk's fp32 cross-entropy sum under the model's own head path, and how many of its targets (all supervised)
+    the argmax hits."""
     logits = transform.project(head, hidden)
     with torch.no_grad():
-        correct = ((logits.argmax(dim=-1) == targets) & (targets != LABEL_IGNORE_INDEX)).sum()
+        correct = (logits.argmax(dim=-1) == targets).sum()
     return cross_entropy_sum(logits, targets), correct
 
 
-def _chunked_cross_entropy(
-    head: nn.Module, transform: HeadTransform, hidden: torch.Tensor, targets: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Each chunk under a non-reentrant checkpoint, so backward holds no chunk's logits; a single chunk needs none."""
-    fn = functools.partial(_chunk_loss, head, transform)
-    chunk_rows = logit_chunk_rows(head.out_features)
-    if targets.numel() <= chunk_rows:
-        return fn(hidden, targets)
-    total = hidden.new_zeros((), dtype=torch.float32)
-    correct = torch.zeros((), dtype=torch.long, device=hidden.device)
-    for chunk_sum, chunk_correct in checkpointed_chunks(fn, hidden, targets, chunk_rows=chunk_rows):
-        total, correct = total + chunk_sum, correct + chunk_correct
-    return total, correct
+class _SupervisedHeadLoss(torch.autograd.Function):
+    """The supervised rows' fp32 cross-entropy sum and argmax hits, each chunk's gradient to the hidden state taken in
+    the same pass: two head GEMMs per supervised row (logits, then their gradient), where checkpointed chunks over every
+    row took three (logits, their recompute, the gradient). ``scale`` is 1 / the loss's denominator, so the gradient is
+    autograd's own when the loss's gradient is one (backward multiplies by 1.0); any other gradient rescales it."""
+
+    @staticmethod
+    def forward(ctx, hidden, rows, targets, scale, head, transform):
+        chunk_rows, wants_grad = logit_chunk_rows(head.out_features), ctx.needs_input_grad[0]
+        grads = hidden.new_empty(rows.numel(), hidden.size(-1)) if wants_grad else None
+        total = hidden.new_zeros((), dtype=torch.float32)
+        correct = torch.zeros((), dtype=torch.long, device=hidden.device)
+        for start in range(0, rows.numel(), chunk_rows):
+            part = hidden.index_select(0, rows[start : start + chunk_rows]).requires_grad_(wants_grad)
+            with torch.enable_grad():
+                chunk_sum, chunk_correct = _chunk_loss(head, transform, part, targets[start : start + chunk_rows])
+            if wants_grad:
+                grads[start : start + chunk_rows] = torch.autograd.grad(chunk_sum, part, scale)[0]
+            total, correct = total + chunk_sum.detach(), correct + chunk_correct
+        ctx.mark_non_differentiable(correct)
+        ctx.save_for_backward(rows, grads, scale)
+        ctx.hidden_shape = hidden.shape
+        return total, correct
+
+    @staticmethod
+    def backward(ctx, grad_total, _grad_correct):
+        rows, grads, scale = ctx.saved_tensors
+        hidden_grad = grads.new_zeros(ctx.hidden_shape).index_copy_(0, rows, grads * (grad_total / scale))
+        return hidden_grad, None, None, None, None, None
 
 
 def _takes_native_forward(model: nn.Module, args: tuple, labels, kwargs: dict) -> bool:
@@ -84,9 +101,9 @@ def _takes_native_forward(model: nn.Module, args: tuple, labels, kwargs: dict) -
 
 def _chunked_loss_forward(model: nn.Module, forward: Callable, transform: HeadTransform, *args, labels=None, **kwargs):
     """A labelled training forward runs the model's own forward for its backbone with one position of logits, then
-    scores every position's next-token loss as ``ForCausalLMLoss`` does (unsupervised targets ignored; a sum over
-    ``num_items_in_batch`` when given, else the mean) and the token accuracy, reading nothing back to the host. Any
-    other call (:func:`_takes_native_forward`) is the model's own, with its arguments as given."""
+    scores the next-token loss as ``ForCausalLMLoss`` does (a sum over ``num_items_in_batch`` when given, else the
+    mean) and the token accuracy over the supervised positions only, whose count is the one value read back to the
+    host. Any other call (:func:`_takes_native_forward`) is the model's own, with its arguments as given."""
     if _takes_native_forward(model, args, labels, kwargs):
         return forward(*args, **kwargs) if labels is None else forward(*args, labels=labels, **kwargs)
     captured = {}
@@ -101,17 +118,21 @@ def _chunked_loss_forward(model: nn.Module, forward: Callable, transform: HeadTr
         hook.remove()
     hidden = captured["hidden"].reshape(-1, captured["hidden"].size(-1))
     targets = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].reshape(-1).to(hidden.device)
-    loss_sum, correct = _chunked_cross_entropy(model.get_output_embeddings(), transform, hidden, targets)
-    supervised = (targets != LABEL_IGNORE_INDEX).sum()
-    num_items = kwargs.get("num_items_in_batch")
-    if torch.is_tensor(num_items):
-        num_items = num_items.to(loss_sum.device)
+    rows = (targets != LABEL_IGNORE_INDEX).nonzero().squeeze(1)  # the one read back to the host: how many
+    denominator = kwargs.get("num_items_in_batch")
+    if denominator is None:
+        denominator = rows.numel()
+    elif torch.is_tensor(denominator):
+        denominator = denominator.to(hidden.device)
+    scale = torch.ones((), dtype=torch.float32, device=hidden.device) / denominator
+    head = model.get_output_embeddings()
+    loss_sum, correct = _SupervisedHeadLoss.apply(hidden, rows, targets[rows], scale, head, transform)
     return _with_token_accuracy(type(outputs))(
         **{
             **outputs,
-            "loss": loss_sum / (supervised if num_items is None else num_items),
+            "loss": loss_sum / denominator,
             "logits": None,
-            "token_accuracy": correct / supervised.clamp(min=1),
+            "token_accuracy": correct / max(rows.numel(), 1),
         }
     )
 
