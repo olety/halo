@@ -105,7 +105,7 @@ def test_the_text_bake_writes_the_rust_backend_rows_through_the_encoder(
 def _bake_on_rank(rank: int, out: str) -> None:
     source = Dataset.from_dict({"text": _fuzz(2000, seed=3)})
     config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=2)
-    rows = tokenize_dataset(source, load_cached_tokenizer(QWEN3_0_6B), config)["input_ids"]
+    rows = list(tokenize_dataset(source, load_cached_tokenizer(QWEN3_0_6B), config)["input_ids"])
     Path(out, f"rank-{rank}.json").write_text(json.dumps(rows))
 
 
