@@ -1,9 +1,8 @@
 """A C encoder of byte-level BPE tokenizers whose pre-tokenizer is a regex Split it lexes, for the raw-text bake: the
-ids :func:`encode_texts` gives, from ``byte_level_bpe.c`` compiled once per process into a temporary directory removed
-as soon as the library is loaded. It encodes an Arrow string column on threads; a row it cannot prove it reproduces
-(invalid UTF-8, an added token it does not match itself) goes whole through the Rust backend. A tokenizer of Gemma's
-SentencePiece-style shape gets :mod:`gemma_spm_bpe`'s encoder; another keeps the Rust backend (at INFO), as does a
-host where neither C library builds (a warning)."""
+ids :func:`encode_texts` gives, from ``byte_level_bpe.c``, on threads over an Arrow string column; a row it cannot
+prove it reproduces (invalid UTF-8, an added token it does not match itself) goes whole through the Rust backend. A
+tokenizer of Gemma's SentencePiece-style shape gets :mod:`gemma_spm_bpe`'s encoder; another keeps the Rust backend (at
+INFO), as does a host where neither C library builds (a warning)."""
 
 import concurrent.futures
 import contextlib
