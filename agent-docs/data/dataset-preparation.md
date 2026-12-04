@@ -108,13 +108,13 @@ tokenizer keeps the Rust backend alone and logs the reason at INFO; a host where
 it as a warning.
 
 Gemma 4's tokenizer (SentencePiece-style BPE: every space replaced by `▁`, the text kept whole, byte fallback, merges
-applied) encodes in the batch map through a second C encoder (`halo/model_loading/gemma_spm_bpe.py`) with the same ids.
-`gemma_spm_bpe.c` starts building with the host's `cc` on its own thread as soon as `load_tokenizer` has read the head
-of the model's `tokenizer.json`, so the build overlaps the tokenizer's load. Plain added tokens are matched in C before
-the space replacement, as the Rust backend matches them. A row goes whole to `encode_texts` when it holds an added
-token with other flags (or any added token while `split_special_tokens` is on), bytes that are not UTF-8, or a stretch
-longer than the encoder's limit between two points no merge crosses. Where `gemma_spm_bpe.c` does not build, the Rust
-backend encodes alone and a warning names the reason.
+applied) encodes the same way, in one call or per batch, through a second C encoder
+(`halo/model_loading/gemma_spm_bpe.py`) with the same ids. `gemma_spm_bpe.c` starts building with the host's `cc` on its
+own thread as soon as `load_tokenizer` has read the head of the model's `tokenizer.json`, so the build overlaps the
+tokenizer's load. Plain added tokens are matched in C before the space replacement, as the Rust backend matches them. A
+row goes whole to `encode_texts` when it holds an added token with other flags (or any added token while
+`split_special_tokens` is on), bytes that are not UTF-8, or a stretch longer than the encoder's limit between two points
+no merge crosses. Where `gemma_spm_bpe.c` does not build, the Rust backend encodes alone and a warning names the reason.
 
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered
