@@ -585,11 +585,8 @@ def _build_encoder_from(
 ) -> tuple[ByteLevelBpeEncoder | GemmaSpmEncoder | None, str]:
     """The encoder of ``tokenizer`` serialized as ``serialized``, its model read as ``model``, or why none."""
     reason = _gate(model.spec, model) if model else f"{type(tokenizer).__name__} is not a stock fast tokenizer"
-    if reason is not None and model:
-        # The Gemma encoder's gate and tables read the whole serialization parsed.
-        spec = json.loads(serialized)
-        if gemma_spm_unsupported_reason(spec) is None:
-            return build_gemma_spm_encoder(tokenizer, serialized, spec)
+    if reason is not None and model and gemma_spm_unsupported_reason(model.spec, model) is None:
+        return build_gemma_spm_encoder(tokenizer, serialized, model)
     if reason is not None:
         return None, reason
     library = start_byte_level_bpe_compile(_SPLIT_PATTERNS[_split_pattern(model.spec)][1])

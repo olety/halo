@@ -18,14 +18,20 @@ import numpy as np
 import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
+from halo.model_loading.bpe_model_json import (
+    ParsedBpeModel,
+    bpe_model_from_spec,
+    parse_bpe_model,
+    start_bpe_model_json_compile,
+)
 from halo.model_loading.native_build import row_ranges, start_c_library_compile
 from halo.model_loading.tokenizer_backend import encode_text_batches
 
 _SOURCE = Path(__file__).with_suffix(".c")
 _NORMALIZER = {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}
 _BYTE_FALLBACK_NAMES = [f"<0x{byte:02X}>" for byte in range(256)]
-# The vocabulary pieces the C table of ASCII pieces holds: ASCII without the space, and "▁", which stands for it.
-_ASCII_PIECE_CHARACTERS = frozenset(chr(code) for code in range(128) if code != ord(" ")) | {"▁"}
+# The code point of "▁", which stands for the space in the C table of ASCII pieces (ASCII without the space, and "▁").
+_SPACE_PIECE = 0x2581
 _INT32_MAX = (1 << 31) - 1
 # Threads that verify the ASCII pieces' own BPE while the encoder builds.
 _BUILD_THREADS = 16
@@ -71,14 +77,6 @@ class _RangeOutput(ctypes.Structure):
     ]
 
 
-def _merge_ids(model: dict) -> np.ndarray | None:
-    """Each merge's left, right and merged ids, in rank order; None where a merge names a token outside the vocab."""
-    vocab = model["vocab"]
-    pairs = [pair.split(" ", 1) if isinstance(pair, str) else pair for pair in model["merges"]]
-    ids = [vocab.get(name) for left, right in pairs for name in (left, right, left + right)]
-    return None if None in ids else np.array(ids, np.int64).reshape(-1, 3).T.copy()
-
-
 def _adds_ids_without_specials(processor: dict | None) -> bool:
     """Whether the post-processor adds ids even when special tokens are not added."""
     if processor is None or processor["type"] == "ByteLevel":
@@ -99,39 +97,41 @@ def _leaves_text_whole(pre_tokenizer: dict | None) -> bool:
     return split_on_space and pre_tokenizer.get("invert") is False
 
 
-def gemma_spm_unsupported_reason(spec: dict) -> str | None:
-    """Why the C encoder does not take the tokenizer serialized as ``spec`` (its ``to_str()`` parsed), or None. It
-    reads no merge: :func:`build_gemma_spm_encoder` reads them once, for its tables, and refuses a merge naming a token
-    outside the vocabulary there."""
-    model = spec.get("model") or {}
-    if model.get("type") != "BPE":
-        return f"its model is {model.get('type')!r}, not BPE"
-    if model.get("dropout") not in (None, 0.0):
-        return f"its BPE drops merges at random (dropout {model.get('dropout')!r})"
-    if model.get("continuing_subword_prefix") or model.get("end_of_word_suffix"):
+def gemma_spm_unsupported_reason(spec: dict, model: ParsedBpeModel | None = None) -> str | None:
+    """Why the C encoder does not take the tokenizer serialized as ``spec`` (its ``to_str()`` parsed), or None; its
+    model's vocabulary and merges are read from ``model`` (:func:`parse_bpe_model`; from ``spec`` itself where none is
+    given)."""
+    settings = spec.get("model") or {}
+    if settings.get("type") != "BPE":
+        return f"its model is {settings.get('type')!r}, not BPE"
+    if settings.get("dropout") not in (None, 0.0):
+        return f"its BPE drops merges at random (dropout {settings.get('dropout')!r})"
+    if settings.get("continuing_subword_prefix") or settings.get("end_of_word_suffix"):
         return "its BPE sets a continuing-subword prefix or an end-of-word suffix"
     if spec.get("normalizer") != _NORMALIZER:
         return f"its normalizer is {spec.get('normalizer')!r}, not Replace(' ' -> '▁')"
     if not _leaves_text_whole(spec.get("pre_tokenizer")):
         return f"its pre-tokenizer {spec.get('pre_tokenizer')!r} splits the normalized text"
-    if model.get("byte_fallback") is not True:
+    if settings.get("byte_fallback") is not True:
         return "its BPE has no byte fallback"
-    if model.get("ignore_merges", False) is not False:
+    if settings.get("ignore_merges", False) is not False:
         return "its BPE ignores merges for whole-word vocabulary hits"
-    vocab = model.get("vocab") or {}
-    if not vocab:
+    model = bpe_model_from_spec(spec) if model is None else model
+    if not len(model.ids):
         return "its vocabulary is empty"
     added = spec.get("added_tokens") or []
-    if not 0 <= min(vocab.values()) <= max([*vocab.values(), *(token["id"] for token in added)]) <= _INT32_MAX:
+    if not 0 <= model.ids.min() <= max(int(model.ids.max()), *(token["id"] for token in added)) <= _INT32_MAX:
         return "its vocabulary or added tokens hold ids outside int32"
-    if "▁" not in vocab:
+    if model.find("▁") is None:
         return "its vocabulary lacks '▁'"
-    if not all(name in vocab for name in _BYTE_FALLBACK_NAMES):
+    if any(model.find(name) is None for name in _BYTE_FALLBACK_NAMES):
         return "its vocabulary lacks one of the 256 byte tokens <0x00>..<0xFF>"
     if any(token.get("normalized") for token in added):
         return "it has an added token matched after normalization"
     if _adds_ids_without_specials(spec.get("post_processor")):
         return "its post-processor adds ids even without special tokens"
+    if model.merges is None:
+        return "a merge names a token outside the vocabulary"
     return None
 
 
@@ -144,21 +144,23 @@ def _added_tokens(tokenizer: PreTrainedTokenizer) -> list[tuple]:
     )
 
 
-def _encoder_tables(spec: dict, merges: np.ndarray) -> dict:
-    """The C encoder's tables from ``spec``, which :func:`gemma_spm_unsupported_reason` accepted, and its merge ids
-    (:func:`_merge_ids`)."""
-    model, added = spec["model"], spec.get("added_tokens") or []
-    vocab = model["vocab"]
+def _encoder_tables(spec: dict, model: ParsedBpeModel) -> dict:
+    """The C encoder's tables from ``spec`` and its model read as ``model``, which :func:`gemma_spm_unsupported_reason`
+    accepted: each single code point past ASCII a character of the table, each name of two or more code points of
+    ASCII but the space, or "▁", an ASCII piece (its "▁" stands for a space: no normalized text holds one), in the
+    vocabulary's order."""
+    added = spec.get("added_tokens") or []
     contents = [token["content"].encode() for token in added]
-    char_codes, char_ids, pieces, piece_ids = [], [], [], []
-    for key, index in vocab.items():
-        if len(key) == 1 and ord(key) >= 0x80:
-            char_codes.append(ord(key))
-            char_ids.append(index)
-        elif len(key) >= 2 and _ASCII_PIECE_CHARACTERS.issuperset(key):
-            # No normalized text holds an ASCII space, so the piece's "▁" stands for one without ambiguity.
-            pieces.append(key.replace("▁", " ").encode("ascii"))
-            piece_ids.append(index)
+    points, sizes, first = model.code_points, np.diff(model.code_point_offsets), model.code_point_offsets[:-1]
+    piece_points = ((points < 0x80) & (points != ord(" "))) | (points == _SPACE_PIECE)
+    pieces_only = np.zeros(len(sizes), bool)
+    filled = sizes > 0
+    if filled.any():  # an empty name holds no code point, so the reductions cover each filled name's own points
+        pieces_only[filled] = np.logical_and.reduceat(piece_points, first[filled])
+    characters = np.zeros(len(sizes), bool)
+    characters[sizes == 1] = points[first[sizes == 1]] >= 0x80
+    pieces = (sizes >= 2) & pieces_only
+    piece_bytes = points[np.repeat(pieces, sizes)]
     flags = [
         (token.get("special") and 1 or 0)
         | (token.get("normalized") and 2 or 0)
@@ -167,24 +169,31 @@ def _encoder_tables(spec: dict, merges: np.ndarray) -> dict:
         | (token.get("single_word") and 16 or 0)
         for token in added
     ]
-    byte_ids = np.array([vocab[name] for name in _BYTE_FALLBACK_NAMES], np.int32)
+    byte_ids = np.array([model.find(name) for name in _BYTE_FALLBACK_NAMES], np.int32)
+    newline = model.find("\n")
     return {
         "byte_ids": byte_ids,
-        "ascii_ids": np.array([vocab.get(chr(code), -1) for code in range(128)], np.int32),
-        "space_id": int(vocab["▁"]),
-        "newline_id": int(vocab.get("\n", byte_ids[ord("\n")])),
-        "char_codes": np.array(char_codes, np.uint32),
-        "char_ids": np.array(char_ids, np.int32),
-        "merges": merges.astype(np.int32),
+        "ascii_ids": np.array([_or_absent(model.find(chr(code))) for code in range(128)], np.int32),
+        "space_id": int(model.find("▁")),
+        "newline_id": int(byte_ids[ord("\n")] if newline is None else newline),
+        "char_codes": points[first[characters]].astype(np.uint32),
+        "char_ids": model.ids[characters].astype(np.int32),
+        "merges": model.merges.astype(np.int32),
         "added": np.frombuffer(b"".join(contents) + b"\0", np.uint8),
         "added_offsets": np.array([0, *itertools.accumulate(map(len, contents))], np.int32),
         "added_ids": np.array([token["id"] for token in added], np.int32),
         "added_flags": np.array(flags, np.uint8),
-        "pieces": np.frombuffer(b"".join(pieces) + b"\0", np.uint8),
-        "piece_offsets": np.array([0, *itertools.accumulate(map(len, pieces))], np.int64),
-        "piece_ids": np.array(piece_ids, np.int32),
-        "largest_id": max([*vocab.values(), *(token["id"] for token in added)]),
+        "pieces": np.append(
+            np.where(piece_bytes == _SPACE_PIECE, ord(" "), piece_bytes).astype(np.uint8), np.uint8(0)
+        ),
+        "piece_offsets": np.concatenate(([0], np.cumsum(sizes[pieces]))).astype(np.int64),
+        "piece_ids": model.ids[pieces].astype(np.int32),
+        "largest_id": max(int(model.ids.max()), *(token["id"] for token in added)),
     }
+
+
+def _or_absent(found: int | None) -> int:
+    return -1 if found is None else found
 
 
 def _bound(library: ctypes.CDLL) -> ctypes.CDLL:
@@ -200,8 +209,8 @@ def start_gemma_spm_compile() -> concurrent.futures.Future:
 
 
 def start_gemma_spm_compile_for(tokenizer_json: Path) -> bool:
-    """Starts the compile (:func:`start_gemma_spm_compile`) when ``tokenizer_json`` has the normalizer and the
-    pre-tokenizer this encoder takes, read from its first MiB without parsing its vocabulary; returns whether it
+    """Starts the compile (:func:`start_gemma_spm_compile`, and the model reader's) when ``tokenizer_json`` has the
+    normalizer and the pre-tokenizer this encoder takes, read from its first MiB without parsing its vocabulary; returns whether it
     started. An unreadable file, or one whose fields are not in that head, starts nothing."""
     try:
         with open(tokenizer_json, "rb") as handle:
@@ -220,7 +229,12 @@ def start_gemma_spm_compile_for(tokenizer_json: Path) -> bool:
     if fields["normalizer"] != _NORMALIZER or not _leaves_text_whole(fields["pre_tokenizer"]):
         return False
     start_gemma_spm_compile()
+    start_bpe_model_json_compile()
     return True
+
+
+def _build_threads() -> int:
+    return min(_BUILD_THREADS, len(os.sched_getaffinity(0)))
 
 
 def _address(array: np.ndarray) -> int:
@@ -258,7 +272,7 @@ class GemmaSpmEncoder:
             model,
             *(_address(array) for array in pieces),
             len(tables["piece_ids"]),
-            min(_BUILD_THREADS, len(os.sched_getaffinity(0))),
+            _build_threads(),
         )
         if built < 0:
             raise MemoryError(f"gemma_model_build_ascii_vocab could not build its piece table (status {built})")
@@ -383,19 +397,16 @@ class GemmaSpmEncoder:
 
 
 def build_gemma_spm_encoder(
-    tokenizer: PreTrainedTokenizer, serialized: str, spec: dict
+    tokenizer: PreTrainedTokenizer, serialized: str, model: ParsedBpeModel
 ) -> tuple[GemmaSpmEncoder | None, str]:
-    """The C encoder of ``tokenizer``, serialized as ``serialized`` and parsed as ``spec``, or None and why not: the
-    shape :func:`gemma_spm_unsupported_reason` names, a merge naming a token outside the vocabulary, or a host where
-    gemma_spm_bpe.c does not build. Every merge is read once, here."""
-    reason = gemma_spm_unsupported_reason(spec)
+    """The C encoder of ``tokenizer``, serialized as ``serialized`` and its model read as ``model``
+    (:func:`parse_bpe_model`), or None and why not: the shape :func:`gemma_spm_unsupported_reason` names, or a host
+    where gemma_spm_bpe.c does not build."""
+    reason = gemma_spm_unsupported_reason(model.spec, model)
     if reason is not None:
         return None, reason
     compiled = start_gemma_spm_compile()
-    merges = _merge_ids(spec["model"])
-    if merges is None:
-        return None, "a merge names a token outside the vocabulary"
-    tables, identity = _encoder_tables(spec, merges), hashlib.md5(serialized.encode()).hexdigest()
+    tables, identity = _encoder_tables(model.spec, model), hashlib.md5(serialized.encode()).hexdigest()
     try:
         return GemmaSpmEncoder(tokenizer, tables, _bound(compiled.result()), identity), ""
     except (OSError, AttributeError, subprocess.CalledProcessError) as exc:
@@ -406,7 +417,7 @@ def build_gemma_spm_encoder(
 def rebuild_gemma_spm_encoder(tokenizer: PreTrainedTokenizer) -> GemmaSpmEncoder:
     """The C encoder of ``tokenizer`` as it serializes now; raises where it no longer takes one."""
     serialized = tokenizer.backend_tokenizer.to_str()
-    encoder, reason = build_gemma_spm_encoder(tokenizer, serialized, json.loads(serialized))
+    encoder, reason = build_gemma_spm_encoder(tokenizer, serialized, parse_bpe_model(serialized, _build_threads()))
     if encoder is None:
         raise RuntimeError(f"the Gemma C encoder cannot be rebuilt for this tokenizer: {reason}")
     return encoder

@@ -17,6 +17,7 @@ import pyarrow as pa
 import pytest
 
 from halo.model_loading import gemma_spm_bpe
+from halo.model_loading.bpe_model_json import bpe_model_from_spec, parse_bpe_model
 from halo.model_loading.gemma_spm_bpe import build_gemma_spm_encoder, gemma_spm_unsupported_reason
 from halo.model_loading.tokenizer_backend import encode_texts
 from tests.common.models import GEMMA4_26B_A4B
@@ -36,8 +37,13 @@ def spec(tokenizer):
 
 
 @pytest.fixture(scope="module")
-def encoder(tokenizer, spec):
-    built, reason = build_gemma_spm_encoder(tokenizer, tokenizer.backend_tokenizer.to_str(), spec)
+def model(tokenizer):
+    return parse_bpe_model(tokenizer.backend_tokenizer.to_str(), 4)
+
+
+@pytest.fixture(scope="module")
+def encoder(tokenizer, model):
+    built, reason = build_gemma_spm_encoder(tokenizer, tokenizer.backend_tokenizer.to_str(), model)
     assert built is not None, reason
     return built
 
@@ -130,6 +136,10 @@ _SPEC_CHANGES = {
     "no byte token": (lambda spec: spec["model"]["vocab"].pop("<0x41>"), "byte tokens"),
     "normalized added": (lambda spec: spec["added_tokens"][0].update(normalized=True), "after normalization"),
     "wide id": (lambda spec: spec["added_tokens"][0].update(id=2**31), "int32"),
+    "unknown merge": (
+        lambda spec: spec["model"]["merges"].__setitem__(7, ["<not a token>", "x"]),
+        "outside the vocab",
+    ),
 }
 
 
@@ -141,12 +151,30 @@ def test_a_tokenizer_out_of_the_encoders_shape_is_refused(spec, change, reason):
     assert reason in gemma_spm_unsupported_reason(changed)
 
 
-def test_a_merge_naming_a_token_outside_the_vocabulary_is_refused_by_the_build(tokenizer, spec):
-    changed = copy.deepcopy(spec)
-    changed["model"]["merges"][7] = ["<not a token>", "x"]
-    assert gemma_spm_unsupported_reason(changed) is None
-    built, reason = build_gemma_spm_encoder(tokenizer, json.dumps(changed), changed)
-    assert built is None and reason == "a merge names a token outside the vocabulary"
+def _vocabulary_tables(vocab: dict) -> dict:
+    """The character and ASCII-piece tables as a loop over the vocabulary dict builds them."""
+    tables = {"char_codes": [], "char_ids": [], "pieces": [], "piece_ids": []}
+    allowed = {chr(code) for code in range(128) if code != ord(" ")} | {"▁"}
+    for name, index in vocab.items():
+        if len(name) == 1 and ord(name) >= 0x80:
+            tables["char_codes"].append(ord(name))
+            tables["char_ids"].append(index)
+        elif len(name) >= 2 and allowed.issuperset(name):
+            tables["pieces"].append(name.replace("▁", " ").encode("ascii"))
+            tables["piece_ids"].append(index)
+    return tables
+
+
+def test_the_tables_from_the_c_reader_equal_those_a_loop_over_the_vocabulary_builds(spec, model):
+    assert gemma_spm_unsupported_reason(model.spec, model) is None
+    tables, from_dicts = gemma_spm_bpe._encoder_tables(model.spec, model), bpe_model_from_spec(spec)
+    for key, value in gemma_spm_bpe._encoder_tables(spec, from_dicts).items():
+        assert np.array_equal(tables[key], value), key
+    want = _vocabulary_tables(spec["model"]["vocab"])
+    assert tables["char_codes"].tolist() == want["char_codes"] and tables["char_ids"].tolist() == want["char_ids"]
+    assert tables["piece_ids"].tolist() == want["piece_ids"]
+    assert tables["pieces"].tobytes() == b"".join(want["pieces"]) + b"\0"
+    assert np.diff(tables["piece_offsets"]).tolist() == list(map(len, want["pieces"]))
 
 
 def test_an_unpickled_encoder_is_rebuilt_and_encodes_alike(tokenizer, encoder):
@@ -156,25 +184,27 @@ def test_an_unpickled_encoder_is_rebuilt_and_encodes_alike(tokenizer, encoder):
     assert again.identity == encoder.identity and again.largest_id == encoder.largest_id
 
 
-def test_an_encoder_refuses_a_tokenizer_whose_added_tokens_changed(spec):
+def test_an_encoder_refuses_a_tokenizer_whose_added_tokens_changed():
     changed = load_cached_tokenizer(GEMMA4_26B_A4B)
-    built, _ = build_gemma_spm_encoder(changed, changed.backend_tokenizer.to_str(), spec)
+    serialized = changed.backend_tokenizer.to_str()
+    built, _ = build_gemma_spm_encoder(changed, serialized, parse_bpe_model(serialized, 4))
     changed.add_tokens(["<an added token>"])
     with pytest.raises(RuntimeError, match="added tokens changed"):
         built.encode_column(pa.array(["x"]), [], None, 1)
 
 
-def test_a_host_where_the_encoder_does_not_build_gets_none_and_the_reason(tokenizer, spec, tmp_path, monkeypatch):
+def test_a_host_where_the_encoder_does_not_build_gets_none_and_the_reason(tokenizer, model, tmp_path, monkeypatch):
     broken = tmp_path / "gemma_spm_bpe.c"
     broken.write_text("int broken( {\n")
     monkeypatch.setattr(gemma_spm_bpe, "_SOURCE", broken)
-    built, reason = build_gemma_spm_encoder(tokenizer, tokenizer.backend_tokenizer.to_str(), spec)
+    built, reason = build_gemma_spm_encoder(tokenizer, tokenizer.backend_tokenizer.to_str(), model)
     assert built is None and reason.startswith("gemma_spm_bpe.c did not build")
 
 
 def test_the_compile_starts_early_only_for_a_tokenizer_file_of_the_encoders_shape(tokenizer, tmp_path, monkeypatch):
     started = []
     monkeypatch.setattr(gemma_spm_bpe, "start_gemma_spm_compile", lambda: started.append(True))
+    monkeypatch.setattr(gemma_spm_bpe, "start_bpe_model_json_compile", lambda: None)
     gemma = tmp_path / "gemma.json"
     tokenizer.backend_tokenizer.save(str(gemma))
     assert gemma_spm_bpe.start_gemma_spm_compile_for(gemma) and started == [True]
