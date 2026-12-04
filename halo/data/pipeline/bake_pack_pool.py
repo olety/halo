@@ -19,6 +19,7 @@ from collections.abc import Iterator
 
 import pyarrow as pa
 from datasets import Dataset, DatasetInfo, Features, concatenate_datasets
+from datasets.table import ConcatenationTable, MemoryMappedTable
 from datasets.utils.py_utils import asdict
 
 from halo.data.pipeline.coordinated_map import (
@@ -41,6 +42,40 @@ logger = logging.getLogger(__name__)
 _GROUPS_PER_WORKER = 1
 # A pickled split this large holds its rows, not its cache files' paths: it packs with coordinated_pack.
 _LARGEST_REQUEST_BYTES = 64 << 20
+# The replays that leave a cache file's rows as they are, but for the columns kept: a worker reads the file and keeps
+# the same columns.
+_COLUMN_REPLAYS = frozenset({"replace_schema_metadata", "drop", "remove_column", "select"})
+
+
+def _cache_file_rows(documents: Dataset) -> list[tuple[str, int]] | None:
+    """Each file that holds ``documents``, in row order, with its row count, where the split is those files read whole
+    and cut at most to some of their columns; None for an indices mapping, rows held in memory, or a file sliced or
+    cast."""
+    if documents._indices is not None:
+        return None
+    table = documents.data
+    rows = table.blocks if isinstance(table, ConcatenationTable) else [[table]]
+    files = []
+    for row in rows:
+        if len(row) != 1 or not isinstance(row[0], MemoryMappedTable):
+            return None
+        if any(name not in _COLUMN_REPLAYS for name, _, _ in row[0].replays):
+            return None
+        files.append((row[0].path, row[0].num_rows))
+    return files if files and sum(count for _, count in files) == len(documents) else None
+
+
+def _rows_between(files: list[tuple[str, int]], columns: list[str], first: int, stop: int) -> pa.Table:
+    """Rows ``first`` to ``stop`` of the split ``files`` hold, in ``columns``: only the files the range touches, each
+    memory-mapped as datasets maps a cache file, so no row is copied."""
+    parts, offset = [], 0
+    for path, count in files:
+        if offset < stop and offset + count > first:
+            table = pa.ipc.open_stream(pa.memory_map(path)).read_all().select(columns)
+            start = max(first - offset, 0)
+            parts.append(table.slice(start, min(stop, offset + count) - offset - start))
+        offset += count
+    return pa.concat_tables(parts)
 
 
 class _BakePackPool:
@@ -59,9 +94,13 @@ class _BakePackPool:
     def pack(self, documents: Dataset, seq_length: int, strategy: str, stem: str) -> list[tuple[str, int]]:
         """Each group file written for ``documents``, in row order, with its packed row count. On any failure no
         group file of this request is left behind."""
-        payload = pickle.dumps(documents, protocol=pickle.HIGHEST_PROTOCOL)
-        if len(payload) > _LARGEST_REQUEST_BYTES:
-            raise ValueError(f"the split pickles to {len(payload):,} bytes: its rows are held in memory")
+        files = _cache_file_rows(documents)
+        if files is not None:
+            payload = pickle.dumps(("files", files, documents.column_names, len(documents)))
+        else:
+            payload = pickle.dumps(("dataset", documents), protocol=pickle.HIGHEST_PROTOCOL)
+            if len(payload) > _LARGEST_REQUEST_BYTES:
+                raise ValueError(f"the split pickles to {len(payload):,} bytes: its rows are held in memory")
         starts = list(range(0, len(documents), _PACK_BATCH_ROWS))
         groups = min(len(starts), self.workers * _GROUPS_PER_WORKER)
         bounds = [len(starts) * index // groups for index in range(groups + 1)]
@@ -153,12 +192,22 @@ _worker_documents: tuple[bytes, Dataset] | None = None
 
 
 def _pack_group(task: tuple) -> tuple[str, int]:
-    """In a worker: the packed rows of one group of batches written to its file (a partial name, then renamed)."""
+    """In a worker: the packed rows of one group of batches written to its file (a partial name, then renamed). A split
+    held whole by cache files is read from the files its group touches; any other split is unpickled whole."""
     global _worker_documents
     payload, seq_length, strategy, starts, path = task
-    if _worker_documents is None or _worker_documents[0] != payload:
-        _worker_documents = (payload, pickle.loads(payload).with_format("arrow"))
-    table = _pack_batches(pa.table({"batch_start": starts}), _worker_documents[1], seq_length, strategy)
+    if _worker_documents is not None and _worker_documents[0] == payload:
+        rows, batch_starts = _worker_documents[1], pa.table({"batch_start": starts})
+    else:
+        request = pickle.loads(payload)
+        if request[0] == "dataset":
+            _worker_documents = (payload, request[1].with_format("arrow"))
+            rows, batch_starts = _worker_documents[1], pa.table({"batch_start": starts})
+        else:
+            _, files, columns, total = request
+            rows = _rows_between(files, columns, starts[0], min(starts[-1] + _PACK_BATCH_ROWS, total))
+            batch_starts = pa.table({"batch_start": [start - starts[0] for start in starts]})
+    table = _pack_batches(batch_starts, rows, seq_length, strategy)
     # The schema metadata datasets' ArrowWriter writes, so the file reads back with the same features.
     info = asdict(DatasetInfo(features=Features.from_arrow_schema(table.schema)))
     table = table.replace_schema_metadata({"huggingface": json.dumps({"info": {"features": info["features"]}})})

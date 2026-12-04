@@ -24,11 +24,12 @@ from tests.common.repo import REPO_ROOT
 _SEQ_LENGTH = 64
 
 
-def _documents(path, count: int, seed: int = 0) -> Dataset:
+def _documents(path, count: int, seed: int = 0, shards: int = 1) -> Dataset:
     rng = np.random.default_rng(seed)
     lengths = np.where(rng.random(count) < 0.1, rng.integers(64, 200, count), rng.integers(0, 40, count))
     ids = [rng.integers(1, 1000, n).tolist() for n in lengths]
-    Dataset.from_dict({"input_ids": ids, "attention_mask": [[1] * len(row) for row in ids]}).save_to_disk(str(path))
+    rows = Dataset.from_dict({"input_ids": ids, "attention_mask": [[1] * len(row) for row in ids]})
+    rows.save_to_disk(str(path), num_shards=shards)
     return Dataset.load_from_disk(str(path))
 
 
@@ -56,6 +57,35 @@ def test_the_pool_packs_the_rows_coordinated_pack_packs_in_its_order(pool, tmp_p
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache-map"))
     mapped = coordinated_pack(documents, _SEQ_LENGTH, strategy, "train", 2)
     assert _packed(pooled) == _packed(mapped)
+
+
+@pytest.mark.parametrize("held", ["three files", "an indices mapping"])
+def test_the_pool_packs_a_split_in_several_files_or_behind_an_indices_mapping_as_the_map_does(
+    pool, tmp_path, monkeypatch, held
+):
+    """Three files: each worker reads only the files its group touches, across their boundaries. An indices mapping:
+    the workers unpickle the split whole. The rows, features and format equal coordinated_pack's either way."""
+    documents = _documents(tmp_path / "documents", 9_100, seed=7, shards=3)
+    if held == "an indices mapping":
+        documents = documents.select(range(len(documents) - 1, -1, -1))
+    assert (bake_pack_pool._cache_file_rows(documents) is None) == (held == "an indices mapping")
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache-pool"))
+    pooled = pack_split(documents, _SEQ_LENGTH, "bfd", "train", 2)
+    assert all("-pool-" in entry["filename"] for entry in pooled.cache_files), "the pool did not pack"
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache-map"))
+    assert _packed(pooled) == _packed(coordinated_pack(documents, _SEQ_LENGTH, "bfd", "train", 2))
+
+
+def test_only_a_split_its_files_hold_whole_is_read_from_its_files(tmp_path):
+    """The files in row order with their row counts, for a split read from them whole or cut to some columns; none for
+    rows held in memory, an indices mapping or a file read in part."""
+    documents = _documents(tmp_path / "documents", 3_000, shards=3)
+    files = bake_pack_pool._cache_file_rows(documents.remove_columns("attention_mask"))
+    assert [count for _, count in files] == [1_000, 1_000, 1_000]
+    assert [path for path, _ in files] == [entry["filename"] for entry in documents.cache_files]
+    assert bake_pack_pool._cache_file_rows(Dataset.from_dict({"input_ids": [[1, 2]]})) is None
+    assert bake_pack_pool._cache_file_rows(documents.select([2, 1, 0])) is None
+    assert bake_pack_pool._cache_file_rows(documents.select(range(10))) is None
 
 
 _FRESH_PROCESS = textwrap.dedent(
