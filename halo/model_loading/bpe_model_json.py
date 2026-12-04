@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from halo.env import BPE_MODEL_JSON, fast_path_on
+from halo.env import BPE_MODEL_JSON, NATIVE_COMPILE_UNITS, fast_path_on
 from halo.model_loading.native_build import start_c_library_compile
 
 _SOURCE = Path(__file__).with_suffix(".c")
@@ -71,9 +71,11 @@ class ParsedBpeModel:
 
 
 def start_bpe_model_json_compile() -> concurrent.futures.Future:
-    """Starts compiling the JSON reader on a thread, once per process (:func:`start_c_library_compile`); the future holds
-    the loaded library, or the compile's OSError or CalledProcessError."""
-    return start_c_library_compile("bpe_model_json", [_SOURCE], ("-O2", "-pipe"))
+    """Starts compiling the JSON reader on a thread, once per process (:func:`start_c_library_compile`), at -O1 where
+    ``HALO_NATIVE_COMPILE_UNITS`` is on (the encoder waits for this compile), else at -O2; the future holds the loaded
+    library, or the compile's OSError or CalledProcessError."""
+    level = "-O1" if fast_path_on(NATIVE_COMPILE_UNITS) else "-O2"
+    return start_c_library_compile("bpe_model_json", [_SOURCE], (level, "-pipe"))
 
 
 def parse_bpe_model(serialized: str, threads: int) -> ParsedBpeModel:

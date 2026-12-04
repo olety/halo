@@ -3,6 +3,7 @@ its method gives way to the path it replaced; a bake with every switch off gives
 
 import gc
 import logging
+import subprocess
 
 import numpy as np
 import pyarrow as pa
@@ -127,13 +128,29 @@ def test_lazy_tokenizer_off_loads_the_stock_tokenizer(tmp_path, monkeypatch):
         gc.unfreeze()
 
 
-def test_native_compile_units_off_compiles_the_encoder_as_one_unit(monkeypatch):
-    started = []
+def _compile_plan(monkeypatch) -> tuple[bool, str, str]:
+    """Whether the encoder compiles in units, and the levels the JSON reader and the parquet decoder compile at."""
+    started, commands = [], []
+
+    def refused(command, **kwargs):
+        commands.append(command)
+        raise subprocess.CalledProcessError(1, command)
+
     monkeypatch.setattr(byte_level_bpe, "start_c_library_compile", lambda *args: started.append(args))
+    monkeypatch.setattr(bpe_model_json, "start_c_library_compile", lambda *args: started.append(args))
+    monkeypatch.setattr(parquet_strings.subprocess, "run", refused)
+    monkeypatch.setattr(parquet_strings, "_build", None)
     byte_level_bpe.start_byte_level_bpe_compile("qwen2")
+    bpe_model_json.start_bpe_model_json_compile()
+    parquet_strings.start_parquet_strings_build()
+    assert parquet_strings._build.result() is None
+    return bool(started[0][3]), started[1][2][0], commands[0][1]
+
+
+def test_native_compile_units_off_compiles_one_unit_and_the_reader_and_decoder_at_o2(monkeypatch):
+    assert _compile_plan(monkeypatch) == (True, "-O1", "-O1")
     _off(monkeypatch, env.NATIVE_COMPILE_UNITS)
-    byte_level_bpe.start_byte_level_bpe_compile("qwen2")
-    assert [bool(args[3]) for args in started] == [True, False]
+    assert _compile_plan(monkeypatch) == (False, "-O2", "-O2")
 
 
 def test_encoder_prebuild_off_starts_no_build_thread(monkeypatch):

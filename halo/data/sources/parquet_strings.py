@@ -17,7 +17,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from halo.env import PARQUET_C_DECODER, fast_path_on
+from halo.env import NATIVE_COMPILE_UNITS, PARQUET_C_DECODER, fast_path_on
 
 logger = logging.getLogger(__name__)
 
@@ -84,13 +84,15 @@ def _run_build(build: concurrent.futures.Future) -> None:
 
 
 def _compiled_library() -> ctypes.CDLL:
-    """``parquet_strings.c`` built with the host's C compiler and loaded; raises OSError or CalledProcessError."""
+    """``parquet_strings.c`` built with the host's C compiler and loaded, at -O1 where ``HALO_NATIVE_COMPILE_UNITS`` is on
+    (the read waits for this compile), else at -O2; raises OSError or CalledProcessError."""
     compiler = shutil.which("cc") or shutil.which("gcc")
     if compiler is None:
         raise OSError("no C compiler (cc or gcc) on PATH")
     with tempfile.TemporaryDirectory(prefix="halo-parquet-strings-") as directory:
         target = str(Path(directory) / "parquet_strings.so")
-        command = [compiler, "-O2", "-pipe", "-shared", "-fPIC", "-std=c11", "-pthread", "-o", target, str(_SOURCE)]
+        level = "-O1" if fast_path_on(NATIVE_COMPILE_UNITS) else "-O2"
+        command = [compiler, level, "-pipe", "-shared", "-fPIC", "-std=c11", "-pthread", "-o", target, str(_SOURCE)]
         subprocess.run(command, check=True, capture_output=True, text=True)
         library = ctypes.CDLL(target)
     for name, (result, arguments) in _SIGNATURES.items():

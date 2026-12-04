@@ -620,10 +620,11 @@ def _build_encoder_from(
     serialized: str | None,
     model: ParsedBpeModel | None,
     *,
-    raw_bytes: bytes | None = None,
+    identity: str | None = None,
 ) -> tuple[ByteLevelBpeEncoder | GemmaSpmEncoder | None, str]:
-    """The encoder of ``tokenizer`` serialized as ``serialized`` (or raw UTF-8 ``raw_bytes``), its model read as
-    ``model``, or why none."""
+    """The encoder of ``tokenizer`` serialized as ``serialized``, its model read as ``model``, or why none; its identity
+    is ``identity`` where given (the SHA-256 of a lazy tokenizer's ``tokenizer.json``), else the MD5 of
+    ``serialized``."""
     reason = _gate(model.spec, model) if model else f"{type(tokenizer).__name__} is not a stock fast tokenizer"
     if (
         reason is not None
@@ -639,8 +640,8 @@ def _build_encoder_from(
     if reason is not None:
         return None, reason
     library = start_byte_level_bpe_compile(_SPLIT_PATTERNS[_split_pattern(model.spec)][1])
-    digest_bytes = raw_bytes if raw_bytes is not None else serialized.encode()
-    tables, identity = _encoder_tables(model.spec, model), hashlib.md5(digest_bytes).hexdigest()
+    tables = _encoder_tables(model.spec, model)
+    identity = identity if identity is not None else hashlib.md5(serialized.encode()).hexdigest()
     try:
         return ByteLevelBpeEncoder(tokenizer, tables, _bound(library.result()), identity), ""
     except (OSError, AttributeError, subprocess.CalledProcessError) as exc:
@@ -686,9 +687,10 @@ class _Prebuild:
             raw = self.raw_bytes
             try:
                 with cyclic_gc_paused(), contextlib.suppress(Exception):
-                    self.tokenizer.halo_lazy_set_file_sha256(hashlib.sha256(raw).hexdigest())
+                    digest = hashlib.sha256(raw).hexdigest()
+                    self.tokenizer.halo_lazy_set_file_sha256(digest)
                     model = parse_bpe_model_bytes(raw, available_cpu_count())
-                    self.built = _build_encoder_from(self.tokenizer, None, model, raw_bytes=raw)
+                    self.built = _build_encoder_from(self.tokenizer, None, model, identity=digest)
             finally:
                 self.raw_bytes = None
                 with contextlib.suppress(Exception):
@@ -774,7 +776,8 @@ def resolve_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> ByteLevelB
             raw_bytes = tokenizer.halo_lazy_raw_json_bytes()
             with cyclic_gc_paused():
                 model = parse_bpe_model_bytes(raw_bytes, available_cpu_count())
-                encoder, reason = _build_encoder_from(tokenizer, None, model, raw_bytes=raw_bytes)
+                digest = hashlib.sha256(raw_bytes).hexdigest()
+                encoder, reason = _build_encoder_from(tokenizer, None, model, identity=digest)
             tokenizer.halo_lazy_release_raw_json_bytes()
     else:
         serialized = _serialized(tokenizer)
