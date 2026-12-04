@@ -7,6 +7,7 @@ follow the fused LoRA block's switch (``HALO_FUSED_LORA_BLOCK_KERNELS``) and run
 from __future__ import annotations
 
 import os
+import weakref
 from dataclasses import dataclass, field
 
 import torch
@@ -434,8 +435,35 @@ def input_gradient_codes(weight: FrozenFP8Weight, rows: int) -> torch.Tensor:
         kept = weight.kept_transpose[0]
         return (kept if kept is not None else fp8_transpose(weight.qdata)).t()
     transposed = fp8_transpose(weight.qdata)
-    weight.kept_transpose.append(transposed if rows <= _TRANSPOSE_CACHE_TOKENS else None)
+    keep = rows <= _TRANSPOSE_CACHE_TOKENS
+    weight.kept_transpose.append(transposed if keep else None)
+    if keep:
+        _WEIGHTS_KEEPING_TRANSPOSES.append(weakref.ref(weight))
     return transposed.t()
+
+
+# The weights that keep transposed codes, so the checkpointing plan can price them at the step it measures and release
+# them where they would change its plan.
+_WEIGHTS_KEEPING_TRANSPOSES: list[weakref.ref[FrozenFP8Weight]] = []
+
+
+def _weights_keeping_transposes() -> list[FrozenFP8Weight]:
+    return [weight for ref in _WEIGHTS_KEEPING_TRANSPOSES if (weight := ref()) is not None]
+
+
+def kept_transpose_bytes() -> int:
+    """The bytes of transposed codes this process's weights keep (:func:`input_gradient_codes`): resident memory from
+    the first step's backward on."""
+    return sum(t.nbytes for w in _weights_keeping_transposes() if (t := w.kept_transpose[0]) is not None)
+
+
+def release_kept_transposes() -> int:
+    """Drop every kept copy, so every later backward transposes again (the same bytes); the bytes released."""
+    released = kept_transpose_bytes()
+    for weight in _weights_keeping_transposes():
+        weight.kept_transpose[0] = None
+    _WEIGHTS_KEEPING_TRANSPOSES.clear()
+    return released
 
 
 # --- the GEMM and its autograd -------------------------------------------------------------------------------------

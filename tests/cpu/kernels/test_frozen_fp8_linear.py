@@ -236,6 +236,34 @@ def test_a_run_of_few_enough_tokens_keeps_each_weights_transposed_codes(monkeypa
     assert all(torch.equal(g, grads[0]) for g in grads)
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_the_kept_transposes_are_priced_and_released_for_the_checkpointing_plan(monkeypatch, packed):
+    """The kept codes count as the weight's codes' bytes (one copy for a packed weight, none for its slices); released,
+    they count zero, the weight transposes at every later backward, and the input gradients stay the same bytes."""
+    monkeypatch.setattr(fp8, "_TRANSPOSE_CACHE_TOKENS", 14)
+    monkeypatch.setattr(fp8, "_WEIGHTS_KEEPING_TRANSPOSES", [])
+    transposes = _spied(monkeypatch, "fp8_transpose")
+    torch.manual_seed(9)
+    widths = (256, 128, 128, 256)
+    weight = quantize_weight_128x128(torch.cat([torch.randn(w, 256) * 0.05 for w in widths]))
+    slices = tuple(weight.slice_rows(s, w) for s, w in zip((0, 256, 384, 512), widths, strict=True))
+    x = torch.randn(2, 7, 256)
+    assert fp8.kept_transpose_bytes() == 0
+    grads = []
+    for step in range(3):
+        leaf = x.clone().requires_grad_()
+        outs = packed_frozen_fp8_linears(leaf, weight, slices) if packed else (frozen_fp8_linear(leaf, weight),)
+        sum(o.sum() for o in outs).backward()
+        grads.append(leaf.grad)
+        if step == 0:
+            assert fp8.kept_transpose_bytes() == weight.qdata.numel()
+            assert fp8.release_kept_transposes() == weight.qdata.numel()
+            assert fp8.kept_transpose_bytes() == 0 and weight.kept_transpose == [None]
+            assert fp8.release_kept_transposes() == 0
+    assert len(transposes) == 3  # the kept copy, then one per backward after the release
+    assert all(torch.equal(g, grads[0]) for g in grads)
+
+
 @pytest.mark.parametrize(("rows", "kept"), [((14, 15, 14), True), ((15, 14, 14), False)])
 def test_the_first_input_gradient_decides_whether_the_transposed_codes_are_kept(monkeypatch, rows, kept):
     """The forward decides nothing; the weight's first backward decides once for the run (14 rows at a threshold of 14
