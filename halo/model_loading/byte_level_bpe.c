@@ -15,6 +15,15 @@
 
 #include "byte_level_bpe.h"
 
+/* The lexers a build holds: byte_level_bpe.py builds one family's (BPE_FAMILY_QWEN2=1 BPE_FAMILY_CASED=0, or the
+ * other way round), so the compiler never sees the other's; a build without either macro holds both. */
+#ifndef BPE_FAMILY_QWEN2
+#define BPE_FAMILY_QWEN2 1
+#endif
+#ifndef BPE_FAMILY_CASED
+#define BPE_FAMILY_CASED 1
+#endif
+
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -918,6 +927,7 @@ static inline int64_t bpe_match_contraction_uni(const uint8_t *t, int64_t pos, i
     return 0;
 }
 
+#if BPE_FAMILY_QWEN2
 /* ============================================================================================
  * PATTERN 0: QWEN2 LEXERS (pure-ASCII fast path + full Unicode 16.0 + inline added-token trie)
  * ============================================================================================ */
@@ -1197,7 +1207,9 @@ static int bpe_lex_qwen2_unicode(
     }
     return 0;
 }
+#endif
 
+#if BPE_FAMILY_CASED
 /* ============================================================================================
  * PATTERNS 1 & 2: O200K & TEKKEN LEXERS (constant-folded is_o200k = 1 / 0)
  *
@@ -1622,6 +1634,7 @@ static int bpe_lex_tekken_unicode(
 ) {
     return bpe_lex_o200k_unicode_impl(m, w, sink, t, n, opts, check_added, 0, fb_reason);
 }
+#endif
 
 /* ---- Single-thread range encoder ---- */
 
@@ -1721,16 +1734,22 @@ int32_t bpe_encode_range(
         uint8_t fb_reason = BPE_FB_NONE;
         int rc;
         int plain_ascii = ((scan_flags & BPE_SCAN_NON_ASCII) == 0) && !check_added;
+        rc = -1; /* unreachable: bpe_model_create_ex refuses a pattern this build left out */
+#if BPE_FAMILY_QWEN2
         if (m->pattern == BPE_PATTERN_QWEN2) {
             rc = plain_ascii ? bpe_lex_qwen2_ascii_plain(m, w, &sink, ptr, len, &fb_reason)
                              : bpe_lex_qwen2_unicode(m, w, &sink, ptr, len, opts, check_added, &fb_reason);
-        } else if (m->pattern == BPE_PATTERN_O200K) {
+        }
+#endif
+#if BPE_FAMILY_CASED
+        if (m->pattern == BPE_PATTERN_O200K) {
             rc = plain_ascii ? bpe_lex_o200k_ascii_plain(m, w, &sink, ptr, len, &fb_reason)
                              : bpe_lex_o200k_unicode(m, w, &sink, ptr, len, opts, check_added, &fb_reason);
-        } else {
+        } else if (m->pattern == BPE_PATTERN_TEKKEN) {
             rc = plain_ascii ? bpe_lex_tekken_ascii_plain(m, w, &sink, ptr, len, &fb_reason)
                              : bpe_lex_tekken_unicode(m, w, &sink, ptr, len, opts, check_added, &fb_reason);
         }
+#endif
 
         if (__builtin_expect(rc < 0, 0)) {
             out->status = sink.err ? sink.err : BPE_ERR_NOMEM;
@@ -2076,6 +2095,9 @@ bpe_model_t *bpe_model_create_ex(
     }
     if (pattern != BPE_PATTERN_QWEN2 && pattern != BPE_PATTERN_O200K && pattern != BPE_PATTERN_TEKKEN) {
         return NULL;
+    }
+    if (pattern == BPE_PATTERN_QWEN2 ? !BPE_FAMILY_QWEN2 : !BPE_FAMILY_CASED) {
+        return NULL; /* this build left the pattern's lexer out */
     }
     if (n_merges > 0 && (!merge_left || !merge_right || !merge_out)) return NULL;
     if (n_added > 0 && (!added_offsets || !added_ids)) return NULL;

@@ -18,6 +18,8 @@ extern "C" {
 #define BPE_PATTERN_QWEN2   0 /* Qwen2/Qwen3: (?i:'s|...)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|... */
 #define BPE_PATTERN_O200K   1 /* O200K (gpt-oss, Inkling, Muse): Lu/Lt/Ll/Lm/Lo/M + (?i:'s|...)? + \p{N}{1,3} + [\r\n/]* */
 #define BPE_PATTERN_TEKKEN  2 /* Tekken v15 (Mistral-Small-4, Nemotron-3.5): O200K letters/marks, no contractions, \p{N} */
+/* A build with -DBPE_FAMILY_QWEN2=0 or -DBPE_FAMILY_CASED=0 leaves that family's lexers out (QWEN2; O200K and
+ * TEKKEN); bpe_model_create_ex then returns NULL for its patterns. */
 
 /* ---- Unicode 2-stage table encoding: Qwen2 (5 classes, gen_qwen2_tables.py) ---- */
 #define BPE_CLS_OTHER       0u    /* [^\s\p{L}\p{N}] */

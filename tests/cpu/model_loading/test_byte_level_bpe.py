@@ -9,6 +9,7 @@ import logging
 import os
 import pickle
 import random
+import shutil
 import signal
 import string
 import subprocess
@@ -28,7 +29,7 @@ from halo.data.pipeline.map_cache_key import map_cache_file_name, stamp_cache_ke
 from halo.data.preprocessed import tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
-from halo.model_loading import byte_level_bpe, gemma_spm_bpe, tokenizer_backend
+from halo.model_loading import byte_level_bpe, gemma_spm_bpe, native_build, tokenizer_backend
 from halo.model_loading.byte_level_bpe import resolve_byte_level_bpe_encoder
 from halo.model_loading.gemma_spm_bpe import GemmaSpmEncoder
 from halo.model_loading.tokenizer_backend import encode_texts
@@ -504,7 +505,8 @@ def test_a_column_of_slices_chunks_nulls_and_empty_strings_encodes_its_other_str
 
 def test_the_token_table_takes_only_tokens_whose_own_bpe_gives_them(tokenizer):
     spec = json.loads(tokenizer.backend_tokenizer.to_str())
-    tables, library = byte_level_bpe._encoder_tables(spec), byte_level_bpe._compiled_library()
+    tables = byte_level_bpe._encoder_tables(spec)
+    library = byte_level_bpe._bound(byte_level_bpe.start_byte_level_bpe_compile("qwen2").result())
     the, hello, world = tokenizer.convert_tokens_to_ids(["the", "hello", "Ġworld"])
     # Of the three entries only "hello" -> hello is the token its own bytes' BPE gives; the other two name wrong ids.
     tables["tokens"] = np.frombuffer(b"thehello world", np.uint8)
@@ -623,16 +625,26 @@ def test_a_tokenizer_of_another_shape_keeps_the_rust_backend_and_says_why_at_inf
 
 def test_a_tokenizer_the_encoder_does_not_serve_starts_no_compile(tmp_path, monkeypatch):
     started = []
-    monkeypatch.setattr(byte_level_bpe, "start_byte_level_bpe_compile", lambda: started.append(1))
+    monkeypatch.setattr(byte_level_bpe, "start_byte_level_bpe_compile", started.append)
     word_level = build_word_level_tokenizer(["w"])
     word_level.save_pretrained(tmp_path / "word")
     load_cached_tokenizer(QWEN3_0_6B).save_pretrained(tmp_path / "qwen")
+    _trained_tokenizer(byte_level_bpe.TEKKEN_SPLIT_PATTERN).save_pretrained(tmp_path / "tekken")
     byte_level_bpe.start_byte_level_bpe_compile_for(str(tmp_path / "word"))
     byte_level_bpe.start_byte_level_bpe_compile_for(str(tmp_path / "missing"))
     assert resolve_byte_level_bpe_encoder(word_level) is None
     assert started == []
     byte_level_bpe.start_byte_level_bpe_compile_for(str(tmp_path / "qwen"))
-    assert started == [1]
+    byte_level_bpe.start_byte_level_bpe_compile_for(str(tmp_path / "tekken"))
+    assert started == ["qwen2", "cased"]
+
+
+def test_a_library_built_for_one_family_refuses_the_other_familys_tables():
+    tekken = _trained_tokenizer(byte_level_bpe.TEKKEN_SPLIT_PATTERN)
+    tables = byte_level_bpe._encoder_tables(json.loads(tekken.backend_tokenizer.to_str()))
+    qwen2_only = byte_level_bpe._bound(byte_level_bpe.start_byte_level_bpe_compile("qwen2").result())
+    with pytest.raises(RuntimeError, match="a pattern this build left out"):
+        byte_level_bpe.ByteLevelBpeEncoder(tekken, tables, qwen2_only, "")
 
 
 def test_a_gemma_tokenizer_gets_the_gemma_encoder_built_or_prebuilt_and_bakes_the_rust_backend_rows(
@@ -694,21 +706,20 @@ def _silent_failure(command, **kwargs):
 def test_a_host_that_cannot_build_the_encoder_keeps_the_rust_backend_with_a_warning(
     tokenizer, monkeypatch, tmp_path, caplog, failure
 ):
-    if failure == "no compiler":
-        monkeypatch.setattr(byte_level_bpe.shutil, "which", lambda name: None)
-    elif failure == "silent compiler":
-        monkeypatch.setattr(byte_level_bpe.subprocess, "run", _silent_failure)
+    # A source path of its own, so this process compiles it afresh rather than reusing the encoder's compile.
+    source = tmp_path / "byte_level_bpe.c"
+    shutil.copy(byte_level_bpe._SOURCE.with_suffix(".h"), tmp_path)
+    if failure == "broken source":
+        source.write_text("int bpe_build(;\n")
     else:
-        broken = tmp_path / "byte_level_bpe.c"
-        broken.write_text("int bpe_build(;\n")
-        monkeypatch.setattr(byte_level_bpe, "_SOURCE", broken)
-    byte_level_bpe._compiled_library.cache_clear()
-    monkeypatch.setattr(byte_level_bpe, "_compile", None)
-    try:
-        with caplog.at_level(logging.WARNING, logger=byte_level_bpe.__name__):
-            assert resolve_byte_level_bpe_encoder(tokenizer) is None
-    finally:
-        byte_level_bpe._compiled_library.cache_clear()
+        shutil.copy(byte_level_bpe._SOURCE, source)
+        if failure == "no compiler":
+            monkeypatch.setattr(native_build.shutil, "which", lambda name: None)
+        else:
+            monkeypatch.setattr(native_build.subprocess, "run", _silent_failure)
+    monkeypatch.setattr(byte_level_bpe, "_SOURCE", source)
+    with caplog.at_level(logging.WARNING, logger=byte_level_bpe.__name__):
+        assert resolve_byte_level_bpe_encoder(tokenizer) is None
     assert "Rust backend alone: byte_level_bpe.c did not build (" in caplog.text
     details = {"no compiler": "no C compiler (cc or gcc) on PATH", "broken source": "byte_level_bpe.c:1:"}
     assert details.get(failure, "returned non-zero exit status 1.") in caplog.text

@@ -7,15 +7,12 @@ INFO), as does a host where neither C library builds (a warning)."""
 import concurrent.futures
 import contextlib
 import ctypes
-import functools
 import hashlib
 import itertools
 import json
 import logging
 import re
-import shutil
 import subprocess
-import tempfile
 import threading
 import unicodedata
 import weakref
@@ -29,6 +26,7 @@ from halo.hardware import available_cpu_count
 from halo.model_loading.bpe_unicode_tables import load_unicode_tables
 from halo.model_loading.gc_pause import cyclic_gc_paused
 from halo.model_loading.gemma_spm_bpe import GemmaSpmEncoder, build_gemma_spm_encoder, gemma_spm_unsupported_reason
+from halo.model_loading.native_build import start_c_library_compile
 from halo.model_loading.tokenizer_backend import (
     encode_text_batches,
     expect_backend_signature,
@@ -73,13 +71,16 @@ _BUILD_FAILED = "byte_level_bpe.c did not build"
 # The reason either C encoder's build gives where its library does not build (byte_level_bpe.c, gemma_spm_bpe.c).
 _A_BUILD_FAILED = re.compile(r"\w+\.c did not build \(")
 _SOURCE = Path(__file__).with_suffix(".c")
+# The compile's flags, and for each Unicode class set the lexers byte_level_bpe.c holds (the other family's left out).
+_OPTIMIZATION = ("-O2", "-pipe")
+_FAMILY_FLAGS = {
+    "qwen2": ("-DBPE_FAMILY_QWEN2=1", "-DBPE_FAMILY_CASED=0"),
+    "cased": ("-DBPE_FAMILY_QWEN2=0", "-DBPE_FAMILY_CASED=1"),
+}
 # The encoder builds prebuild_byte_level_bpe_encoder started; the next resolve or join takes them.
 _prebuilds: list["_Prebuild"] = []
 # Builds an encoder was taken from that may still be signing; the next join waits for them.
 _signing_prebuilds: list["_Prebuild"] = []
-# The compile of byte_level_bpe.c: started once per process (start_byte_level_bpe_compile), read by every build.
-_compile_lock = threading.Lock()
-_compile: concurrent.futures.Future | None = None
 _P, _I64, _I32, _U32 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32, ctypes.c_uint32
 _SIGNATURES = {
     "bpe_model_create_ex": (_P, [_P, _P, _P, _P, _I64, _P, _P, _P, _P, _I32, _P, _P, _U32, _I32, _I32, _I32]),
@@ -233,64 +234,49 @@ def _gate(spec: dict) -> tuple[str | None, np.ndarray | None]:
     return None, merges
 
 
-@functools.cache
-def _compiled_library() -> ctypes.CDLL:
-    """``byte_level_bpe.c`` built with the host's C compiler and loaded; raises OSError or CalledProcessError."""
-    compiler = shutil.which("cc") or shutil.which("gcc")
-    if compiler is None:
-        raise OSError("no C compiler (cc or gcc) on PATH")
-    with tempfile.TemporaryDirectory(prefix="halo-byte-level-bpe-") as directory:
-        target = str(Path(directory) / "byte_level_bpe.so")
-        command = [compiler, "-O2", "-pipe", "-shared", "-fPIC", "-std=c11", "-pthread", "-o", target, str(_SOURCE)]
-        subprocess.run(command, check=True, capture_output=True, text=True)
-        library = ctypes.CDLL(target)
+def start_byte_level_bpe_compile(classes: str) -> concurrent.futures.Future:
+    """Starts compiling the C encoder with the lexers of the Split regexes that read the Unicode class set ``classes``
+    ("qwen2", or "cased" for o200k's and Tekken's) and no others, on a thread, once per process and set
+    (:func:`start_c_library_compile`), so a later build finds it compiled; the future holds the loaded library, or the
+    compile's OSError or CalledProcessError."""
+    return start_c_library_compile("byte_level_bpe", [_SOURCE], (*_OPTIMIZATION, *_FAMILY_FLAGS[classes]))
+
+
+def _bound(library: ctypes.CDLL) -> ctypes.CDLL:
     for name, (result, arguments) in _SIGNATURES.items():
         getattr(library, name).restype, getattr(library, name).argtypes = result, arguments
     return library
 
 
-def start_byte_level_bpe_compile() -> concurrent.futures.Future:
-    """Starts compiling the C encoder on a thread, once per process, so a later build finds it compiled; the future
-    holds the library, or the compile's OSError or CalledProcessError."""
-    global _compile
-    with _compile_lock:
-        if _compile is None:
-            _compile = concurrent.futures.Future()
-            threading.Thread(target=_run_compile, args=(_compile,), name="byte-level-bpe-compile", daemon=True).start()
-        return _compile
-
-
 def start_byte_level_bpe_compile_for(directory: str) -> None:
     """:func:`start_byte_level_bpe_compile` where ``directory``'s tokenizer.json names a normalizer and pre-tokenizer
-    the C encoder serves, read from the file's head without parsing its vocabulary. Another tokenizer, or none there,
-    compiles nothing; the gate still decides on the loaded tokenizer, and a build it admits compiles then."""
-    if _served_by_file(Path(directory) / "tokenizer.json"):
-        start_byte_level_bpe_compile()
+    the C encoder serves, read from the file's head without parsing its vocabulary, for that regex's class set. Another
+    tokenizer, or none there, compiles nothing; the gate still decides on the loaded tokenizer, and a build it admits
+    compiles then."""
+    classes = _served_classes(Path(directory) / "tokenizer.json")
+    if classes is not None:
+        start_byte_level_bpe_compile(classes)
 
 
-def _served_by_file(path: Path) -> bool:
+def _served_classes(path: Path) -> str | None:
     try:
         with path.open("rb") as handle:
             head = handle.read(_TOKENIZER_FILE_HEAD).decode("utf-8", "ignore")
     except OSError:
-        return False
+        return None
     fields = {}
     for key in ("normalizer", "pre_tokenizer"):
         at = head.find(f'"{key}":')
         if at < 0:
-            return False
+            return None
         try:
             fields[key] = json.JSONDecoder().raw_decode(head[at + len(key) + 3 :].lstrip())[0]
         except ValueError:
-            return False
-    return fields["normalizer"] in (None, {"type": "NFC"}) and _split_pattern(fields) is not None
-
-
-def _run_compile(compiled: concurrent.futures.Future) -> None:
-    try:
-        compiled.set_result(_compiled_library())
-    except (OSError, subprocess.CalledProcessError) as exc:
-        compiled.set_exception(exc)
+            return None
+    pattern = _split_pattern(fields)
+    if fields["normalizer"] not in (None, {"type": "NFC"}) or pattern is None:
+        return None
+    return _SPLIT_PATTERNS[pattern][1]
 
 
 def _added_tokens(tokenizer: PreTrainedTokenizer) -> list[tuple]:
@@ -389,7 +375,9 @@ class ByteLevelBpeEncoder:
             int(tables["ignore_merges"]),
         )
         if not model:
-            raise MemoryError("bpe_model_create_ex could not allocate the encoder's tables")
+            raise RuntimeError(
+                "bpe_model_create_ex refused the encoder's tables: a pattern this build left out, or no memory for them"
+            )
         weakref.finalize(self, library.bpe_model_free, model)
         token_ids = tables["token_ids"]
         token_table = _addresses(tables["tokens"], tables["token_offsets"], token_ids)
@@ -609,10 +597,10 @@ def _build_encoder_from(
         return build_gemma_spm_encoder(tokenizer, serialized, spec)
     if reason is not None:
         return None, reason
-    library = start_byte_level_bpe_compile()
+    library = start_byte_level_bpe_compile(_SPLIT_PATTERNS[_split_pattern(spec)][1])
     tables, identity = _encoder_tables(spec, merges), hashlib.md5(serialized.encode()).hexdigest()
     try:
-        return ByteLevelBpeEncoder(tokenizer, tables, library.result(), identity), ""
+        return ByteLevelBpeEncoder(tokenizer, tables, _bound(library.result()), identity), ""
     except (OSError, AttributeError, subprocess.CalledProcessError) as exc:
         lines = (getattr(exc, "stderr", None) or "").strip().splitlines()
         return None, f"{_BUILD_FAILED} ({lines[0] if lines else exc})"
