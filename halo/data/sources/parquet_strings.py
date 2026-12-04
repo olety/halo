@@ -19,6 +19,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from halo.env import NATIVE_COMPILE_UNITS, PARQUET_C_DECODER, fast_path_on
+from halo.model_loading.native_build import link_shared_library
 
 logger = logging.getLogger(__name__)
 
@@ -106,11 +107,11 @@ def _compiled_library() -> ctypes.CDLL:
     if compiler is None:
         raise OSError("no C compiler (cc or gcc) on PATH")
     with tempfile.TemporaryDirectory(prefix="halo-parquet-strings-") as directory:
-        target = str(Path(directory) / "parquet_strings.so")
+        target, built = str(Path(directory) / "parquet_strings.so"), str(Path(directory) / "parquet_strings.o")
         level = "-O1" if fast_path_on(NATIVE_COMPILE_UNITS) else "-O2"
-        command = [compiler, level, "-pipe", "-shared", "-fPIC", "-std=c11", "-pthread", "-o", target, str(_SOURCE)]
+        command = [compiler, level, "-pipe", "-c", "-fPIC", "-std=c11", "-pthread", "-o", built, str(_SOURCE)]
         subprocess.run(command, check=True, capture_output=True, text=True)
-        library = ctypes.CDLL(target)
+        library = link_shared_library(compiler, [built], target)
     for name, (result, arguments) in _SIGNATURES.items():
         getattr(library, name).restype, getattr(library, name).argtypes = result, arguments
     return library

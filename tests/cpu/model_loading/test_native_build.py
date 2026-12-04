@@ -6,8 +6,10 @@ pages where the platform allows, plain memory where it does not."""
 import concurrent.futures
 import ctypes
 import mmap
+import shutil
 import subprocess
 import types
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -84,6 +86,52 @@ def test_a_forked_child_starts_again_a_compile_its_parent_left_running(monkeypat
     monkeypatch.setattr(native_build, "_compiles", {("running", (), ()): running, ("done", (), ()): done})
     native_build._forget_unfinished_compiles()
     assert native_build._compiles == {("done", (), ()): done}
+
+
+# __builtin_cpu_supports reads __cpu_model, which only libgcc's archive defines.
+_CPU_SOURCE = 'int has_avx2(void) { return __builtin_cpu_supports("avx2") != 0; }\n'
+
+
+def _links(monkeypatch) -> list[str]:
+    """The links the compile runs, each as its program's name (the compiles go through Popen, not run)."""
+    links, run = [], subprocess.run
+
+    def recorded(command, *args, **kwargs):
+        if "-shared" in command:
+            links.append(Path(command[0]).name)
+        return run(command, *args, **kwargs)
+
+    monkeypatch.setattr(native_build.subprocess, "run", recorded)
+    return links
+
+
+def test_a_library_links_with_ld_and_libgccs_archive_and_binds_every_symbol(tmp_path, monkeypatch):
+    source = tmp_path / "cpu.c"
+    source.write_text(_CPU_SOURCE)
+    links = _links(monkeypatch)
+    assert start_c_library_compile("linked-by-ld", [source], ("-O1",)).result(timeout=120).has_avx2() in (0, 1)
+    assert links == ["ld"]
+
+
+def test_a_library_ld_cannot_link_or_load_is_linked_by_the_driver(tmp_path, monkeypatch):
+    source = tmp_path / "cpu.c"
+    source.write_text(_CPU_SOURCE)
+    links, which = _links(monkeypatch), shutil.which
+    monkeypatch.setattr(native_build.shutil, "which", lambda name: None if name == "ld" else which(name))
+    assert start_c_library_compile("no-ld", [source], ("-O1",)).result(timeout=120).has_avx2() in (0, 1)
+    assert len(links) == 1 and links[0] != "ld"
+    monkeypatch.undo()
+    links, load, refused = _links(monkeypatch), ctypes.CDLL, []
+
+    def refuse_first(path, *args, **kwargs):
+        if not refused:
+            refused.append(path)
+            raise OSError(f"{path}: undefined symbol: __only_in_libgcc_s")
+        return load(path, *args, **kwargs)
+
+    monkeypatch.setattr(native_build.ctypes, "CDLL", refuse_first)
+    assert start_c_library_compile("unloadable", [source], ("-O1",)).result(timeout=120).has_avx2() in (0, 1)
+    assert len(links) == 2 and links[0] == "ld" != links[1] and refused
 
 
 def test_a_host_without_a_compiler_raises_oserror_through_the_future(tmp_path, monkeypatch):

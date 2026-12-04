@@ -22,6 +22,13 @@ from halo.env import ENCODER_HUGE_PAGES, env_flag
 # A transparent huge page: an id buffer this large or larger starts on its boundary, advised to the kernel as huge.
 _HUGE_PAGE_BYTES = 2 << 20
 
+# The compiler driver's link of a library adds the C runtime's start files (a program's, not a library's), the LTO
+# plugin, and a search of a dozen directories for libgcc, libgcc_s, libpthread and libc, whose symbols the loading
+# process already holds: most of a small library's link, every step a process or a file. ld links the objects with
+# the driver's own output flags and libgcc's archive (helpers such as __cpu_model live only there).
+_LINK_FLAGS = ("-shared", "--build-id", "--eh-frame-hdr", "--hash-style=gnu", "-z", "relro")
+_libgcc_archives: dict[str, str] = {}
+
 # One compile per (library name, sources, flags, units) in this process, started by start_c_library_compile.
 _compiles: dict[
     tuple[str, tuple[str, ...], tuple[str, ...], tuple[tuple[str, ...], ...]], concurrent.futures.Future
@@ -86,18 +93,41 @@ def _compile_library(
         raise OSError("no C compiler (cc or gcc) on PATH")
     with tempfile.TemporaryDirectory(prefix=f"halo-{name}-") as directory:
         target = str(Path(directory) / f"{name}.so")
-        if not units:
+        if not units and len(sources) > 1:
             command = [compiler, *flags, "-shared", "-fPIC", "-std=c11", "-pthread", "-o", target, *sources]
             subprocess.run(command, check=True, capture_output=True, text=True, errors="replace")
             return ctypes.CDLL(target)
-        objects = [str(Path(directory) / f"{name}-{index}.o") for index in range(len(units))]
+        objects = [str(Path(directory) / f"{name}-{index}.o") for index in range(max(1, len(units)))]
         _run_at_once(
             [compiler, *flags, *unit, "-c", "-fPIC", "-std=c11", "-pthread", "-o", target_object, *sources]
-            for unit, target_object in zip(units, objects, strict=True)
+            for unit, target_object in zip(units or [()], objects, strict=True)
         )
-        command = [compiler, "-shared", "-pthread", "-o", target, *objects]
-        subprocess.run(command, check=True, capture_output=True, text=True, errors="replace")
-        return ctypes.CDLL(target)
+        return link_shared_library(compiler, objects, target)
+
+
+def link_shared_library(compiler: str, objects: Sequence[str], target: str) -> ctypes.CDLL:
+    """``objects`` (built ``-fPIC -pthread``) linked into the shared library ``target`` and loaded, every symbol bound
+    at once: by ld with libgcc's archive where both are found and the library so links and loads, else by
+    ``compiler``'s driver (``-shared -pthread``); raises the driver's CalledProcessError or the load's OSError."""
+    linker, archive = shutil.which("ld"), _libgcc_archive(compiler)
+    if linker is not None and archive is not None:
+        linked = subprocess.run([linker, *_LINK_FLAGS, "-o", target, *objects, archive], capture_output=True)
+        if linked.returncode == 0:
+            with contextlib.suppress(OSError):
+                return ctypes.CDLL(target)
+    command = [compiler, "-shared", "-pthread", "-o", target, *objects]
+    subprocess.run(command, check=True, capture_output=True, text=True, errors="replace")
+    return ctypes.CDLL(target)
+
+
+def _libgcc_archive(compiler: str) -> str | None:
+    """The path of ``compiler``'s libgcc.a (asked once per compiler, kept once found), or None where it names none."""
+    if compiler not in _libgcc_archives:
+        with contextlib.suppress(OSError, subprocess.CalledProcessError):
+            asked = subprocess.run([compiler, "-print-libgcc-file-name"], capture_output=True, text=True, check=True)
+            if os.path.isfile(asked.stdout.strip()):
+                _libgcc_archives[compiler] = asked.stdout.strip()
+    return _libgcc_archives.get(compiler)
 
 
 def _run_at_once(commands: Iterable[list[str]]) -> None:
