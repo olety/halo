@@ -1416,6 +1416,66 @@ BPE_CROSS_UNIT int bpe_lex_qwen2_unicode(
 
 /* Pure-ASCII fast path: on ASCII, U={UPPER} and W={LOWER} are disjoint (no CASELESS/MARK), so
  * (P? U* W+ C?) | (P? U+ W* C?) collapses provably to P? UPPER* LOWER* (non-empty) C?. */
+/* The end of the o200k (``is_o200k``) or Tekken regex's match at t[i] (a byte that is not BPE_CUT_STOP) by its ASCII
+ * branches over ``cls`` (one of the model's ascii_cut_class), or -1 where the cut would read a BPE_CUT_STOP byte: the next
+ * byte, the byte that ends a run, or a byte of a contraction after a letter run. Every byte it reads before that is ASCII
+ * and starts no added token, so the Unicode lexer reads the same bytes, with the same classes, down the same branch. */
+static inline int64_t bpe_cased_ascii_word_end(const uint8_t *cls, const uint8_t *t, int64_t i, int64_t n, int is_o200k) {
+    uint8_t c = t[i];
+    uint8_t k = cls[c];
+    int64_t j;
+
+    if (i + 1 < n && cls[t[i + 1]] == BPE_CUT_STOP) return -1;
+    if (k == BPE_O_UPPER || k == BPE_O_LOWER ||
+        ((k == BPE_O_SPACE || k == BPE_O_OTHER) && i + 1 < n &&
+         (cls[t[i + 1]] == BPE_O_UPPER || cls[t[i + 1]] == BPE_O_LOWER))) {
+        /* Alt 1 & Alt 2 on ASCII: UPPER/LOWER start, or SPACE/OTHER prefix + UPPER/LOWER, then the contraction. */
+        j = (k == BPE_O_UPPER || k == BPE_O_LOWER) ? i : i + 1;
+        while (j < n && cls[t[j]] == BPE_O_UPPER) j++;
+        while (j < n && cls[t[j]] == BPE_O_LOWER) j++;
+        if (j < n && cls[t[j]] == BPE_CUT_STOP) return -1;
+        if (is_o200k && j < n && t[j] == '\'') {
+            if ((j + 1 < n && cls[t[j + 1]] == BPE_CUT_STOP) || (j + 2 < n && cls[t[j + 2]] == BPE_CUT_STOP)) return -1;
+            j += bpe_match_contraction_ascii(t, j, n);
+        }
+        return j;
+    }
+    if (k == BPE_O_NUMBER) {
+        /* Alt 3: \p{N}{1,3} (O200K) or \p{N} (Tekken). */
+        j = i + 1;
+        if (is_o200k && j < n && cls[t[j]] == BPE_O_NUMBER) {
+            j++;
+            if (j < n && cls[t[j]] == BPE_CUT_STOP) return -1;
+            if (j < n && cls[t[j]] == BPE_O_NUMBER) j++;
+        }
+        return j;
+    }
+    if (k == BPE_O_OTHER || (c == ' ' && i + 1 < n && cls[t[i + 1]] == BPE_O_OTHER)) {
+        /* Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*. */
+        j = (k == BPE_O_OTHER) ? i + 1 : i + 2;
+        while (j < n && cls[t[j]] == BPE_O_OTHER) j++;
+        while (j < n && (cls[t[j]] == BPE_O_NEWLINE || t[j] == '/')) j++;
+        return (j < n && cls[t[j]] == BPE_CUT_STOP) ? -1 : j;
+    }
+    /* Alt 5, 6, 7: \s*[\r\n]+ | \s+(?!\S) | \s+. */
+    int64_t last_nl_end = -1;
+    j = i;
+    while (j < n) {
+        uint8_t kj = cls[t[j]];
+        if (kj == BPE_O_NEWLINE) {
+            j++;
+            last_nl_end = j;
+        } else if (kj == BPE_O_SPACE) {
+            j++;
+        } else {
+            break;
+        }
+    }
+    if (j < n && cls[t[j]] == BPE_CUT_STOP) return -1;
+    if (last_nl_end != -1) return last_nl_end;
+    return (j < n && j - 1 > i) ? j - 1 : j;
+}
+
 static inline int bpe_lex_o200k_ascii_impl(
     const bpe_model_t *m,
     bpe_worker_t      *w,
@@ -1425,65 +1485,12 @@ static inline int bpe_lex_o200k_ascii_impl(
     int                is_o200k,
     uint8_t           *fb_reason
 ) {
-    const uint8_t *ac = m->ascii_class;
+    const uint8_t *cls = m->ascii_cut_class[0];
     const uint8_t *row_end = t + n;
 
+    /* An ASCII row holds no BPE_CUT_STOP byte of cls, so every cut ends a word. */
     for (int64_t i = 0; i < n;) {
-        uint8_t c = t[i];
-        uint8_t k = ac[c];
-        int64_t j;
-
-        /* Alt 1 & Alt 2 on pure ASCII: UPPER/LOWER start, or SPACE/OTHER prefix + UPPER/LOWER. */
-        if (k == BPE_O_UPPER || k == BPE_O_LOWER) {
-            j = i;
-            while (j < n && ac[t[j]] == BPE_O_UPPER) j++;
-            while (j < n && ac[t[j]] == BPE_O_LOWER) j++;
-            if (is_o200k) j += bpe_match_contraction_ascii(t, j, n);
-        } else if ((k == BPE_O_SPACE || k == BPE_O_OTHER) && i + 1 < n &&
-                   (ac[t[i + 1]] == BPE_O_UPPER || ac[t[i + 1]] == BPE_O_LOWER)) {
-            j = i + 1;
-            while (j < n && ac[t[j]] == BPE_O_UPPER) j++;
-            while (j < n && ac[t[j]] == BPE_O_LOWER) j++;
-            if (is_o200k) j += bpe_match_contraction_ascii(t, j, n);
-        }
-        /* Alt 3: \p{N}{1,3} (O200K) or \p{N} (Tekken). */
-        else if (k == BPE_O_NUMBER) {
-            j = i + 1;
-            if (is_o200k) {
-                if (j < n && ac[t[j]] == BPE_O_NUMBER) {
-                    j++;
-                    if (j < n && ac[t[j]] == BPE_O_NUMBER) j++;
-                }
-            }
-        }
-        /* Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*. */
-        else if (k == BPE_O_OTHER || (c == ' ' && i + 1 < n && ac[t[i + 1]] == BPE_O_OTHER)) {
-            j = (k == BPE_O_OTHER) ? i + 1 : i + 2;
-            while (j < n && ac[t[j]] == BPE_O_OTHER) j++;
-            while (j < n && (ac[t[j]] == BPE_O_NEWLINE || t[j] == '/')) j++;
-        }
-        /* Alt 5, 6, 7: \s*[\r\n]+ | \s+(?!\S) | \s+. */
-        else {
-            int64_t last_nl_end = -1;
-            j = i;
-            while (j < n) {
-                uint8_t kj = ac[t[j]];
-                if (kj == BPE_O_NEWLINE) {
-                    j++;
-                    last_nl_end = j;
-                } else if (kj == BPE_O_SPACE) {
-                    j++;
-                } else {
-                    break;
-                }
-            }
-            if (last_nl_end != -1) {
-                j = last_nl_end;
-            } else if (j < n && j - 1 > i) {
-                j = j - 1;
-            }
-        }
-
+        int64_t j = bpe_cased_ascii_word_end(cls, t, i, n, is_o200k);
         if (__builtin_expect(j - i > BPE_MAX_WORD_BYTES, 0)) {
             *fb_reason = BPE_FB_WORD_TOO_LONG;
             return 1;
@@ -1576,8 +1583,23 @@ static inline int bpe_lex_o200k_unicode_impl(
     uint8_t                 *fb_reason
 ) {
     const uint8_t *row_end = t + n;
+    const uint8_t *cls = m->ascii_cut_class[check_added ? 1 : 0];
 
     for (int64_t i = 0; i < n;) {
+        /* A word on ASCII text is cut by the ASCII branches; one that reaches a byte past ASCII or a possible added token is
+         * cut below, from the same place. */
+        if (cls[t[i]] != BPE_CUT_STOP) {
+            int64_t j = bpe_cased_ascii_word_end(cls, t, i, n, is_o200k);
+            if (j >= 0) {
+                if (__builtin_expect(j - i > BPE_MAX_WORD_BYTES, 0)) {
+                    *fb_reason = BPE_FB_WORD_TOO_LONG;
+                    return 1;
+                }
+                if (bpe_emit_word(m, w, sink, t + i, j - i, row_end) != 0) return -1;
+                i = j;
+                continue;
+            }
+        }
         int64_t word_end = i;
         int64_t next_i = i;
         int32_t trailing_added_id = -1;

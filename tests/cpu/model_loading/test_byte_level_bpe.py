@@ -751,6 +751,24 @@ def test_a_tokenizer_of_a_cased_split_regex_that_ignores_merges_encodes_as_the_r
     assert sent == []
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    [byte_level_bpe.O200K_SPLIT_PATTERN, byte_level_bpe.TEKKEN_SPLIT_PATTERN],
+    ids=["o200k", "tekken"],
+)
+def test_ascii_words_beside_non_ascii_characters_encode_as_the_rust_backend_under_a_cased_regex(pattern):
+    # As under Qwen2's regex, plus what a cased regex reads past a letter run: a contraction, a mark, more digits.
+    tokenizer = _trained_tokenizer(pattern)
+    encoder = resolve_byte_level_bpe_encoder(tokenizer)
+    pairs = ["".join(pair) for pair in itertools.product(_EDGE, repeat=2)]
+    texts = [text for wide in _WIDE for pair in pairs for text in (pair + wide, wide + pair, pair[0] + wide + pair[1])]
+    tails = ["'ſ", "'ſx", "'sé", "'ré", "́", "é'll", "'Lé"]
+    texts += [word + tail for word in ("Ab", "AB", "ab", "aB", "x") for tail in tails]
+    texts += [digits + wide for digits in ("1", "12", "123") for wide in ("²", "١", "Ⅳ", "é")]
+    texts += [added + pair + "é" for added in _CASED_ADDED for pair in pairs]
+    assert _rows(encoder, texts, threads=3) == encode_texts(tokenizer, texts)
+
+
 def _bake_on_rank(rank: int, out: str) -> None:
     source = Dataset.from_dict({"text": _fuzz(2000, seed=3)})
     config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=2)
