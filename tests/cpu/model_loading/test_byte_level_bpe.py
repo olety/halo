@@ -344,22 +344,20 @@ def test_invalid_utf8_is_refused_as_the_rust_path_refuses_it(encoder):
             _rows(encoder, column)
 
 
-def test_an_encode_that_raises_after_the_c_pass_frees_its_rows(tokenizer, monkeypatch):
+def test_an_encode_whose_rust_rows_raise_raises(tokenizer, monkeypatch):
     encoder = resolve_byte_level_bpe_encoder(load_cached_tokenizer(QWEN3_0_6B))
-    released = []
-    release = encoder._library.bpe_release
-    monkeypatch.setattr(encoder._library, "bpe_release", lambda model: released.append(model) or release(model))
 
     def failing(*args):
-        raise RuntimeError("the span encode failed")
+        raise RuntimeError("the fallback encode failed")
 
     monkeypatch.setattr(byte_level_bpe, "encode_text_batches", failing)
-    with pytest.raises(RuntimeError, match="the span encode failed"):
-        _rows(encoder, ["中文 beside ascii", "plain"], threads=2)
-    assert released == [encoder._model]
+    # A combining accent may change under NFC: the C side hands that row to the Rust backend.
+    with pytest.raises(RuntimeError, match="the fallback encode failed"):
+        _rows(encoder, ["cafe\u0301 beside ascii", "plain"], threads=2)
     monkeypatch.undo()
-    texts = ["中文 beside ascii", "plain"]
-    assert _rows(encoder, texts, threads=2) == encode_texts(tokenizer, texts)
+    assert _rows(encoder, ["cafe\u0301 beside ascii", "plain"], threads=2) == encode_texts(
+        tokenizer, ["cafe\u0301 beside ascii", "plain"]
+    )
 
 
 def test_a_selection_and_a_split_that_keeps_no_id_bake_through_the_map(tokenizer, encoder, caplog):
@@ -460,12 +458,12 @@ def test_a_column_of_slices_chunks_nulls_and_empty_strings_encodes_its_other_str
 def test_the_token_table_takes_only_tokens_whose_own_bpe_gives_them(tokenizer):
     spec = json.loads(tokenizer.backend_tokenizer.to_str())
     tables, library = byte_level_bpe._encoder_tables(spec), byte_level_bpe._compiled_library()
-    encoder = byte_level_bpe.ByteLevelBpeEncoder(tokenizer, tables, library, "")
     the, hello, world = tokenizer.convert_tokens_to_ids(["the", "hello", "Ġworld"])
-    tokens = np.frombuffer(b"thehello world", np.uint8)
-    offsets, ids = np.array([0, 3, 8, 14], np.int64), np.array([hello, hello, the], np.int32)
-    added = encoder._library.bpe_add_self_tokens(encoder._model, *byte_level_bpe._addresses(tokens, offsets, ids), 3)
-    assert added == 1
+    # Of the three entries only "hello" -> hello is the token its own bytes' BPE gives; the other two name wrong ids.
+    tables["tokens"] = np.frombuffer(b"thehello world", np.uint8)
+    tables["token_offsets"] = np.array([0, 3, 8, 14], np.int64)
+    tables["token_ids"] = np.array([hello, hello, the], np.int32)
+    encoder = byte_level_bpe.ByteLevelBpeEncoder(tokenizer, tables, library, "")
     texts = ["the hello world", "then theworld hello"]
     assert _rows(encoder, texts, threads=2) == encode_texts(tokenizer, texts)
 
