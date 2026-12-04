@@ -20,7 +20,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 from datasets import Dataset
-from tokenizers import normalizers, processors
+from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors, trainers
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline import text_rows
@@ -493,6 +493,71 @@ def test_the_token_table_holds_only_entries_of_byte_characters_as_their_bytes():
     tokens, offsets, ids = byte_level_bpe._token_table(vocab)
     assert [tokens[a:b].tobytes() for a, b in itertools.pairwise(offsets)] == [b" the", b"x\n", b"\x00\x01"]
     assert ids.tolist() == [1, 4, 6]
+
+
+# Texts the cased regexes split apart: case changes inside a word, title-case and modifier letters, marks, contractions
+# after either case, digit runs past three, "/" after punctuation and newlines.
+_CASED = [
+    "HTMLParser",
+    "camelCase",
+    "XMLHttpRequest",
+    "aB",
+    "Ab",
+    "\u01c5abc",
+    "\u01c5ABC",
+    "\u65e5\u672cABC",
+    "abc\u02b0DEF",
+]
+_CASED += ["A\u0301B", "A\u0301b", "\ufe0fHello", "don't", "DON'T", "it'\u017f", "IT'S", "we'RE", "12345", " 1234567"]
+_CASED += [
+    "\u0660\u0661\u0662\u0663",
+    "a/b\n/",
+    "!\r\n///\r\n!",
+    " //\n//a",
+    "x\u2163y",
+    "\u00b2\u00b3",
+    "HTMLParser's",
+]
+_CASED_ADDED = ["<|endoftext|>", "<|start|>", "[INST]", "[/INST]"]
+# Whole words no merge of the trained tokenizer reaches: with merges ignored, each is one id.
+_WHOLE_WORDS = ["\u0120the", "HTMLParser", "\u0120delirtilen", "camelCase"]
+
+
+def _trained_tokenizer(pattern: str) -> PreTrainedTokenizerFast:
+    """A byte-level BPE trained here on fuzz rows with ``pattern`` as its Split regex, merges ignored where a whole
+    word is in its vocabulary, ``_WHOLE_WORDS`` added to that vocabulary, and ``_CASED_ADDED`` as special tokens."""
+    backend = Tokenizer(models.BPE())
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(pattern), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+    alphabet = pre_tokenizers.ByteLevel.alphabet()
+    trainer = trainers.BpeTrainer(
+        vocab_size=1500, initial_alphabet=alphabet, special_tokens=_CASED_ADDED, show_progress=False
+    )
+    backend.train_from_iterator(_fuzz(3000, seed=5) + _CASED * 20, trainer)
+    spec = json.loads(backend.to_str())
+    spec["model"]["ignore_merges"] = True
+    vocab = spec["model"]["vocab"]
+    for word in _WHOLE_WORDS:
+        vocab.setdefault(word, max(vocab.values()) + 1)
+    return PreTrainedTokenizerFast(tokenizer_object=Tokenizer.from_str(json.dumps(spec)), eos_token=_CASED_ADDED[0])
+
+
+@pytest.mark.parametrize("pattern", [byte_level_bpe.O200K_SPLIT_PATTERN], ids=["o200k"])
+def test_a_tokenizer_of_a_cased_split_regex_that_ignores_merges_encodes_as_the_rust_backend(pattern, monkeypatch):
+    tokenizer = _trained_tokenizer(pattern)
+    encoder = resolve_byte_level_bpe_encoder(tokenizer)
+    assert encoder is not None
+    texts = _fuzz(3000, seed=11) + _CASED + ["x " + word.replace("\u0120", " ") + "!" for word in _WHOLE_WORDS]
+    texts += [a + b for a in _CASED for b in ("", " x", "'s", "<|start|>", "[INST]", "\n\n", "1234")]
+    sent = _sent_to_rust(monkeypatch)
+    assert _rows(encoder, texts, threads=3) == encode_texts(tokenizer, texts)
+    # Without a normalizer every valid row stays in C.
+    assert sent == []
 
 
 def _bake_on_rank(rank: int, out: str) -> None:
