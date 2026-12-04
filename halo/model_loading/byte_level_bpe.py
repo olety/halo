@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import unicodedata
 import weakref
 from pathlib import Path
 
@@ -346,6 +347,13 @@ def _encoder_tables(spec: dict, merges: np.ndarray | None = None) -> dict:
     }
 
 
+def _known_nfc(text: str) -> bool:
+    """Whether ``text`` is NFC by this Python's Unicode database and holds no code point that database does not know.
+    Then any version's NFC leaves it as it is, the tokenizer's included: NFC of an assigned code point never changes,
+    and a version that knows fewer code points reorders and composes less."""
+    return unicodedata.is_normalized("NFC", text) and all(unicodedata.category(c) != "Cn" for c in set(text))
+
+
 def _row_ranges(sizes: np.ndarray, threads: int) -> list[int]:
     """Bounds of contiguous row ranges of about equal bytes, ``_RANGES_PER_THREAD`` per thread and none past
     ``_RANGE_BYTES`` (a single longer row keeps its own range)."""
@@ -385,10 +393,12 @@ class ByteLevelBpeEncoder:
             raise MemoryError("bpe_model_build_vocab could not allocate the encoder's token table")
         self._tokenizer, self._library, self._model = tokenizer, library, model
         self._added_tokens, self.identity, self.largest_id = tables["added_tokens"], identity, tables["largest_id"]
-        # A row the C side leaves for a code point NFC may change is normalized here and encoded in C again, unless it
-        # holds a character an added token starts with (NFC could join it to the text before or after).
+        # A row the C side leaves for a code point NFC may change is normalized here and encoded in C again, unless an
+        # added token occurs in it (the backend matches added tokens before it normalizes, and NFC may join a token's
+        # last character to the one after it).
         self._normalizer = tokenizer.backend_tokenizer.normalizer if tables["has_nfc"] else None
-        self._added_first = frozenset(token[1][:1] for token in self._added_tokens if token[1])
+        self._added_contents = tuple(token[1] for token in self._added_tokens if token[1])
+        self._added_first = frozenset(content[0] for content in self._added_contents)
 
     def encode_column(
         self, column: pa.Array | pa.ChunkedArray, eos: list[int], cap: int | None, threads: int
@@ -522,17 +532,17 @@ class ByteLevelBpeEncoder:
         cap: int | None,
         threads: int,
     ) -> tuple[list[np.ndarray], int]:
-        """The rows the C encode left, each as ``ids[:cap] + eos``, and the longest of their uncut encodes. A
-        row left for a code point NFC may change, holding no character an added token starts with before or after NFC,
-        is normalized by the tokenizer's own normalizer (the Rust backend lexes that text) and encoded in C again; the
-        rest, and any row the C side leaves again, go through the Rust backend."""
+        """The rows the C encode left, each as ``ids[:cap] + eos``, and the longest of their uncut encodes. A row left
+        for a code point NFC may change, in which no added token occurs, is encoded in C again with the NFC check off,
+        from its NFC text (the text the Rust backend lexes): its own where :func:`_known_nfc` holds, the tokenizer's
+        normalizer's otherwise. NFC never makes an added token, ASCII as each one is, out of other characters. The rest,
+        and any row the C side leaves again, go through the Rust backend."""
         normalized = {}
         if self._normalizer is not None:
             for index, (reason, text) in enumerate(zip(reasons.tolist(), texts, strict=True)):
-                if reason == _FALLBACK_NFC_UNSAFE and self._added_first.isdisjoint(text):
-                    nfc = self._normalizer.normalize_str(text)
-                    if self._added_first.isdisjoint(nfc):
-                        normalized[index] = nfc.encode()
+                if reason == _FALLBACK_NFC_UNSAFE and not self._holds_added_token(text):
+                    nfc = text if _known_nfc(text) else self._normalizer.normalize_str(text)
+                    normalized[index] = nfc.encode()
         encoded, longest = [None] * len(texts), 0
         if normalized:
             data = np.frombuffer(b"".join(normalized.values()) + b"\0", np.uint8)
@@ -557,6 +567,9 @@ class ByteLevelBpeEncoder:
                 longest = max(longest, len(full))
                 encoded[index] = np.array((full if cap is None else full[:cap]) + eos, np.int32)
         return encoded, longest
+
+    def _holds_added_token(self, text: str) -> bool:
+        return not self._added_first.isdisjoint(text) and any(content in text for content in self._added_contents)
 
     def __reduce__(self):
         return resolve_byte_level_bpe_encoder, (self._tokenizer,)

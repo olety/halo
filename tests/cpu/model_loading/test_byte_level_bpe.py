@@ -149,12 +149,24 @@ def test_a_row_with_a_combining_mark_is_normalized_and_encoded_in_c(tokenizer, e
     assert sent == []
 
 
-def test_a_row_with_a_combining_mark_and_an_added_tokens_first_character_goes_to_rust(tokenizer, encoder, monkeypatch):
-    # NFC joins "<" and U+0338 into U+226E: matched before normalization, "<|im_end|>" would not be matched after it.
-    texts = ["x<|im_end|>\u0338", "<\u0338 a", "cafe\u0301 <think>"]
+def test_a_row_with_a_combining_mark_and_an_added_token_goes_to_rust(tokenizer, encoder, monkeypatch):
+    # NFC joins ">" and U+0338 into U+226F: matched before normalization, "<|im_end|>" would not be matched after it.
+    texts = ["x<|im_end|>\u0338", "cafe\u0301 <think>"]
+    # "<" and U+0338 join into U+226E, but no added token occurs: the row stays in C.
+    texts_in_c = ["<\u0338 a", "a <\u0338 <|im_en \u0301", "x<thin\u0301k>"]
     sent = _sent_to_rust(monkeypatch)
-    assert _rows(encoder, texts) == encode_texts(tokenizer, texts)
+    assert _rows(encoder, texts + texts_in_c) == encode_texts(tokenizer, texts + texts_in_c)
     assert sent == texts
+
+
+def test_a_row_python_cannot_normalize_goes_through_the_tokenizers_normalizer(tokenizer, encoder, monkeypatch):
+    # U+16D63 + U+16D68 compose in Unicode 16.0; a Python whose database is older does not know them.
+    texts = ["\U00016d63\U00016d68 cafe\u0301", "x\U000113c2\u0301\U000113b8", "e\u0301 \u212b \u1e0b\u0323"]
+    calls = []
+    normalize = byte_level_bpe._known_nfc
+    monkeypatch.setattr(byte_level_bpe, "_known_nfc", lambda text: calls.append(text) or normalize(text))
+    assert _rows(encoder, texts, threads=2) == encode_texts(tokenizer, texts)
+    assert sorted(calls) == sorted(texts)
 
 
 def test_a_range_the_c_side_wrote_whole_is_returned_as_its_own_buffers(tokenizer, encoder):
