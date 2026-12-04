@@ -27,16 +27,17 @@
 /* The translation unit a compile holds: byte_level_bpe.py compiles the units of a build at once and links them, so the
  * build waits for its slowest unit, not for their sum. BPE_UNIT 0 (unset) holds everything, as one unit; 1 the range
  * encoder, the chunk pool and its workers; 2 the model build; 3 the Qwen2 ASCII lexer; 4 the Qwen2 Unicode lexer; 5 the
- * cased family's ASCII lexers; 6 o200k's Unicode lexer; 7 Tekken's. Every unit holds the shared helpers above the
- * lexers, and the compiler emits only those its own code calls. Across units, a lexer is a hidden symbol. */
+ * cased family's ASCII lexers; 6 o200k's Unicode lexer; 7 Tekken's; 8 the vocabulary's build and check; 9 the merge and
+ * the shared long-word cache. Every unit holds the shared helpers, and the compiler emits only those its own code
+ * calls. A function one unit defines for another (BPE_CROSS_UNIT) is a hidden symbol. */
 #ifndef BPE_UNIT
 #define BPE_UNIT 0
 #endif
 #define BPE_UNIT_HOLDS(u) (BPE_UNIT == 0 || BPE_UNIT == (u))
 #if BPE_UNIT == 0
-#define BPE_LEXER static
+#define BPE_CROSS_UNIT static
 #else
-#define BPE_LEXER __attribute__((visibility("hidden")))
+#define BPE_CROSS_UNIT __attribute__((visibility("hidden")))
 #endif
 
 #include <limits.h>
@@ -610,7 +611,15 @@ static int bpe_worker_ensure_merge_scratch(bpe_worker_t *w, int64_t n) {
     return BPE_OK;
 }
 
-static int bpe_merge_word_core(
+#if BPE_UNIT != 0
+BPE_CROSS_UNIT int bpe_merge_word_core(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *p,
+                                       int64_t n, int32_t cap_toks[BPE_L1_TOK_MAX], int32_t *cap_ntok);
+BPE_CROSS_UNIT int bpe_emit_long_word_cached(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink,
+                                             const uint8_t *p, int64_t n, uint64_t h);
+#endif
+
+#if BPE_UNIT_HOLDS(9)
+BPE_CROSS_UNIT int bpe_merge_word_core(
     const bpe_model_t *m,
     bpe_worker_t      *w,
     bpe_row_sink_t    *sink,
@@ -724,7 +733,9 @@ static int bpe_merge_word_core(
     *cap_ntok = ntok;
     return 0;
 }
+#endif
 
+#if BPE_UNIT_HOLDS(9)
 static inline int bpe_word_entry_holds(const bpe_word_entry_t *e, uint64_t h, const uint8_t *p, int64_t n) {
     return e->hash == h && e->len == (int32_t)n && memcmp((const uint8_t *)(e->ids + e->ntok), p, (size_t)n) == 0;
 }
@@ -769,7 +780,7 @@ static void bpe_word_cache_publish(
 }
 
 /* A long word through the shared cache: its published ids, or its merge, published when the sink took every id. */
-static int bpe_emit_long_word_cached(
+BPE_CROSS_UNIT int bpe_emit_long_word_cached(
     const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *p, int64_t n, uint64_t h
 ) {
     const bpe_word_cache_t *c = w->word_cache;
@@ -794,6 +805,7 @@ static int bpe_emit_long_word_cached(
     }
     return 0;
 }
+#endif
 
 static int bpe_is_self_token(
     const bpe_model_t *m, bpe_worker_t *w, const uint8_t *p, int64_t n, int32_t want_id
@@ -1058,7 +1070,7 @@ static inline int64_t bpe_match_contraction_uni(const uint8_t *t, int64_t pos, i
  * ============================================================================================ */
 
 #if BPE_UNIT_HOLDS(3)
-BPE_LEXER int bpe_lex_qwen2_ascii_plain(
+BPE_CROSS_UNIT int bpe_lex_qwen2_ascii_plain(
     const bpe_model_t *m,
     bpe_worker_t      *w,
     bpe_row_sink_t    *sink,
@@ -1128,7 +1140,7 @@ BPE_LEXER int bpe_lex_qwen2_ascii_plain(
 #endif
 
 #if BPE_UNIT_HOLDS(4)
-BPE_LEXER int bpe_lex_qwen2_unicode(
+BPE_CROSS_UNIT int bpe_lex_qwen2_unicode(
     const bpe_model_t       *m,
     bpe_worker_t            *w,
     bpe_row_sink_t          *sink,
@@ -1737,7 +1749,7 @@ static inline int bpe_lex_o200k_unicode_impl(
 }
 
 #if BPE_UNIT_HOLDS(5)
-BPE_LEXER int bpe_lex_o200k_ascii_plain(
+BPE_CROSS_UNIT int bpe_lex_o200k_ascii_plain(
     const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink,
     const uint8_t *t, int64_t n, uint8_t *fb_reason
 ) {
@@ -1746,7 +1758,7 @@ BPE_LEXER int bpe_lex_o200k_ascii_plain(
 #endif
 
 #if BPE_UNIT_HOLDS(5)
-BPE_LEXER int bpe_lex_tekken_ascii_plain(
+BPE_CROSS_UNIT int bpe_lex_tekken_ascii_plain(
     const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink,
     const uint8_t *t, int64_t n, uint8_t *fb_reason
 ) {
@@ -1755,7 +1767,7 @@ BPE_LEXER int bpe_lex_tekken_ascii_plain(
 #endif
 
 #if BPE_UNIT_HOLDS(6)
-BPE_LEXER int bpe_lex_o200k_unicode(
+BPE_CROSS_UNIT int bpe_lex_o200k_unicode(
     const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink,
     const uint8_t *t, int64_t n, const bpe_encode_opts_t *opts, int check_added, uint8_t *fb_reason
 ) {
@@ -1764,7 +1776,7 @@ BPE_LEXER int bpe_lex_o200k_unicode(
 #endif
 
 #if BPE_UNIT_HOLDS(7)
-BPE_LEXER int bpe_lex_tekken_unicode(
+BPE_CROSS_UNIT int bpe_lex_tekken_unicode(
     const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink,
     const uint8_t *t, int64_t n, const bpe_encode_opts_t *opts, int check_added, uint8_t *fb_reason
 ) {
@@ -1775,19 +1787,19 @@ BPE_LEXER int bpe_lex_tekken_unicode(
 
 #if BPE_UNIT != 0
 #if BPE_FAMILY_QWEN2
-BPE_LEXER int bpe_lex_qwen2_ascii_plain(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
+BPE_CROSS_UNIT int bpe_lex_qwen2_ascii_plain(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
                                         int64_t n, uint8_t *fb_reason);
-BPE_LEXER int bpe_lex_qwen2_unicode(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
+BPE_CROSS_UNIT int bpe_lex_qwen2_unicode(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
                                     int64_t n, const bpe_encode_opts_t *opts, int check_added, uint8_t *fb_reason);
 #endif
 #if BPE_FAMILY_CASED
-BPE_LEXER int bpe_lex_o200k_ascii_plain(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
+BPE_CROSS_UNIT int bpe_lex_o200k_ascii_plain(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
                                         int64_t n, uint8_t *fb_reason);
-BPE_LEXER int bpe_lex_tekken_ascii_plain(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
+BPE_CROSS_UNIT int bpe_lex_tekken_ascii_plain(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
                                          int64_t n, uint8_t *fb_reason);
-BPE_LEXER int bpe_lex_o200k_unicode(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
+BPE_CROSS_UNIT int bpe_lex_o200k_unicode(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
                                     int64_t n, const bpe_encode_opts_t *opts, int check_added, uint8_t *fb_reason);
-BPE_LEXER int bpe_lex_tekken_unicode(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
+BPE_CROSS_UNIT int bpe_lex_tekken_unicode(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
                                      int64_t n, const bpe_encode_opts_t *opts, int check_added, uint8_t *fb_reason);
 #endif
 #endif
@@ -2135,6 +2147,16 @@ void bpe_worker_free(bpe_worker_t *w) {
 }
 #endif
 
+static uint64_t bpe_pow2_for_load75(uint64_t n) {
+    uint64_t need = n + (n / 3u) + 16u;
+    uint64_t cap = 16u;
+    while (cap < need) {
+        if (cap > (UINT64_MAX >> 1)) return 0;
+        cap <<= 1;
+    }
+    return cap;
+}
+
 #if BPE_UNIT_HOLDS(2)
 /* ---- Flat sorted-edge ASCII trie builder ---- */
 
@@ -2249,16 +2271,6 @@ static int bpe_cmp_added_desc_len(const void *pa, const void *pb) {
     if (b->len != a->len) return (b->len > a->len) ? 1 : -1;
     if (a->id != b->id) return (a->id < b->id) ? -1 : 1;
     return 0;
-}
-
-static uint64_t bpe_pow2_for_load75(uint64_t n) {
-    uint64_t need = n + (n / 3u) + 16u;
-    uint64_t cap = 16u;
-    while (cap < need) {
-        if (cap > (UINT64_MAX >> 1)) return 0;
-        cap <<= 1;
-    }
-    return cap;
 }
 
 static inline uint8_t bpe_probe_u16_cls(const uint8_t *s1, const uint8_t *s2, uint32_t cp) {
@@ -2492,6 +2504,9 @@ bpe_model_t *bpe_model_create(
     );
 }
 
+#endif
+
+#if BPE_UNIT_HOLDS(8)
 typedef struct {
     const bpe_model_t *m;
     const uint8_t     *tokens;

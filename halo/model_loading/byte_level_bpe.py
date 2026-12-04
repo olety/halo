@@ -97,9 +97,9 @@ _FAMILY_FLAGS = {
     "cased": ("-DBPE_FAMILY_QWEN2=0", "-DBPE_FAMILY_CASED=1"),
 }
 # The translation units of a family's build (byte_level_bpe.c's BPE_UNIT), compiled at once: the range encoder and
-# its pool, the model build, and the family's lexers; each at -O1, which encodes within a few per cent of -O2 and
+# its pool, the model build, the family's lexers, the vocabulary's build and the merge; each at -O1, which encodes within a few per cent of -O2 and
 # compiles in about 0.6 of its time.
-_FAMILY_UNITS = {"qwen2": (1, 2, 3, 4), "cased": (1, 2, 5, 6, 7)}
+_FAMILY_UNITS = {"qwen2": (1, 2, 3, 4, 8, 9), "cased": (1, 2, 5, 6, 7, 8, 9)}
 _UNIT_OPTIMIZATION = "-O1"
 # The encoder builds prebuild_byte_level_bpe_encoder started; the next resolve or join takes them.
 _prebuilds: list["_Prebuild"] = []

@@ -133,7 +133,7 @@ def test_native_compile_units_off_compiles_the_encoder_as_one_unit(monkeypatch):
     byte_level_bpe.start_byte_level_bpe_compile("qwen2")
     _off(monkeypatch, env.NATIVE_COMPILE_UNITS)
     byte_level_bpe.start_byte_level_bpe_compile("qwen2")
-    assert [len(args[3]) for args in started] == [4, 0]
+    assert [bool(args[3]) for args in started] == [True, False]
 
 
 def test_encoder_prebuild_off_starts_no_build_thread(monkeypatch):
