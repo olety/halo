@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from halo.kernels import frozen_fp8_linear_sm100 as mx
+from halo.kernels.frozen_fp8_linear import FrozenFP8Weight
 from halo.kernels.frozen_fp8_linear_sm100 import MXFP8Weight
 from halo.models import fused_lora_block
 from halo.models.fused_lora_block import (
@@ -128,3 +129,46 @@ def test_where_both_formats_are_refused_the_frozen_base_stays_bf16(sm100, caplog
     )
     assert all(base.weight.numel() > 0 for base in _bases(model))
     assert torch.equal(loss, bf16_loss) and all(torch.equal(grads[n], bf16_grads[n]) for n in bf16_grads)
+
+
+@pytest.mark.parametrize(
+    ("capability", "chosen"),
+    [((9, 0), FrozenFP8Weight), ((10, 0), MXFP8Weight), ((10, 3), MXFP8Weight), ((12, 0), None), ((8, 9), None)],
+    ids=["sm90", "sm100", "sm103", "sm120", "sm89"],
+)
+def test_the_device_capability_picks_the_frozen_base_format_through_the_model(caplog, monkeypatch, capability, chosen):
+    """The capability decides through the model, both real refusals asked about a CUDA device: SM90 the 1x128 x 128x128
+    blocks, SM100 and SM103 MXFP8 (its start-up GEMM, the GPU's own check, taken as passed), any other device the bf16
+    block with one warning naming both reasons and the step the bf16 step bit for bit. The FP8 legs are the negative
+    control: there the step is not the bf16 one."""
+    blockwise, mxfp8 = fused_lora_block.blockwise_fp8_refusal, fused_lora_block.mxfp8_refusal
+    cuda = torch.device("cuda", 0)
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    monkeypatch.setattr(mx, "_startup_gemm_refusal", lambda device: None)  # no GPU here: the check passes
+    monkeypatch.setattr(fused_lora_block, "blockwise_fp8_refusal", lambda device: blockwise(cuda))
+    monkeypatch.setattr(fused_lora_block, "mxfp8_refusal", lambda device: mxfp8(cuda))
+    caplog.set_level(logging.INFO, logger=LOG)
+    monkeypatch.delenv(FP8_SWITCH, raising=False)
+    bf16_loss, bf16_grads = _step(_model())
+    caplog.clear()
+    monkeypatch.setenv(FP8_SWITCH, "1")
+    model = _model()
+    loss, grads = _step(model)
+    line = _switch_line(caplog)
+    weights = [getattr(base, "_halo_fused_lora_block_fp8_weight", None) for base in _bases(model)]
+    if chosen is None:
+        sm = f"SM{capability[0]}{capability[1]}"
+        assert line.levelno == logging.WARNING
+        assert line.getMessage() == (
+            f"{SWITCH_LINE} bf16 (HALO_FUSED_LORA_BLOCK_FP8=1, but {sm}: torch's 1x128 x 128x128 block-scaled GEMM "
+            f"runs on SM90 (H100, H200) only; and MXFP8: {sm}: the MXFP8 1x32 block-scaled GEMM runs on SM100 "
+            "(B200, B300) only)."
+        )
+        assert weights == [None] * len(weights) and all(base.weight.numel() > 0 for base in _bases(model))
+        assert torch.equal(loss, bf16_loss) and all(torch.equal(grads[n], bf16_grads[n]) for n in bf16_grads)
+    else:
+        assert line.levelno == logging.INFO
+        assert line.getMessage().startswith(f"{SWITCH_LINE} FP8 (HALO_FUSED_LORA_BLOCK_FP8=1) in 2 of 2 layers")
+        assert all(isinstance(weight, chosen) for weight in weights)
+        assert not torch.equal(loss, bf16_loss)
