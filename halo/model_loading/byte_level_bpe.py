@@ -493,8 +493,8 @@ class ByteLevelBpeEncoder:
         outputs: ctypes.Array,
         buffers: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
     ) -> list[tuple[np.ndarray, np.ndarray]]:
-        """The kept rows as pieces, one per row range: the range's own C buffers, uncopied, where it left no row to
-        :meth:`_encode_fallbacks` and none empty; otherwise the range rebuilt, those rows spliced in, empty rows out."""
+        """The kept rows as pieces, in order, none copied: a row range's own C buffers where it left no row to
+        :meth:`_encode_fallbacks` and none empty; otherwise :func:`_range_pieces` around those rows."""
         longest = max(output.longest_uncut for output in outputs)
         fallback_rows, reasons = (
             np.concatenate([buffer[: output.n_fallback] for output, buffer in zip(outputs, column, strict=True)])
@@ -514,17 +514,8 @@ class ByteLevelBpeEncoder:
         ):
             if not output.n_fallback and not output.n_empty:
                 pieces.append((range_ids[: output.ids_len], row_offsets))
-                continue
-            kept = [
-                spliced[row] if row in spliced else range_ids[row_offsets[row - first] : row_offsets[row - first + 1]]
-                for row in range(first, last)
-            ]
-            kept = [ids for ids in kept if len(ids)]
-            if kept:
-                lengths = np.fromiter(map(len, kept), np.int64, len(kept))
-                pieces.append(
-                    (np.concatenate(kept).astype(np.int32), np.concatenate(([0], np.cumsum(lengths))).astype(np.int32))
-                )
+            else:
+                pieces += _range_pieces(range_ids, row_offsets[: last - first + 1], first, spliced)
         self._tokenizer._eventual_warn_about_too_long_sequence(range(longest), None, True)
         return pieces
 
@@ -577,6 +568,26 @@ class ByteLevelBpeEncoder:
 
     def __reduce__(self):
         return resolve_byte_level_bpe_encoder, (self._tokenizer,)
+
+
+def _range_pieces(
+    range_ids: np.ndarray, row_offsets: np.ndarray, first: int, spliced: dict[int, np.ndarray]
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """The kept rows of the row range starting at row ``first`` as pieces, its ids uncopied: each run of rows the C side
+    wrote is a view of ``range_ids`` with its offsets rebased to 0; a row it wrote no id for (one it left, or one left
+    empty) is ``spliced``'s ids for that row as a piece of its own, or nothing where it has none."""
+    pieces = []
+    start = 0
+    rows = len(row_offsets) - 1
+    for row in [*np.flatnonzero(row_offsets[1:] == row_offsets[:-1]).tolist(), rows]:
+        if row > start:
+            low = row_offsets[start]
+            pieces.append((range_ids[low : row_offsets[row]], row_offsets[start : row + 1] - low))
+        ids = spliced.get(first + row) if row < rows else None
+        if ids is not None and len(ids):
+            pieces.append((ids, np.array([0, len(ids)], np.int32)))
+        start = row + 1
+    return pieces
 
 
 def _build_encoder(

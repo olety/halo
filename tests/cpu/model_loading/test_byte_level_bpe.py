@@ -173,10 +173,25 @@ def test_a_row_python_cannot_normalize_goes_through_the_tokenizers_normalizer(to
 def test_a_range_the_c_side_wrote_whole_is_returned_as_its_own_buffers(tokenizer, encoder):
     texts = ["plain words"] * 50 + ["cafe\u0301 <think>"] + ["more words"] * 50
     pieces = encoder.encode_column(pa.array(texts, pa.large_string()), [], None, 2)
-    # Two threads, four ranges each: the range holding the row Rust encodes is rebuilt, the others are C's buffers.
-    assert len(pieces) == 8
-    assert sum(ids.base is not None for ids, _ in pieces) == 7
+    # Two threads, four ranges each: the range holding the row Rust encodes is cut around it into two views of its
+    # buffer, that row's ids a piece between them; the other ranges are C's buffers whole.
+    assert len(pieces) == 10
+    assert sum(ids.base is not None for ids, _ in pieces) == 9
     assert _rows(encoder, texts, threads=2) == encode_texts(tokenizer, texts)
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+def test_ranges_with_fallback_and_empty_rows_keep_every_other_row_as_a_view(tokenizer, encoder, threads):
+    rows = ["cafe\u0301", "", "a <think> b", "x", "\u00e9\u0301 y", None, "zzz", "cafe\u0301 <think>"]
+    texts = [rows[(7 * index) % len(rows)] for index in range(400)]
+    kept = [text for text in texts if text]
+    eos = [tokenizer.eos_token_id]
+    pieces = encoder.encode_column(pa.array(texts, pa.large_string()), [], None, threads)
+    assert all(len(offsets) > 1 and (np.diff(offsets) > 0).all() for _, offsets in pieces)
+    assert _rows(encoder, texts, (), None, threads) == encode_texts(tokenizer, kept)
+    assert _rows(encoder, texts, eos, 5, threads) == [ids[:5] + eos for ids in encode_texts(tokenizer, kept)]
+    assert _rows(encoder, texts, eos, 0, threads) == [eos] * len(kept)
+    assert _rows(encoder, texts, (), 0, threads) == []
 
 
 def test_a_batch_holding_each_text_twice_encodes_both_copies_alike(tokenizer, encoder):
