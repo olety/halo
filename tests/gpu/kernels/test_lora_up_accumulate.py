@@ -1,8 +1,9 @@
 #!/usr/bin/env python
-"""The streamed LoRA up projection against ``torch.addmm`` (cuBLAS) bit for bit, where it runs (SM90): exact and inexact
-scalings, ranks 16 to 256, row counts on both sides of the 64-row tile and up to 20,480, widths from GQA's 256 to an MLP's
-19,968, a zero product over a -0.0 base and a base near the bf16 maximum; the first-use probe's verdict; the
-single-rounding form as the control the comparison must catch; and ``addmm``'s own result wherever it refuses.
+"""The streamed LoRA up projection against ``torch.addmm`` (cuBLAS) bit for bit on a device it was measured on, at every
+rank up to that device's largest: exact and inexact scalings, row counts on both sides of the 64-row tile and up to
+20,480, widths from GQA's 256 to an MLP's 19,968, a zero product over a -0.0 base and a base near the bf16 maximum; the
+first-use probe's verdict; the single-rounding form as the control the comparison must catch; and ``addmm``'s own result
+above the largest rank and on every other device.
 
 Run: torchrun --nproc_per_node=1 tests/gpu/kernels/test_lora_up_accumulate.py
 """
@@ -15,7 +16,7 @@ from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
 
 _SCALINGS = (0.5, 2.0, 4.0, 0.3, 1.5)
-_RANKS = (16, 64, 256)
+_RANKS = (16, 32, 64, 128, 256)
 _ROWS = (1, 63, 64, 65, 1024, 16384, 20480)
 _WIDTHS = (256, 6656, 19968)
 
@@ -36,9 +37,9 @@ def _differing(got: torch.Tensor, want: torch.Tensor) -> int:
     return int((got.view(torch.int16) != want.view(torch.int16)).sum())
 
 
-def check_the_stream_equals_addmm_bit_for_bit() -> None:
+def check_the_stream_equals_addmm_bit_for_bit(max_rank: int) -> None:
     for scaling in _SCALINGS:
-        for rank in _RANKS:
+        for rank in (r for r in _RANKS if r <= max_rank):
             for cols in _WIDTHS:
                 for rows in _ROWS:
                     base, h, lora_b = _operands(rows, cols, rank)
@@ -74,8 +75,8 @@ def check_the_first_use_probe_finds_the_stream_equal() -> None:
     assert len(up._probe_verdicts) == 2 and all(up._probe_verdicts.values()), up._probe_verdicts
 
 
-def check_a_refused_call_keeps_addmms_result() -> None:
-    base, h, lora_b = _operands(64, 256, 64)
+def check_a_refused_call_keeps_addmms_result(rank: int) -> None:
+    base, h, lora_b = _operands(64, 256, rank)
     reason = lora_up_accumulate_refusal(base, h, lora_b)
     log(f"  refused here: {reason}")
     assert reason is not None
@@ -85,12 +86,19 @@ def check_a_refused_call_keeps_addmms_result() -> None:
 @gpu_test_main(exact_world_size=1, prefix="lora_up_accumulate", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
-    if torch.cuda.get_device_capability()[0] != 9:
-        record_check(checks, "refused_off_sm90_keeps_addmm", check_a_refused_call_keeps_addmms_result)
+    max_rank = up.MEASURED_MAX_RANK.get(torch.cuda.get_device_capability())
+    if max_rank is None:
+        record_check(checks, "unmeasured_device_keeps_addmm", lambda: check_a_refused_call_keeps_addmms_result(64))
         return {"checks": checks}
-    record_check(checks, "stream_equals_addmm", check_the_stream_equals_addmm_bit_for_bit)
+    record_check(checks, "stream_equals_addmm", lambda: check_the_stream_equals_addmm_bit_for_bit(max_rank))
     record_check(checks, "comparison_catches_one_rounding", check_the_comparison_catches_one_rounding)
     record_check(checks, "first_use_probe", check_the_first_use_probe_finds_the_stream_equal)
+    if max_rank + up.RANK_MULTIPLE <= max(_RANKS):
+        record_check(
+            checks,
+            "above_the_largest_rank_keeps_addmm",
+            lambda: check_a_refused_call_keeps_addmms_result(max_rank + up.RANK_MULTIPLE),
+        )
     return {"checks": checks}
 
 

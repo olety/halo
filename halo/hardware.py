@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Collection
 from dataclasses import dataclass
 
 import torch
@@ -36,6 +37,27 @@ def is_hopper_gpu() -> bool:
 def supports_flash_attention() -> bool:
     """Ampere (SM80) or newer, the floor of every FlashAttention build."""
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
+
+
+def cuda_capability(device: torch.device) -> tuple[int, int] | None:
+    """``device``'s compute capability as ``(major, minor)``: None off CUDA and on ROCm, whose gfx-derived pairs would
+    read as SM numbers; an unindexed device reads the current one. Uncached: each kernel's refusal caches its verdict."""
+    if device.type != "cuda" or torch.version.hip:
+        return None
+    return torch.cuda.get_device_capability(device.index if device.index is not None else torch.cuda.current_device())
+
+
+def unmeasured_refusal(device: torch.device, measured: Collection[tuple[int, int]], what: str) -> str | None:
+    """Why ``what`` does not run on ``device``, or None on CPU and on a compute capability in ``measured``: a kernel
+    switch runs only on the capabilities it was measured on, and every other device takes the stock path."""
+    if device.type == "cpu":
+        return None
+    capability = cuda_capability(device)
+    if capability in measured:
+        return None
+    named = f"SM{capability[0]}{capability[1]}" if capability else f"device {device.type}"
+    listed = ", ".join(f"SM{major}{minor}" for major, minor in sorted(measured))
+    return f"{named}: {what} is unmeasured on this device (measured on {listed})"
 
 
 def supports_grouped_mm() -> bool:

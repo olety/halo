@@ -1,6 +1,6 @@
-"""A LoRA linear's up projection ``base + scaling * h @ lora_B^T`` as one streaming Triton pass on SM90: each output tile
-reads its ``base`` tile once and writes once, where torch's ``addmm`` copies ``base`` into a new output and then runs a
-beta=1 GEMM over it. It rounds ``scaling * acc`` to bf16 before adding ``base``, as cuBLAS's SM90 kernel does; a probe at
+"""A LoRA linear's up projection ``base + scaling * h @ lora_B^T`` as one streaming Triton pass: each output tile reads
+its ``base`` tile once and writes once, where torch's ``addmm`` copies ``base`` into a new output and then runs a beta=1
+GEMM over it. It rounds ``scaling * acc`` to bf16 before adding ``base``, as cuBLAS's SM90 and SM100 kernels do; a probe at
 first use per scaling, rank and width checks the two agree bit for bit, and a refusal or a mismatch keeps ``addmm``."""
 
 from __future__ import annotations
@@ -12,19 +12,22 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag
+from halo.hardware import cuda_capability, unmeasured_refusal
 
 logger = logging.getLogger(__name__)
 
 # ``HALO_LORA_UP_STREAM=0`` keeps torch's addmm everywhere.
 _STREAM_ENABLED = env_flag("HALO_LORA_UP_STREAM", True)
-# Ranks the stream takes: tl.dot needs a multiple of 16; up to the largest it was measured faster than addmm on an H200
-# (2.6x at rank 16 to 1.1x at 256, width >= 4096) and bit-equal to it.
+# Ranks the stream takes are multiples of 16 (tl.dot's inner step) up to the largest at which it was measured faster
+# than addmm, per compute capability it was measured on (bit-equal to addmm on both): the H200 from 2.6x at rank 16 to
+# 1.1x at 256, the B200 1.4x at rank 64, within 7 % at 128 and slower at 256 (widths >= 4096).
 RANK_MULTIPLE = 16
-MAX_RANK = 256
+MEASURED_MAX_RANK = {(9, 0): 256, (10, 0): 64}
 # Row counts of the first-use probe, each against torch.addmm on its own random operands.
 _PROBE_ROWS = (1, 127, 1024, 4096)
 
 _probe_verdicts: dict[tuple[int, float, int, int], bool] = {}
+_warned_unmeasured: set[int] = set()
 
 
 # Not specialized on the row count, so a new token count compiles no new variant.
@@ -120,12 +123,12 @@ def _lora_up_accumulate_fake(
     return torch.empty_like(base)
 
 
-def _operand_refusal(base: torch.Tensor, h: torch.Tensor, lora_b: torch.Tensor) -> str | None:
+def _operand_refusal(base: torch.Tensor, h: torch.Tensor, lora_b: torch.Tensor, max_rank: int) -> str | None:
     if not base.dtype == h.dtype == lora_b.dtype == torch.bfloat16:
         return f"dtypes {base.dtype}, {h.dtype}, {lora_b.dtype}: the stream is bf16 only"
     rank = h.shape[-1]
-    if not rank or rank % RANK_MULTIPLE or rank > MAX_RANK:
-        return f"rank {rank}: the stream takes multiples of {RANK_MULTIPLE} up to {MAX_RANK}"
+    if not rank or rank % RANK_MULTIPLE or rank > max_rank:
+        return f"rank {rank}: the stream takes multiples of {RANK_MULTIPLE} up to {max_rank} on this device"
     if base.dim() != 2 or h.shape[0] != base.shape[0] or lora_b.shape != (base.shape[1], rank):
         return f"shapes {tuple(base.shape)}, {tuple(h.shape)}, {tuple(lora_b.shape)}: not base [M, N], h [M, r], lora_B [N, r]"
     if not (base.is_contiguous() and h.is_contiguous() and lora_b.is_contiguous()):
@@ -133,16 +136,24 @@ def _operand_refusal(base: torch.Tensor, h: torch.Tensor, lora_b: torch.Tensor) 
     return None
 
 
-def lora_up_accumulate_refusal(base: torch.Tensor, h: torch.Tensor, lora_b: torch.Tensor) -> str | None:
-    """Why the stream does not run on these operands, or None."""
+def _device_refusal(device: torch.device) -> str | None:
+    """Why the stream does not run on ``device``, or None; an unmeasured CUDA device is logged once as a warning."""
     if not _STREAM_ENABLED:
         return "HALO_LORA_UP_STREAM=0"
-    if not base.is_cuda:
-        return f"device {base.device.type}: the stream is a CUDA kernel"
-    major, minor = torch.cuda.get_device_capability(base.device)
-    if major != 9:
-        return f"SM{major}{minor}: the stream's rounding is checked against cuBLAS's SM90 kernel only"
-    return _operand_refusal(base, h, lora_b)
+    if device.type != "cuda":
+        return f"device {device.type}: the stream is a CUDA kernel"
+    unmeasured = unmeasured_refusal(device, MEASURED_MAX_RANK, "the LoRA up-projection stream")
+    if unmeasured is not None and device.index not in _warned_unmeasured:
+        _warned_unmeasured.add(device.index)
+        logger.warning(f"{unmeasured}; the LoRA up projection keeps torch.addmm there.")
+    return unmeasured
+
+
+def lora_up_accumulate_refusal(base: torch.Tensor, h: torch.Tensor, lora_b: torch.Tensor) -> str | None:
+    """Why the stream does not run on these operands, or None."""
+    return _device_refusal(base.device) or _operand_refusal(
+        base, h, lora_b, MEASURED_MAX_RANK[cuda_capability(base.device)]
+    )
 
 
 def _probe(device: torch.device, scaling: float, rank: int, cols: int) -> bool:
