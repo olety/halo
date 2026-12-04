@@ -36,12 +36,12 @@ from halo.data.pipeline.map_cache_key import (
 )
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
 from halo.data.sources.dataset_cache import publish_cached_download
-from halo.env import env_int
+from halo.env import UNKEYED_SCRATCH_TRANSFORMS, env_int, fast_path_on
 from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
+from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -427,6 +427,13 @@ def coordinated_dataset_operation(
     return result
 
 
+def transform_takes_key() -> bool:
+    """Whether a coordinated transform here is named by a content key: everywhere but a single-process
+    :func:`scratch_dataset_maps` block, whose rows no later run and no other rank reads (``HALO_UNKEYED_SCRATCH_TRANSFORMS``
+    off keys those too)."""
+    return _scratch_cache_dir is None or is_multi_rank_run() or not fast_path_on(UNKEYED_SCRATCH_TRANSFORMS)
+
+
 @contextlib.contextmanager
 def scratch_dataset_maps(staging_dir: str):
     """Every map inside the block writes under ``staging_dir``, removed on exit, including maps that would otherwise
@@ -501,7 +508,7 @@ def coordinated_dataset_transform(
     dataset: Dataset,
     transform: Callable[[], Dataset],
     operation_name: str,
-    cache_key_extras: dict | str,
+    cache_key_extras: dict | str | Callable[[], dict | str],
     *,
     write_shards: int = 1,
 ) -> Dataset:
@@ -509,11 +516,15 @@ def coordinated_dataset_transform(
     fingerprints) once per filesystem scope, publishing it for other ranks and later runs. ``transform`` runs on the
     load rank alone, so it issues no collective. Above 1, ``write_shards`` writes the result as that many files (at
     most one per row) on as many threads. ``cache_key_extras``: the extras, or their fingerprint taken before
-    (:func:`transform_cache_name`)."""
+    (:func:`transform_cache_name`), or a callable returning either, called only where the transform takes a key
+    (:func:`transform_takes_key`); elsewhere it is named afresh."""
     run_token = broadcast_from_rank0(uuid.uuid4().hex)
-    target = os.path.join(
-        ensure_cache_dir(), transform_cache_name(operation_name, dataset, cache_key_extras, run_token)
-    )
+    if transform_takes_key():
+        extras = cache_key_extras() if callable(cache_key_extras) else cache_key_extras
+        name = transform_cache_name(operation_name, dataset, extras, run_token)
+    else:
+        name = f"transform-{run_token}"
+    target = os.path.join(ensure_cache_dir(), name)
 
     def prepare_into(tmp_path: str) -> None:
         # Named like the publish's own temp dirs, so its stale-publish reaper collects one a crash left.

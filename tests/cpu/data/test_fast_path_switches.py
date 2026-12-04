@@ -11,6 +11,8 @@ import pyarrow.parquet as pq
 import pytest
 
 from halo import env
+from halo.data.pipeline import coordinated_map
+from halo.data.pipeline.coordinated_map import scratch_dataset_maps
 from halo.data.pipeline.map_cache_key import kwargs_fingerprint
 from halo.data.preprocessed import prepare_dataset_tool, tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -336,7 +338,9 @@ def _transform_extras(monkeypatch) -> list:
     monkeypatch.setattr(
         tokenization,
         "coordinated_dataset_transform",
-        lambda *args, **kwargs: extras.append(args[3]) or transform(*args, **kwargs),
+        lambda *args, **kwargs: (
+            extras.append(args[3]() if callable(args[3]) else args[3]) or transform(*args, **kwargs)
+        ),
     )
     return extras
 
@@ -370,6 +374,35 @@ def test_an_early_key_taken_before_the_lazy_tokenizer_loaded_is_taken_again_once
     finally:
         byte_level_bpe.join_byte_level_bpe_prebuilds()
         gc.unfreeze()
+
+
+def test_a_transform_takes_a_key_except_in_a_single_process_scratch_scope(tmp_path, monkeypatch):
+    assert coordinated_map.transform_takes_key()
+    with scratch_dataset_maps(str(tmp_path / "scratch")):
+        assert not coordinated_map.transform_takes_key()
+        _off(monkeypatch, env.UNKEYED_SCRATCH_TRANSFORMS)
+        assert coordinated_map.transform_takes_key()
+
+
+def _bake_in_scratch(path: str, tokenizer, scratch) -> list[list[int]]:
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=2)
+    source = (load_parquet_in_memory(path) or load_dataset_from_source(path))["train"]
+    with scratch_dataset_maps(str(scratch)):
+        return list(tokenize_dataset(source, tokenizer, config)["input_ids"])
+
+
+def test_unkeyed_scratch_transforms_off_keys_the_one_call_bake_inside_a_scratch_scope(tmp_path, monkeypatch):
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    path = _source(tmp_path)
+    extras, early_key = tokenization._one_call_key_extras, tokenization._EarlyCacheKey
+    monkeypatch.setattr(tokenization, "_one_call_key_extras", _never)
+    monkeypatch.setattr(tokenization, "_EarlyCacheKey", _never)
+    unkeyed = _bake_in_scratch(path, tokenizer, tmp_path / "scratch-on")
+    taken = []
+    monkeypatch.setattr(tokenization, "_one_call_key_extras", lambda *args: taken.append(1) or extras(*args))
+    monkeypatch.setattr(tokenization, "_EarlyCacheKey", early_key)
+    _off(monkeypatch, env.UNKEYED_SCRATCH_TRANSFORMS)
+    assert _bake_in_scratch(path, tokenizer, tmp_path / "scratch-off") == unkeyed and taken
 
 
 if __name__ == "__main__":

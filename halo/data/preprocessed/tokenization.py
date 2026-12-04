@@ -31,6 +31,7 @@ from halo.data.pipeline.coordinated_map import (
     coordinated_map,
     file_backed,
     resolve_map_num_proc,
+    transform_takes_key,
 )
 from halo.data.pipeline.map_cache_key import function_cache_id, kwargs_fingerprint
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
@@ -339,7 +340,10 @@ def _bake_in_one_call(
     tokenizer, the knobs and the bake's code (the encoder left out); every rank then reads those files."""
     threads = resolve_map_num_proc(config.num_proc)
     bake = functools.partial(bake_text_rows, dataset, tokenizer, encoder, **_one_call_knobs(config), threads=threads)
-    extras = early_key.fingerprint() if early_key is not None else _one_call_key_extras(tokenizer, config)
+
+    def extras() -> dict | str:
+        return early_key.fingerprint() if early_key is not None else _one_call_key_extras(tokenizer, config)
+
     shards = threads if fast_path_on(BAKE_WRITE_SHARDS) else 1
     return coordinated_dataset_transform(dataset, bake, f"tokenizing {split_name}", extras, write_shards=shards)
 
@@ -404,10 +408,14 @@ def tokenize_dataset(
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
     text = config.mode == "text"
     per_row_reason = _per_row_text_reason(dataset, tokenizer) if text else None
-    # The one-call bake's key, taken while the encoder builds; joined before any fork, used where the bake runs.
+    # The one-call bake's key, where it takes one, taken while the encoder builds; joined before any fork.
     early_key = (
         _EarlyCacheKey(tokenizer, config)
-        if text and per_row_reason is None and fast_path_on(TEXT_BAKE_ONE_CALL) and fast_path_on(EARLY_CACHE_KEY)
+        if text
+        and per_row_reason is None
+        and fast_path_on(TEXT_BAKE_ONE_CALL)
+        and fast_path_on(EARLY_CACHE_KEY)
+        and transform_takes_key()
         else None
     )
     encoder = resolve_byte_level_bpe_encoder(tokenizer) if text and per_row_reason is None else None
