@@ -69,6 +69,7 @@ typedef struct {
     int64_t        cap;
     int32_t        has_cap;
     int32_t        encode_special_tokens;
+    int32_t        use_piece_cache; /* 0: the workers gemma_encode_chunks creates keep no piece cache */
 } gemma_encode_opts_t;
 
 typedef struct {

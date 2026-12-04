@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 from multiprocess.reduction import ForkingPickler
 from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
+from halo.env import TOKENIZER_SIGNER_PROCESS, fast_path_on
 from halo.model_loading import content_signature
 
 if TYPE_CHECKING:
@@ -313,8 +314,11 @@ def request_content_signature(serialized: str) -> concurrent.futures.Future:
     """The content signature of ``serialized`` from the signing process, waited for on a thread of its own that holds no
     GIL while the process works: the json.loads and sorted json.dumps of a tokenizer's serialization (0.2-0.3 s) leave
     this process's GIL to its other threads. The future holds None where that process cannot start, fails or does not
-    answer in time; the caller then signs in this process."""
+    answer in time, or where ``HALO_TOKENIZER_SIGNER_PROCESS`` is off; the caller then signs in this process."""
     future: concurrent.futures.Future = concurrent.futures.Future()
+    if not fast_path_on(TOKENIZER_SIGNER_PROCESS):
+        future.set_result(None)
+        return future
     request = threading.Thread(
         target=_run_signature_request, args=(serialized, future), name="content-signature-request", daemon=True
     )

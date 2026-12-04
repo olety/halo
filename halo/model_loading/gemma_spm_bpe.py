@@ -18,6 +18,7 @@ import numpy as np
 import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
+from halo.env import BPE_MODEL_JSON, GEMMA_PIECE_CACHE, GEMMA_SPM_BPE, fast_path_on
 from halo.model_loading.bpe_model_json import (
     ParsedBpeModel,
     bpe_model_from_spec,
@@ -52,7 +53,14 @@ _SIGNATURES = {
 class _EncodeOptions(ctypes.Structure):
     """gemma_spm_bpe.h's gemma_encode_opts_t."""
 
-    _fields_ = [("eos", _P), ("n_eos", _I64), ("cap", _I64), ("has_cap", _I32), ("encode_special_tokens", _I32)]
+    _fields_ = [
+        ("eos", _P),
+        ("n_eos", _I64),
+        ("cap", _I64),
+        ("has_cap", _I32),
+        ("encode_special_tokens", _I32),
+        ("use_piece_cache", _I32),
+    ]
 
 
 class _RangeOutput(ctypes.Structure):
@@ -228,8 +236,11 @@ def start_gemma_spm_compile_for(tokenizer_json: Path) -> bool:
             return False
     if fields["normalizer"] != _NORMALIZER or not _leaves_text_whole(fields["pre_tokenizer"]):
         return False
+    if not fast_path_on(GEMMA_SPM_BPE):
+        return False
     start_gemma_spm_compile()
-    start_bpe_model_json_compile()
+    if fast_path_on(BPE_MODEL_JSON):
+        start_bpe_model_json_compile()
     return True
 
 
@@ -329,7 +340,8 @@ class GemmaSpmEncoder:
         eos_ids = np.array(eos or [0], np.int32)
         bounded = 0 if cap is None else min(max(cap, -(2**62)), 2**62)
         special = int(bool(getattr(self._tokenizer, "split_special_tokens", False)))
-        options = _EncodeOptions(eos_ids.ctypes.data, len(eos), bounded, cap is not None, special)
+        piece_cache = int(fast_path_on(GEMMA_PIECE_CACHE))
+        options = _EncodeOptions(eos_ids.ctypes.data, len(eos), bounded, cap is not None, special, piece_cache)
         status = self._library.gemma_encode_chunks(
             self._model,
             None,

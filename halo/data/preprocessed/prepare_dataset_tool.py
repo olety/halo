@@ -30,6 +30,7 @@ from halo.data.sources.parquet_strings import start_parquet_strings_build
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
+from halo.env import ENCODER_EARLY_COMPILE, GC_FREEZE, fast_path_on
 from halo.hardware import available_cpu_count
 from halo.model_loading.byte_level_bpe import prebuild_byte_level_bpe_encoder, start_byte_level_bpe_compile_for
 from halo.model_loading.gc_pause import cyclic_gc_paused
@@ -92,7 +93,7 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     parquet string decoder and, for a tokenizer it serves, the C encoder compile while the tokenizer loads. Every object alive once the tokenizer
     is set up is moved out of the cyclic collector's scans (``gc.freeze``)."""
     start_parquet_strings_build()
-    if config.mode == "text":
+    if config.mode == "text" and fast_path_on(ENCODER_EARLY_COMPILE):
         start_byte_level_bpe_compile_for(config.model_name_or_path)
         start_gemma_spm_compile_for(Path(config.model_name_or_path) / "tokenizer.json")
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
@@ -103,7 +104,8 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     apply_tokenizer_overrides(tokenizer, config)
     # The modules the run imported and the tokenizer live until the tool ends. Left in the collector's generations, the
     # full collection the pause put off comes back to scan all of them inside the encode; frozen, it never does.
-    gc.freeze()
+    if fast_path_on(GC_FREEZE):
+        gc.freeze()
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")

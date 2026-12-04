@@ -37,6 +37,7 @@ from halo.data.sources.paths import (
 from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
+from halo.env import PARQUET_IN_MEMORY, fast_path_on
 from halo.hardware import available_cpu_count
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
@@ -126,7 +127,8 @@ def load_parquet_in_memory(path: str) -> DatasetDict | None:
     it through :func:`file_backed`, written to a file."""
     source_type, _bucket, key = parse_dataset_source(path)
     local = ""
-    if source_type == "local" and data_file_builder(key) == "parquet" and os.path.isfile(key):
+    on = fast_path_on(PARQUET_IN_MEMORY)
+    if on and source_type == "local" and data_file_builder(key) == "parquet" and os.path.isfile(key):
         metadata, stat = pq.read_metadata(key), os.stat(key)
         uncompressed = sum(metadata.row_group(group).total_byte_size for group in range(metadata.num_row_groups))
         types = metadata.schema.to_arrow_schema().types

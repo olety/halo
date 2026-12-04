@@ -1429,6 +1429,10 @@ int32_t gemma_encode_chunks(
                 free(owned);
                 return GEMMA_ERR_NOMEM;
             }
+            if (!opts->use_piece_cache) {
+                free(owned[t]->pieces);
+                owned[t]->pieces = NULL;
+            }
         }
         wlist = owned;
     } else {

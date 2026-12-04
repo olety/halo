@@ -161,6 +161,48 @@ def env_pinned(name: str, value: str) -> Iterator[None]:
             os.environ[name] = previous
 
 
+# The data preparation's fast paths, one switch per method, so each can be timed alone. Each is on unless its variable
+# reads false (`0`, `false`, `no`, `off`); off, the path it replaced runs, as for an input the fast path's own gate
+# refuses, and the rows come out the same: a switch changes the time, never the output.
+PARQUET_IN_MEMORY = "HALO_PARQUET_IN_MEMORY"
+PARQUET_C_DECODER = "HALO_PARQUET_C_DECODER"
+GC_PAUSE = "HALO_GC_PAUSE"
+GC_FREEZE = "HALO_GC_FREEZE"
+ENCODER_EARLY_COMPILE = "HALO_ENCODER_EARLY_COMPILE"
+ENCODER_PREBUILD = "HALO_ENCODER_PREBUILD"
+BYTE_LEVEL_BPE = "HALO_BYTE_LEVEL_BPE"
+GEMMA_SPM_BPE = "HALO_GEMMA_SPM_BPE"
+GEMMA_PIECE_CACHE = "HALO_GEMMA_PIECE_CACHE"
+BPE_MODEL_JSON = "HALO_BPE_MODEL_JSON"
+TOKENIZER_SIGNER_PROCESS = "HALO_TOKENIZER_SIGNER_PROCESS"
+FAST_PATH_SWITCHES = (
+    PARQUET_IN_MEMORY,
+    PARQUET_C_DECODER,
+    GC_PAUSE,
+    GC_FREEZE,
+    ENCODER_EARLY_COMPILE,
+    ENCODER_PREBUILD,
+    BYTE_LEVEL_BPE,
+    GEMMA_SPM_BPE,
+    GEMMA_PIECE_CACHE,
+    BPE_MODEL_JSON,
+    TOKENIZER_SIGNER_PROCESS,
+)
+_switched_off: set[str] = set()
+
+
+def fast_path_on(switch: str) -> bool:
+    """Whether the data-preparation fast path ``switch`` (one of :data:`FAST_PATH_SWITCHES`) runs: its variable unset or
+    true. The first time a switch reads off, it is logged at INFO."""
+    if switch not in FAST_PATH_SWITCHES:
+        raise ValueError(f"{switch} is not a fast-path switch: {', '.join(FAST_PATH_SWITCHES)}")
+    on = env_flag(switch, default=True)
+    if not on and switch not in _switched_off:
+        _switched_off.add(switch)
+        logger.info(f"{switch} is off: its fast path gives way to the path it replaced.")
+    return on
+
+
 # Toolkit scratch only (HF caches follow HF_HOME); ``or`` stops an exported-empty value resolving against the cwd.
 HALO_DATA_ROOT = env_str("HALO_DATA_ROOT") or os.path.join(os.path.expanduser("~"), ".cache", "halo")
 

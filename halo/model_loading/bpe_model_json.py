@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
+from halo.env import BPE_MODEL_JSON, fast_path_on
 from halo.model_loading.native_build import start_c_library_compile
 
 _SOURCE = Path(__file__).with_suffix(".c")
@@ -78,7 +79,9 @@ def start_bpe_model_json_compile() -> concurrent.futures.Future:
 def parse_bpe_model(serialized: str, threads: int) -> ParsedBpeModel:
     """The model of the tokenizer serialized as ``serialized`` (a ``to_str()``), read by the C reader on ``threads``
     threads; where that reader does not build, or does not take this JSON, from ``json.loads`` of it
-    (:func:`bpe_model_from_spec`)."""
+    (:func:`bpe_model_from_spec`), as also where ``HALO_BPE_MODEL_JSON`` is off."""
+    if not fast_path_on(BPE_MODEL_JSON):
+        return bpe_model_from_spec(json.loads(serialized))
     try:
         library = _bound(start_bpe_model_json_compile().result())
     except (OSError, subprocess.CalledProcessError):

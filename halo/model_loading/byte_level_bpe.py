@@ -22,6 +22,7 @@ import numpy as np
 import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
+from halo.env import BPE_MODEL_JSON, BYTE_LEVEL_BPE, ENCODER_PREBUILD, GEMMA_SPM_BPE, fast_path_on
 from halo.hardware import available_cpu_count
 from halo.model_loading.bpe_model_json import (
     ParsedBpeModel,
@@ -242,10 +243,11 @@ def start_byte_level_bpe_compile_for(directory: str) -> None:
     the C encoder serves, read from the file's head without parsing its vocabulary, for that regex's class set. Another
     tokenizer, or none there, compiles nothing; the gate still decides on the loaded tokenizer, and a build it admits
     compiles then."""
-    classes = _served_classes(Path(directory) / "tokenizer.json")
+    classes = _served_classes(Path(directory) / "tokenizer.json") if fast_path_on(BYTE_LEVEL_BPE) else None
     if classes is not None:
         start_byte_level_bpe_compile(classes)
-        start_bpe_model_json_compile()
+        if fast_path_on(BPE_MODEL_JSON):
+            start_bpe_model_json_compile()
 
 
 def _served_classes(path: Path) -> str | None:
@@ -574,7 +576,9 @@ def _build_encoder(
     """The encoder of ``tokenizer`` serialized as ``serialized`` (None: not a stock fast tokenizer), or why none. The
     gate runs first; then the tables, while the compile :func:`start_byte_level_bpe_compile` started (or starts now)
     runs on its thread. A tokenizer the gate refuses and :func:`gemma_spm_unsupported_reason` accepts gets
-    :func:`build_gemma_spm_encoder`'s encoder, or its reason."""
+    :func:`build_gemma_spm_encoder`'s encoder, or its reason. Where both encoders' switches are off, nothing is read."""
+    if not (fast_path_on(BYTE_LEVEL_BPE) or fast_path_on(GEMMA_SPM_BPE)):
+        return None, f"{BYTE_LEVEL_BPE} and {GEMMA_SPM_BPE} are off"
     with cyclic_gc_paused():
         model = parse_bpe_model(serialized, available_cpu_count()) if serialized is not None else None
         return _build_encoder_from(tokenizer, serialized, model)
@@ -586,7 +590,11 @@ def _build_encoder_from(
     """The encoder of ``tokenizer`` serialized as ``serialized``, its model read as ``model``, or why none."""
     reason = _gate(model.spec, model) if model else f"{type(tokenizer).__name__} is not a stock fast tokenizer"
     if reason is not None and model and gemma_spm_unsupported_reason(model.spec, model) is None:
+        if not fast_path_on(GEMMA_SPM_BPE):
+            return None, f"{GEMMA_SPM_BPE} is off"
         return build_gemma_spm_encoder(tokenizer, serialized, model)
+    if reason is None and not fast_path_on(BYTE_LEVEL_BPE):
+        reason = f"{BYTE_LEVEL_BPE} is off"
     if reason is not None:
         return None, reason
     library = start_byte_level_bpe_compile(_SPLIT_PATTERNS[_split_pattern(model.spec)][1])
@@ -663,10 +671,12 @@ def _take_built_prebuilds() -> list[_Prebuild]:
 
 def prebuild_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> None:
     """Starts building the C encoder of a stock fast ``tokenizer`` on a thread, from its serialization read here; the
-    next :func:`resolve_byte_level_bpe_encoder` or :func:`join_byte_level_bpe_prebuilds` joins it."""
+    next :func:`resolve_byte_level_bpe_encoder` or :func:`join_byte_level_bpe_prebuilds` joins it. Where
+    ``HALO_ENCODER_PREBUILD`` is off, nothing starts: the resolve builds the encoder when the bake asks for it."""
     join_byte_level_bpe_prebuilds()
-    if is_stock_fast_tokenizer(tokenizer):
-        start_bpe_model_json_compile()
+    if is_stock_fast_tokenizer(tokenizer) and fast_path_on(ENCODER_PREBUILD):
+        if fast_path_on(BPE_MODEL_JSON):
+            start_bpe_model_json_compile()
         prebuild = _Prebuild(tokenizer, tokenizer.backend_tokenizer.to_str())
         try:
             prebuild.start()

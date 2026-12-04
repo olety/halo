@@ -9,6 +9,8 @@ import os
 import threading
 from collections.abc import Iterator
 
+from halo.env import GC_PAUSE, fast_path_on
+
 _lock = threading.Lock()
 _pauses = 0
 _was_enabled = False
@@ -16,8 +18,12 @@ _was_enabled = False
 
 @contextlib.contextmanager
 def cyclic_gc_paused() -> Iterator[None]:
-    """The block runs with the cyclic garbage collector off; reference counting still frees what it can."""
+    """The block runs with the cyclic garbage collector off; reference counting still frees what it can. Where
+    ``HALO_GC_PAUSE`` is off, the block runs with the collector as it is."""
     global _pauses, _was_enabled
+    if not fast_path_on(GC_PAUSE):
+        yield
+        return
     with _lock:
         if _pauses == 0:
             _was_enabled = gc.isenabled()

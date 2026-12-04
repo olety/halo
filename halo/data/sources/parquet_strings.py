@@ -17,6 +17,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from halo.env import PARQUET_C_DECODER, fast_path_on
+
 logger = logging.getLogger(__name__)
 
 _SOURCE = Path(__file__).with_suffix(".c")
@@ -36,8 +38,11 @@ _build: concurrent.futures.Future | None = None
 
 
 def start_parquet_strings_build() -> None:
-    """Starts compiling the decoder on a thread, once per process, so a later read finds it built."""
+    """Starts compiling the decoder on a thread, once per process, so a later read finds it built; nothing where
+    ``HALO_PARQUET_C_DECODER`` is off."""
     global _build
+    if not fast_path_on(PARQUET_C_DECODER):
+        return
     with _build_lock:
         if _build is None:
             _build = concurrent.futures.Future()
@@ -46,7 +51,9 @@ def start_parquet_strings_build() -> None:
 
 def read_parquet_table(path: str, threads: int) -> pa.Table:
     """The table ``pq.read_table(path, memory_map=True)`` returns, its flat string and binary columns decoded on up to
-    ``threads`` threads."""
+    ``threads`` threads; pyarrow's own read where ``HALO_PARQUET_C_DECODER`` is off."""
+    if not fast_path_on(PARQUET_C_DECODER):
+        return pq.read_table(path, memory_map=True)
     start_parquet_strings_build()
     library = _build.result()
     parquet = pq.ParquetFile(path, memory_map=True)

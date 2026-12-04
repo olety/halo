@@ -1,0 +1,204 @@
+"""The data preparation's fast-path switches (``fast_path_on``): each reads on unless its variable is false, and off,
+its method gives way to the path it replaced; a bake with every switch off gives the rows a bake with all on gives."""
+
+import gc
+import logging
+import types
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from halo import env
+from halo.data.preprocessed import prepare_dataset_tool
+from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.tokenization import tokenize_dataset
+from halo.data.sources import parquet_strings
+from halo.data.sources.loading import load_dataset_from_source, load_parquet_in_memory
+from halo.env import FAST_PATH_SWITCHES, fast_path_on
+from halo.model_loading import bpe_model_json, byte_level_bpe, gemma_spm_bpe, tokenizer_backend
+from halo.model_loading.bpe_model_json import parse_bpe_model
+from halo.model_loading.byte_level_bpe import resolve_byte_level_bpe_encoder
+from halo.model_loading.gc_pause import cyclic_gc_paused
+from tests.common.models import GEMMA4_26B_A4B, QWEN3_0_6B
+from tests.common.tokenizers import load_cached_tokenizer
+from tests.cpu.word_level_tokenizer import build_word_level_tokenizer
+
+_TEXTS = [f"w{n % 13} said: it's {n} times naïve — “yes” 中文 {'x' * (n % 40)}" for n in range(300)] + ["", None]
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
+    monkeypatch.setattr(env, "_switched_off", set())
+    for switch in FAST_PATH_SWITCHES:
+        monkeypatch.delenv(switch, raising=False)
+
+
+def _off(monkeypatch, *switches: str) -> None:
+    for switch in switches:
+        monkeypatch.setenv(switch, "0")
+
+
+def _never(*_args, **_kwargs):
+    raise AssertionError("a switched-off fast path ran")
+
+
+def _source(tmp_path) -> str:
+    path = str(tmp_path / "source.parquet")
+    pq.write_table(pa.table({"text": _TEXTS, "id": list(range(len(_TEXTS)))}), path)
+    return path
+
+
+@pytest.mark.parametrize("switch", FAST_PATH_SWITCHES)
+def test_a_switch_is_on_unless_its_variable_reads_false(switch, monkeypatch):
+    assert fast_path_on(switch)
+    for value, on in (("1", True), ("true", True), ("on", True), ("0", False), ("false", False), ("off", False)):
+        monkeypatch.setenv(switch, value)
+        assert fast_path_on(switch) is on, value
+
+
+def test_a_name_that_is_no_switch_is_refused():
+    with pytest.raises(ValueError, match="not a fast-path switch"):
+        fast_path_on("HALO_DATASET_NUM_PROC")
+
+
+def test_a_switch_read_off_is_logged_once(monkeypatch, caplog):
+    _off(monkeypatch, env.GC_PAUSE)
+    with caplog.at_level(logging.INFO, logger=env.__name__):
+        assert not fast_path_on(env.GC_PAUSE) and not fast_path_on(env.GC_PAUSE)
+    assert [record.getMessage() for record in caplog.records] == [
+        f"{env.GC_PAUSE} is off: its fast path gives way to the path it replaced."
+    ]
+
+
+def test_parquet_in_memory_off_loads_through_the_builder(tmp_path, monkeypatch):
+    path = _source(tmp_path)
+    assert load_parquet_in_memory(path) is not None
+    _off(monkeypatch, env.PARQUET_IN_MEMORY)
+    assert load_parquet_in_memory(path) is None
+
+
+def test_parquet_c_decoder_off_reads_with_pyarrow_and_compiles_nothing(tmp_path, monkeypatch):
+    path = _source(tmp_path)
+    _off(monkeypatch, env.PARQUET_C_DECODER)
+    monkeypatch.setattr(parquet_strings, "_build", None)
+    monkeypatch.setattr(parquet_strings, "_compiled_library", _never)
+    parquet_strings.start_parquet_strings_build()
+    table = parquet_strings.read_parquet_table(path, threads=2)
+    assert parquet_strings._build is None
+    assert table.equals(pq.read_table(path, memory_map=True))
+
+
+def test_gc_pause_off_keeps_the_collector_on_inside_the_block(monkeypatch):
+    gc.enable()
+    _off(monkeypatch, env.GC_PAUSE)
+    with cyclic_gc_paused():
+        assert gc.isenabled()
+    assert gc.isenabled()
+
+
+def test_load_tokenizer_with_early_compile_and_freeze_off_starts_no_compile_and_freezes_nothing(tmp_path, monkeypatch):
+    build_word_level_tokenizer(["a", "b"]).save_pretrained(tmp_path)
+    config = PreprocessingConfig(model_name_or_path=str(tmp_path), mode="text", text_field="text")
+    _off(monkeypatch, env.ENCODER_EARLY_COMPILE, env.GC_FREEZE)
+    monkeypatch.setattr(prepare_dataset_tool, "start_byte_level_bpe_compile_for", _never)
+    monkeypatch.setattr(prepare_dataset_tool, "start_gemma_spm_compile_for", _never)
+    frozen = gc.get_freeze_count()
+    try:
+        tokenizer = prepare_dataset_tool.load_tokenizer(config)
+        assert gc.get_freeze_count() == frozen
+        assert tokenizer("a b", add_special_tokens=False)["input_ids"] == [2, 3]
+    finally:
+        byte_level_bpe.join_byte_level_bpe_prebuilds()
+        gc.unfreeze()
+
+
+def test_encoder_prebuild_off_starts_no_build_thread(monkeypatch):
+    tokenizer = build_word_level_tokenizer(["a", "b"])
+    assert byte_level_bpe.is_stock_fast_tokenizer(tokenizer)
+    _off(monkeypatch, env.ENCODER_PREBUILD)
+    monkeypatch.setattr(byte_level_bpe, "_Prebuild", _never)
+    monkeypatch.setattr(byte_level_bpe, "start_bpe_model_json_compile", _never)
+    byte_level_bpe.prebuild_byte_level_bpe_encoder(tokenizer)
+
+
+def test_byte_level_bpe_off_tokenizes_with_the_backend_and_compiles_nothing(tmp_path, monkeypatch):
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    assert resolve_byte_level_bpe_encoder(tokenizer) is not None
+    _off(monkeypatch, env.BYTE_LEVEL_BPE)
+    assert resolve_byte_level_bpe_encoder(tokenizer) is None
+    tokenizer.save_pretrained(tmp_path)
+    monkeypatch.setattr(byte_level_bpe, "start_byte_level_bpe_compile", _never)
+    monkeypatch.setattr(byte_level_bpe, "start_bpe_model_json_compile", _never)
+    byte_level_bpe.start_byte_level_bpe_compile_for(str(tmp_path))
+
+
+def test_gemma_spm_bpe_off_tokenizes_with_the_backend_and_compiles_nothing(tmp_path, monkeypatch):
+    tokenizer = load_cached_tokenizer(GEMMA4_26B_A4B)
+    _off(monkeypatch, env.GEMMA_SPM_BPE)
+    assert resolve_byte_level_bpe_encoder(tokenizer) is None
+    tokenizer.backend_tokenizer.save(str(tmp_path / "tokenizer.json"))
+    monkeypatch.setattr(gemma_spm_bpe, "start_gemma_spm_compile", _never)
+    assert not gemma_spm_bpe.start_gemma_spm_compile_for(tmp_path / "tokenizer.json")
+
+
+def test_both_encoders_off_read_no_model(monkeypatch):
+    _off(monkeypatch, env.BYTE_LEVEL_BPE, env.GEMMA_SPM_BPE)
+    monkeypatch.setattr(byte_level_bpe, "parse_bpe_model", _never)
+    assert resolve_byte_level_bpe_encoder(build_word_level_tokenizer(["a"])) is None
+
+
+def test_gemma_piece_cache_off_encodes_the_same_ids(monkeypatch):
+    tokenizer = load_cached_tokenizer(GEMMA4_26B_A4B)
+    encoder = resolve_byte_level_bpe_encoder(tokenizer)
+    assert encoder is not None
+    column = pa.array([text for text in _TEXTS if text] * 4, pa.large_string())
+
+    def encoded():
+        pieces = encoder.encode_column(column, [tokenizer.eos_token_id], None, 2)
+        return [np.concatenate(part) for part in zip(*pieces, strict=True)]
+
+    cached = encoded()
+    _off(monkeypatch, env.GEMMA_PIECE_CACHE)
+    uncached = encoded()
+    assert all(np.array_equal(a, b) for a, b in zip(cached, uncached, strict=True))
+
+
+def test_bpe_model_json_off_reads_the_model_with_json_loads(monkeypatch):
+    serialized = load_cached_tokenizer(QWEN3_0_6B).backend_tokenizer.to_str()
+    expected = parse_bpe_model(serialized, 2)
+    _off(monkeypatch, env.BPE_MODEL_JSON)
+    monkeypatch.setattr(bpe_model_json, "start_bpe_model_json_compile", _never)
+    read = parse_bpe_model(serialized, 2)
+    for field in ("names", "name_offsets", "code_points", "code_point_offsets", "ids", "merges"):
+        assert np.array_equal(getattr(read, field), getattr(expected, field)), field
+
+
+def test_tokenizer_signer_process_off_signs_in_this_process(monkeypatch):
+    _off(monkeypatch, env.TOKENIZER_SIGNER_PROCESS)
+    monkeypatch.setattr(tokenizer_backend, "threading", types.SimpleNamespace(Thread=_never))
+    future = tokenizer_backend.request_content_signature("{}")
+    assert future.done() and future.result() is None
+
+
+def _bake(path: str, tokenizer, cache, monkeypatch) -> list[list[int]]:
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(cache))
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=2)
+    source = (load_parquet_in_memory(path) or load_dataset_from_source(path))["train"]
+    return list(tokenize_dataset(source, tokenizer, config)["input_ids"])
+
+
+@pytest.mark.parametrize("model", [QWEN3_0_6B, GEMMA4_26B_A4B])
+def test_a_bake_with_every_switch_off_gives_the_rows_of_one_with_all_on(model, tmp_path, monkeypatch):
+    tokenizer = load_cached_tokenizer(model)
+    path = _source(tmp_path)
+    on = _bake(path, tokenizer, tmp_path / "cache-on", monkeypatch)
+    _off(monkeypatch, *FAST_PATH_SWITCHES)
+    off = _bake(path, tokenizer, tmp_path / "cache-off", monkeypatch)
+    assert on == off and len(on) > 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
