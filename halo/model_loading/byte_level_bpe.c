@@ -42,24 +42,26 @@
 
 /* Each unit reads only the system headers its own code needs: a C library header pulls dozens of others into every
  * compile, and the units compile at once at the start of a bake (pthread.h alone is 39 files, +38 ms a unit at six at
- * once; stdlib.h, string.h and limits.h 22 ms more). Only the units that start threads include pthread.h, only those
- * with atomics stdatomic.h (the compiler's own); the rest of the C library is the prototypes below. */
+ * once; stdlib.h and limits.h most of 22 ms more). Only the units that start threads include pthread.h, only those with
+ * atomics stdatomic.h (the compiler's own). string.h stays, with the compiler's fortified forms of its calls; the
+ * allocator and qsort are declared here with the attributes glibc gives them, so the code compiles as with stdlib.h. */
 #if BPE_UNIT_HOLDS(1) || BPE_UNIT_HOLDS(8)
 #include <pthread.h>
 #endif
 #if BPE_UNIT_HOLDS(1) || BPE_UNIT_HOLDS(9)
 #include <stdatomic.h>
 #endif
-void *malloc(size_t size);
-void *calloc(size_t count, size_t size);
-void *realloc(void *pointer, size_t size);
-void free(void *pointer);
-int posix_memalign(void **pointer, size_t alignment, size_t size);
-void qsort(void *base, size_t count, size_t size, int (*compare)(const void *, const void *));
-void *memcpy(void *restrict to, const void *restrict from, size_t size);
-void *memset(void *to, int value, size_t size);
-int memcmp(const void *left, const void *right, size_t size);
-void *memchr(const void *from, int value, size_t size);
+#include <string.h>
+void *malloc(size_t size) __attribute__((__nothrow__, __leaf__, __malloc__, __alloc_size__(1), __warn_unused_result__));
+void *calloc(size_t count, size_t size)
+    __attribute__((__nothrow__, __leaf__, __malloc__, __alloc_size__(1, 2), __warn_unused_result__));
+void *realloc(void *pointer, size_t size)
+    __attribute__((__nothrow__, __leaf__, __warn_unused_result__, __alloc_size__(2)));
+void free(void *pointer) __attribute__((__nothrow__, __leaf__));
+int posix_memalign(void **pointer, size_t alignment, size_t size)
+    __attribute__((__nothrow__, __leaf__, __nonnull__(1), __warn_unused_result__));
+void qsort(void *base, size_t count, size_t size, int (*compare)(const void *, const void *))
+    __attribute__((__nonnull__(1, 4)));
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 typedef char bpe_v32c __attribute__((vector_size(32)));
