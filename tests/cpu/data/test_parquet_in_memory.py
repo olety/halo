@@ -68,6 +68,17 @@ def test_the_in_memory_read_takes_a_file_up_to_a_quarter_of_the_memory_available
         assert (load_parquet_in_memory(path) is not None) == taken, available
 
 
+def test_a_file_whose_strings_decode_past_the_memory_share_loads_through_datasets(tmp_path, monkeypatch):
+    # One 10 kB string a thousand times: a dictionary page of one entry, about 19 kB on disk, 10 MB decoded.
+    path = str(tmp_path / "repeated.parquet")
+    pq.write_table(pa.table({"text": ["x" * 10_000] * 1000, "id": list(range(1000))}), path)
+    monkeypatch.setattr(loading, "available_memory_bytes", lambda: 4 << 20)
+    assert load_parquet_in_memory(path) is None
+    monkeypatch.setattr(loading, "available_memory_bytes", lambda: None)
+    in_memory = load_parquet_in_memory(path)["train"].with_format("arrow")[:]
+    assert in_memory == load_dataset_from_source(path)["train"].with_format("arrow")[:]
+
+
 def test_a_multi_process_map_reads_a_large_in_memory_table_from_a_file_with_its_stamp(monkeypatch):
     source = Dataset.from_dict({"text": ["a", "b", "c"], "n": [1, 2, 3]})
     stamp_cache_key(source, "stamp")

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -51,9 +52,16 @@ def start_parquet_strings_build() -> None:
             threading.Thread(target=_run_build, args=(_build,), name="parquet-strings-build", daemon=True).start()
 
 
-def read_parquet_table(path: str, threads: int) -> pa.Table:
+class DecodedPastBound(Exception):
+    """A read's columns would take more bytes in memory than its bound."""
+
+
+def read_parquet_table(path: str, threads: int, max_bytes: int | None = None) -> pa.Table:
     """The table ``pq.read_table(path, memory_map=True)`` returns, its flat string and binary columns decoded on up to
-    ``threads`` threads; pyarrow's own read where ``HALO_PARQUET_C_DECODER`` is off."""
+    ``threads`` threads; pyarrow's own read where ``HALO_PARQUET_C_DECODER`` is off. With ``max_bytes``, raises
+    :class:`DecodedPastBound` before it allocates the row group that would take the decoded columns past it, the
+    columns pyarrow reads counted at their uncompressed size (a dictionary page may decode to far more than its
+    size on disk)."""
     if not fast_path_on(PARQUET_C_DECODER):
         return pq.read_table(path, memory_map=True)
     start_parquet_strings_build()
@@ -65,13 +73,19 @@ def read_parquet_table(path: str, threads: int) -> pa.Table:
     if library is None or not targets:
         return pq.read_table(path, memory_map=True)
     decoded: dict[int, pa.ChunkedArray] = {}
+    take = _byte_budget(max_bytes)
     with pa.memory_map(path) as source:
         whole = source.read_buffer()
         for index in targets:
-            column = _decode_column(library, whole, metadata, index, schema.field(index).type, threads)
+            column = _decode_column(library, whole, metadata, index, schema.field(index).type, threads, take)
             if column is not None:
                 decoded[index] = column
-    rest = [schema.field(index).name for index in range(len(schema)) if index not in decoded]
+    undecoded = [index for index in range(len(schema)) if index not in decoded]
+    groups = range(metadata.num_row_groups)
+    take(
+        sum(metadata.row_group(group).column(index).total_uncompressed_size for index in undecoded for group in groups)
+    )
+    rest = [schema.field(index).name for index in undecoded]
     others = pq.read_table(path, columns=rest, memory_map=True) if rest else None
     columns = [decoded[index] if index in decoded else others.column(field.name) for index, field in enumerate(schema)]
     return pa.Table.from_arrays(columns, schema=schema)
@@ -114,11 +128,33 @@ def _decodable(field: pa.Field, metadata: pq.FileMetaData, index: int) -> bool:
     )
 
 
+def _byte_budget(max_bytes: int | None) -> Callable[[int], None]:
+    """A count of bytes against ``max_bytes`` that raises :class:`DecodedPastBound` once they pass it; no bound
+    without ``max_bytes``."""
+    left = max_bytes
+
+    def take(size: int) -> None:
+        nonlocal left
+        if left is not None:
+            left -= size
+            if left < 0:
+                raise DecodedPastBound(f"its columns would take more than {max_bytes} bytes in memory")
+
+    return take
+
+
 def _decode_column(
-    library: ctypes.CDLL, whole: pa.Buffer, metadata: pq.FileMetaData, index: int, kind: pa.DataType, threads: int
+    library: ctypes.CDLL,
+    whole: pa.Buffer,
+    metadata: pq.FileMetaData,
+    index: int,
+    kind: pa.DataType,
+    threads: int,
+    take: Callable[[int], None],
 ) -> pa.ChunkedArray | None:
     """One column, a chunk per row group (several where a narrow type's row group passes :data:`_NARROW_BYTES`), or
-    None where the decoder refuses a chunk's pages."""
+    None where the decoder refuses a chunk's pages. Each row group's decoded bytes are counted by ``take`` between the
+    scan that sizes them and their allocation."""
     leaf = metadata.schema.column(index)
     chunks = []
     for group in range(metadata.num_row_groups):
@@ -147,6 +183,7 @@ def _decode_column(
         try:
             rows, nulls, size = (int(value) for value in totals)
             wide = kind in _WIDE_TYPES or size > _NARROW_BYTES
+            take(size + (rows + 1) * (8 if wide else 4) + ((rows + 7) // 8 if nulls else 0))
             offsets = pa.allocate_buffer((rows + 1) * (8 if wide else 4))
             data = pa.allocate_buffer(size)
             validity = pa.py_buffer(np.zeros((rows + 7) // 8, np.uint8)) if nulls else None

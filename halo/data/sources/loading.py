@@ -20,7 +20,7 @@ from halo.data.render_columns import (
     resolve_declared_render_columns,
 )
 from halo.data.sources.corpus import build_corpus, placeholder_test_split, resolve_dataset_ratios, subset_dataset_dict
-from halo.data.sources.parquet_strings import read_parquet_table
+from halo.data.sources.parquet_strings import DecodedPastBound, read_parquet_table
 from halo.data.sources.paths import (
     DATA_FILE_BUILDERS,
     METADATA_FILE,
@@ -123,19 +123,20 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
 def load_parquet_in_memory(path: str) -> DatasetDict | None:
     """COLLECTIVE: a local parquet file whose columns all hold strings, numbers or booleans, and whose uncompressed
     size fits :data:`_IN_MEMORY_PARQUET_SHARE` of the memory available, read into memory as its ``train`` split, where
-    every rank can read it so; else None. Fingerprinted and cache-stamped by rank 0's real path, size and times, so
+    every rank can read it so and its decoded columns stay within that share; else None. Fingerprinted and cache-stamped by rank 0's real path, size and times, so
     every rank and run keys it alike. A multi-process map reads it through :func:`file_backed`, written to a file.
     Its string columns are decoded on every CPU the process may use (:func:`available_cpu_count`), as the native steps
     before a bake are: nothing else runs then."""
     source_type, _bucket, key = parse_dataset_source(path)
-    local = ""
+    local, budget = "", None
     on = fast_path_on(PARQUET_IN_MEMORY)
     if on and source_type == "local" and data_file_builder(key) == "parquet" and os.path.isfile(key):
         metadata, stat = pq.read_metadata(key), os.stat(key)
         uncompressed = sum(metadata.row_group(group).total_byte_size for group in range(metadata.num_row_groups))
         types = metadata.schema.to_arrow_schema().types
         available = available_memory_bytes()
-        fits = available is None or uncompressed <= _IN_MEMORY_PARQUET_SHARE * available
+        budget = None if available is None else int(_IN_MEMORY_PARQUET_SHARE * available)
+        fits = budget is None or uncompressed <= budget
         if fits and all(any(plain(t) for plain in _PLAIN_TYPES) for t in types):
             identity = f"{os.path.realpath(key)}|{stat.st_size}|{stat.st_mtime_ns}|{stat.st_ctime_ns}"
             local = hashlib.md5(identity.encode()).hexdigest()
@@ -144,7 +145,15 @@ def load_parquet_in_memory(path: str) -> DatasetDict | None:
         return None
     if is_global_main_process():
         logger.info(f"Loading dataset from local file: {key}")
-    dataset = Dataset(read_parquet_table(key, available_cpu_count()), split=Split.TRAIN, fingerprint=agreed)
+    try:
+        table = read_parquet_table(key, available_cpu_count(), budget)
+    except DecodedPastBound as exc:
+        table = None
+        logger.info(f"Loading {key} through datasets, not in memory: {exc}.")
+    # A rank whose read passed its bound takes the datasets path, so every rank does.
+    if not combine_across_ranks(table is not None, all, what="the in-memory parquet read's bound"):
+        return None
+    dataset = Dataset(table, split=Split.TRAIN, fingerprint=agreed)
     stamp_cache_key(dataset, f"parquet_{agreed}")
     return DatasetDict({"train": dataset})
 
