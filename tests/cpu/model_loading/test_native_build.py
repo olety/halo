@@ -176,5 +176,16 @@ def test_an_id_buffer_takes_plain_memory_unless_asked_for_huge_pages_or_where_th
     assert id_buffer(count).flags.owndata
 
 
+def _refused_mapping(*_args, **_kwargs):
+    raise OSError(12, "Cannot allocate memory")
+
+
+def test_an_id_buffer_takes_plain_memory_where_the_mapping_is_refused(monkeypatch):
+    monkeypatch.setenv(env.ENCODER_HUGE_PAGES, "1")
+    monkeypatch.setattr(native_build, "mmap", _platform(mmap=_refused_mapping))
+    buffer = id_buffer(3 << 20)
+    assert buffer.flags.owndata and buffer.shape == (3 << 20,)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

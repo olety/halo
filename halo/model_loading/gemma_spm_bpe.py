@@ -323,7 +323,8 @@ class GemmaSpmEncoder:
         rows, _chunks = column_rows(column)
         if not len(rows):
             return []
-        bounds = row_ranges(rows[:, 1], threads)
+        # Cut by bytes and EOS ids, as a range's capacity counts them.
+        bounds = row_ranges(rows[:, 1] + len(eos), threads)
         outputs, buffers = (_RangeOutput * (len(bounds) - 1))(), []
         for index, (first, last) in enumerate(itertools.pairwise(bounds)):
             # A byte gives at most one id (a character in the vocabulary, or a byte token), and a row its EOS ids.

@@ -20,6 +20,7 @@ from halo import env
 from halo.model_loading import gemma_spm_bpe
 from halo.model_loading.bpe_model_json import bpe_model_from_spec, parse_bpe_model
 from halo.model_loading.gemma_spm_bpe import build_gemma_spm_encoder, gemma_spm_unsupported_reason
+from halo.model_loading.native_build import row_ranges
 from halo.model_loading.tokenizer_backend import encode_texts
 from tests.common.models import GEMMA4_26B_A4B
 from tests.common.tokenizers import load_cached_tokenizer
@@ -243,6 +244,15 @@ def test_the_compile_starts_early_only_for_a_tokenizer_file_of_the_encoders_shap
     assert not gemma_spm_bpe.start_gemma_spm_compile_for(tmp_path / "missing.json")
     other.write_text('{"version": "1.0", "normalizer": {"type": "Replace", "pattern"')
     assert not gemma_spm_bpe.start_gemma_spm_compile_for(other) and started == [True]
+
+
+def test_the_row_ranges_are_cut_by_each_rows_bytes_and_eos_ids(tokenizer, encoder, monkeypatch):
+    cut = []
+    monkeypatch.setattr(
+        gemma_spm_bpe, "row_ranges", lambda sizes, threads: cut.append(sizes.tolist()) or row_ranges(sizes, threads)
+    )
+    encoder.encode_column(pa.array(["ab", "c", ""]), [tokenizer.eos_token_id, tokenizer.pad_token_id], None, 1)
+    assert cut == [[4, 3]]
 
 
 if __name__ == "__main__":

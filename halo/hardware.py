@@ -266,20 +266,23 @@ def _cgroup_cpu_quota() -> int | None:
 
 
 def _memory_headroom_at(directory: str) -> int | None:
-    """Bytes the cgroup at ``directory`` may still charge, or ``None`` where it sets no limit: its limit less its
-    usage, with its inactive file pages counted free, since the kernel reclaims them before it kills (the working set
-    container runtimes report)."""
+    """Bytes the cgroup at ``directory`` may still charge, or ``None`` where it sets no limit or its files do not
+    parse: its limit less its usage, with its inactive file pages counted free, since the kernel reclaims them before
+    it kills (the working set container runtimes report)."""
     layout = next((files for files in _CGROUP_MEMORY_FILES if os.path.exists(os.path.join(directory, files[0]))), None)
     if layout is None:
         return None
     limit_file, usage_file, inactive_key = layout
     limit, usage = (_read_cgroup_file(os.path.join(directory, name)) for name in (limit_file, usage_file))
-    # v1 writes an unlimited cgroup's limit as the largest page-aligned int64.
-    if limit is None or usage is None or limit == "max" or int(limit) >= 1 << 62:
-        return None
     stat = (_read_cgroup_file(os.path.join(directory, "memory.stat")) or "").splitlines()
-    inactive = next((int(line.split()[1]) for line in stat if line.split()[:1] == [inactive_key]), 0)
-    return max(0, int(limit) - int(usage) + inactive)
+    inactive = next((fields[1] for fields in map(str.split, stat) if fields[:1] == [inactive_key] and fields[1:]), "0")
+    if limit is None or usage is None or limit == "max":
+        return None
+    try:
+        # v1 writes an unlimited cgroup's limit as the largest page-aligned int64.
+        return None if int(limit) >= 1 << 62 else max(0, int(limit) - int(usage) + int(inactive))
+    except ValueError:
+        return None
 
 
 def available_memory_bytes() -> int | None:

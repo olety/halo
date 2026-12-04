@@ -105,8 +105,9 @@ there, as the Rust path raises), or a pre-token past the encoder's length bound.
 rank bakes the whole text column in one call over its Arrow buffers on the map's worker count of threads and writes one
 cache file per thread, which every rank then reads; otherwise the batch map calls the encoder per batch. The call takes
 a column of any total size, since each row range of the encode is a chunk of its own with int32 offsets and only one
-text's ids meet that bound; the batch map takes over where the call's id buffers (4 bytes per text byte) would pass half
-the memory available, the cgroup's limit included. A local Parquet input is read into memory up to a quarter of that
+text's ids meet that bound, and a range is cut by its bytes and EOS ids so its own ids stay well below it; the batch
+map takes over where the call's id buffers (4 bytes per text byte and EOS id) and row records (64 bytes a row) would
+pass half the memory available, the cgroup's limit included. A local Parquet input is read into memory up to a quarter of that
 memory, and a row group whose strings pass 2 GiB decodes into several chunks. Another tokenizer keeps the Rust backend
 alone and logs the reason at INFO; a host where `byte_level_bpe.c` does not build logs it as a warning.
 

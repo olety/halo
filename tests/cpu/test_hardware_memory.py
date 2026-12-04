@@ -98,5 +98,19 @@ def test_available_memory_is_the_tightest_of_meminfo_and_every_cgroup_limit(
     assert hardware.available_memory_bytes() == expected
 
 
+@pytest.mark.parametrize(
+    ("cgroup", "expected"),
+    [
+        ({"memory.max": "16 GiB\n", "memory.current": f"{_GIB}\n"}, 64 * _GIB),
+        ({"memory.max": f"{16 * _GIB}\n", "memory.current": f"{_GIB}\n", "memory.stat": "inactive_file\n"}, 15 * _GIB),
+    ],
+    ids=["limit-not-a-number", "inactive-line-without-a-value"],
+)
+def test_a_cgroup_file_that_does_not_parse_reads_as_unknown(monkeypatch, tmp_path, cgroup, expected):
+    monkeypatch.setattr(hardware, "available_host_ram_bytes", lambda: 64 * _GIB)
+    _cgroups(monkeypatch, tmp_path, cgroup, _V2_PRIVATE)
+    assert hardware.available_memory_bytes() == expected
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

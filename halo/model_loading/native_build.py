@@ -161,12 +161,16 @@ def id_buffer(count: int) -> np.ndarray:
     """An uninitialised int32 array of ``count`` ids for an encoder's C threads to write. With ``HALO_ENCODER_HUGE_PAGES``
     set true and from 2 MiB up it is a private anonymous mapping that starts on a huge-page boundary and is advised
     MADV_HUGEPAGE, so the threads' first writes fault 2 MiB pages rather than 4 KiB ones (a kernel that refuses the advice
-    leaves plain pages); unset (the default), below 2 MiB, or where the platform has no such advice, it is np.empty's.
+    leaves plain pages); unset (the default), below 2 MiB, where the platform has no such advice or refuses the
+    mapping, it is np.empty's.
     Freed with the array."""
     advice = getattr(mmap, "MADV_HUGEPAGE", None)
     if 4 * count < _HUGE_PAGE_BYTES or advice is None or not env_flag(ENCODER_HUGE_PAGES):
         return np.empty(count, np.int32)
-    region = mmap.mmap(-1, 4 * count + _HUGE_PAGE_BYTES, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    try:
+        region = mmap.mmap(-1, 4 * count + _HUGE_PAGE_BYTES, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    except OSError:
+        return np.empty(count, np.int32)
     start = -np.frombuffer(region, np.uint8, 1).ctypes.data % _HUGE_PAGE_BYTES
     with contextlib.suppress(OSError):
         region.madvise(advice, start, 4 * count)

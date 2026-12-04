@@ -86,6 +86,9 @@ _ONE_CALL_BOUND = 2**31
 # The most of the memory available the one-call bake's id buffers may reserve (an int32 per text byte and EOS id); the
 # rest holds its input, its written cache and every other process.
 _ONE_CALL_MEMORY_SHARE = 0.5
+# What a row holds in the encoders besides its ids, rounded up: its record (two int64, twice while the column's chunks
+# are joined) and its range's offset, fallback index and reason (13 bytes).
+_ONE_CALL_ROW_BYTES = 64
 
 # Per-row data failures, dropped with a warning. Image errors are named rather than ``OSError``, so a full disk aborts.
 _VLM_ROW_DATA_ERRORS = (
@@ -320,10 +323,11 @@ def _one_call_reason(dataset: Dataset, config: PreprocessingConfig, tokenizer: P
         return "it holds no text"
     if 3 * pc.max(lengths).as_py() + eos >= _ONE_CALL_BOUND:
         return "a text and its EOS id may reach 2**31 ids"
-    reserved, available = 4 * (text_bytes + eos * len(column)), available_memory_bytes()
+    reserved = 4 * (text_bytes + eos * len(column)) + _ONE_CALL_ROW_BYTES * len(column)
+    available = available_memory_bytes()
     if available is not None and reserved > _ONE_CALL_MEMORY_SHARE * available:
         share = f"{_ONE_CALL_MEMORY_SHARE:.0%} of the {available} bytes of memory available"
-        return f"its id buffers would reserve {reserved} bytes, more than {share}"
+        return f"its id buffers and row records would reserve {reserved} bytes, more than {share}"
     return None
 
 

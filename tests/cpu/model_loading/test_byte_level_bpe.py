@@ -532,7 +532,7 @@ def test_texts_past_2_31_bytes_together_bake_in_one_call_while_memory_holds_thei
     # Fingerprinted by hand, as every reader of a source names its table: datasets would hash it by pickling it whole.
     source = Dataset(pa.table({"text": pa.chunked_array([text] * 40)}), fingerprint="text-past-2-31-bytes")
     config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=1)
-    reserved = 4 * (40 * len(text[0].as_py()) + 40)
+    reserved = 4 * (40 * len(text[0].as_py()) + 40) + 40 * tokenization._ONE_CALL_ROW_BYTES
     assert reserved > 4 * 2**31
     for available, taken in [(2 * reserved, True), (2 * reserved - 1, False), (None, True)]:
         monkeypatch.setattr(tokenization, "available_memory_bytes", lambda available=available: available)
@@ -540,8 +540,8 @@ def test_texts_past_2_31_bytes_together_bake_in_one_call_while_memory_holds_thei
         assert (reason is None) == taken, reason
     monkeypatch.setattr(tokenization, "available_memory_bytes", lambda: 2 * reserved - 1)
     assert tokenization._one_call_reason(source, config, tokenizer) == (
-        f"its id buffers would reserve {reserved} bytes, more than 50% of the {2 * reserved - 1} bytes of memory "
-        "available"
+        f"its id buffers and row records would reserve {reserved} bytes, more than 50% of the {2 * reserved - 1} "
+        "bytes of memory available"
     )
 
 
@@ -550,7 +550,8 @@ def test_a_bake_on_a_box_too_small_for_its_ids_takes_the_map_and_writes_the_same
 ):
     source = Dataset.from_dict({"text": _fuzz(1200, seed=29)})
     config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=2)
-    reserved = 4 * (sum(len(text.encode()) for text in source["text"]) + len(source))
+    text_bytes = sum(len(text.encode()) for text in source["text"])
+    reserved = 4 * (text_bytes + len(source)) + len(source) * tokenization._ONE_CALL_ROW_BYTES
     bakes = _bakes_in_one_call(monkeypatch)
     monkeypatch.setattr(tokenization, "available_memory_bytes", lambda: 2 * reserved)
     baked = tokenize_dataset(source, tokenizer, config).with_format("arrow")[:]
@@ -560,7 +561,28 @@ def test_a_bake_on_a_box_too_small_for_its_ids_takes_the_map_and_writes_the_same
     with caplog.at_level(logging.WARNING, logger=tokenization.__name__):
         assert tokenize_dataset(source, tokenizer, config).with_format("arrow")[:] == baked
     assert bakes == [2], "the second bake took the map"
-    assert f"not in one call: its id buffers would reserve {reserved} bytes, more than 50%" in caplog.text
+    assert (
+        f"not in one call: its id buffers and row records would reserve {reserved} bytes, more than 50%" in caplog.text
+    )
+
+
+def test_the_memory_rule_counts_each_rows_records_besides_its_ids(tokenizer, monkeypatch):
+    source = Dataset.from_dict({"text": ["a"] * 1000})
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=1)
+    ids = 4 * (1000 + 1000)
+    reserved = ids + 1000 * tokenization._ONE_CALL_ROW_BYTES
+    for available, taken in [(2 * ids, False), (2 * reserved - 1, False), (2 * reserved, True)]:
+        monkeypatch.setattr(tokenization, "available_memory_bytes", lambda available=available: available)
+        assert (tokenization._one_call_reason(source, config, tokenizer) is None) == taken, available
+
+
+def test_a_range_of_one_byte_rows_keeps_its_ids_and_eos_within_the_range_bound(tokenizer, encoder, monkeypatch):
+    # 64 bytes stands in for 2**30: a range of one-byte rows cut by bytes alone holds twice its bound in ids.
+    monkeypatch.setattr(byte_level_bpe, "_RANGE_BYTES", 64)
+    rows, _chunks = native_build.column_rows(pa.array(["a"] * 1000))
+    bounds, _outputs, _buffers = encoder._encode_rows(rows, [tokenizer.eos_token_id], None, 1, text_is_nfc=False)
+    capacities = [int(rows[first:last, 1].sum()) + last - first for first, last in itertools.pairwise(bounds)]
+    assert bounds[-1] == 1000 and max(capacities) <= 64 + 2, capacities
 
 
 @pytest.mark.parametrize("threads", [1, 3])

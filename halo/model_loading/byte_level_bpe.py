@@ -447,7 +447,8 @@ class ByteLevelBpeEncoder:
     ) -> tuple[list[int], ctypes.Array, list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
         """``rows`` (bpe_str_t pairs) encoded in C, in row ranges on ``threads`` threads: the ranges' bounds, their
         outputs, and their ids, offsets, fallback rows and fallback reasons."""
-        bounds = _row_ranges(rows[:, 1], threads)
+        # Cut by bytes and EOS ids, as a range's capacity counts them: none passes _RANGE_BYTES but by a single row.
+        bounds = _row_ranges(rows[:, 1] + len(eos), threads)
         outputs, buffers = (_RangeOutput * (len(bounds) - 1))(), []
         for index, (first, last) in enumerate(itertools.pairwise(bounds)):
             # Every byte gives at most one id, and every row its EOS ids: the range never outgrows its buffer.
