@@ -22,7 +22,14 @@ import numpy as np
 import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
-from halo.env import BPE_MODEL_JSON, BYTE_LEVEL_BPE, ENCODER_PREBUILD, GEMMA_SPM_BPE, fast_path_on
+from halo.env import (
+    BPE_MODEL_JSON,
+    BYTE_LEVEL_BPE,
+    BYTE_LEVEL_BPE_WORD_CACHE,
+    ENCODER_PREBUILD,
+    GEMMA_SPM_BPE,
+    fast_path_on,
+)
 from halo.hardware import available_cpu_count
 from halo.model_loading.bpe_model_json import (
     ParsedBpeModel,
@@ -116,6 +123,7 @@ class _EncodeOptions(ctypes.Structure):
         ("has_cap", _I32),
         ("encode_special_tokens", _I32),
         ("text_is_nfc", _I32),
+        ("use_word_cache", _I32),
     ]
 
 
@@ -446,7 +454,10 @@ class ByteLevelBpeEncoder:
         eos_ids = np.array(eos or [0], np.int32)
         bounded = 0 if cap is None else min(max(cap, -(2**62)), 2**62)
         special = int(bool(getattr(self._tokenizer, "split_special_tokens", False)))
-        options = _EncodeOptions(eos_ids.ctypes.data, len(eos), bounded, cap is not None, special, text_is_nfc)
+        word_cache = fast_path_on(BYTE_LEVEL_BPE_WORD_CACHE)
+        options = _EncodeOptions(
+            eos_ids.ctypes.data, len(eos), bounded, cap is not None, special, text_is_nfc, word_cache
+        )
         status = self._library.bpe_encode_chunks(
             self._model,
             None,

@@ -165,6 +165,41 @@ def test_gemma_piece_cache_off_encodes_the_same_ids(monkeypatch):
     assert all(np.array_equal(a, b) for a, b in zip(cached, uncached, strict=True))
 
 
+# Words of 9 bytes and more, each again and again: the shared long-word cache's hits, misses, a word past its 64 bytes,
+# one that merges into many ids, and one with non-ASCII bytes; rows of 1 to 17 words, so a cap cuts some inside a word.
+_LONG_WORDS = [
+    "phosphorus",
+    "Byzantine",
+    "microorganisms",
+    "osteoporosis",
+    "deforestation",
+    "internationalization",
+    "qzxjvkwpfqzxjvkwpfqzxjvkwpf",
+    "x" * 70,
+    "naïveté-résumé",
+    "wetlands",
+]
+_LONG_WORD_TEXTS = [" ".join(_LONG_WORDS[(n + k) % len(_LONG_WORDS)] for k in range(n % 17 + 1)) for n in range(400)]
+
+
+@pytest.mark.parametrize("cap", [None, 7])
+@pytest.mark.parametrize("threads", [1, 3, 16])
+def test_byte_level_bpe_word_cache_off_encodes_the_same_ids(monkeypatch, threads, cap):
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    encoder = resolve_byte_level_bpe_encoder(tokenizer)
+    assert encoder is not None
+    column = pa.array(_LONG_WORD_TEXTS * 4, pa.large_string())
+
+    def encoded():
+        pieces = encoder.encode_column(column, [tokenizer.eos_token_id], cap, threads)
+        return [np.concatenate(part) for part in zip(*pieces, strict=True)]
+
+    cached = encoded()
+    _off(monkeypatch, env.BYTE_LEVEL_BPE_WORD_CACHE)
+    uncached = encoded()
+    assert all(np.array_equal(a, b) for a, b in zip(cached, uncached, strict=True))
+
+
 def test_bpe_model_json_off_reads_the_model_with_json_loads(monkeypatch):
     serialized = load_cached_tokenizer(QWEN3_0_6B).backend_tokenizer.to_str()
     expected = parse_bpe_model(serialized, 2)

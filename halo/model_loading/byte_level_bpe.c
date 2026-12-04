@@ -167,6 +167,35 @@ struct bpe_model {
     int32_t            added_single_first; /* >= 0 iff distinct_first == 1, else -1 */
 };
 
+/* ---- Shared long-word merge cache: one per bpe_encode_chunks call, read and filled by all of its threads ----
+ * A word of 9..BPE_WORD_MAX_LEN bytes that is not one vocabulary entry is merged on every occurrence otherwise. An
+ * entry holds the uncut ids of exactly one word's merge, so a hit emits what the merge would have emitted, whichever
+ * thread merged it first. Entries are written into their thread's own arena, then published into an empty slot by one
+ * compare-and-swap; a reader sees a whole entry or none. A slot neighbourhood that is full leaves the word uncached. */
+#define BPE_WORD_CACHE_BITS   20u
+#define BPE_WORD_CACHE_PROBES 8
+#define BPE_WORD_MAX_LEN      64
+#define BPE_WORD_MAX_TOKS     32
+#define BPE_WORD_ARENA_BLOCK  ((size_t)1 << 20)
+
+typedef struct {
+    uint64_t hash;
+    int32_t  len;
+    int32_t  ntok;
+    int32_t  ids[]; /* ntok ids, then the word's len bytes */
+} bpe_word_entry_t;
+
+typedef struct {
+    _Atomic(bpe_word_entry_t *) *slots;
+    uint64_t                     mask;
+} bpe_word_cache_t;
+
+typedef struct bpe_word_arena {
+    struct bpe_word_arena *next;
+    size_t                 used;
+    uint8_t                data[];
+} bpe_word_arena_t;
+
 /* ---- Per-thread worker scratch (64-byte aligned) ---- */
 struct bpe_worker {
     bpe_l1_slot_t       cache[BPE_L1_CACHE_SLOTS]; /* 128 KiB L1 inline cache */
@@ -174,6 +203,8 @@ struct bpe_worker {
     int64_t             symbols_cap;
     bpe_queued_merge_t *queue;
     int64_t             queue_cap;
+    const bpe_word_cache_t *word_cache; /* the running bpe_encode_chunks call's, or NULL: no long-word cache */
+    bpe_word_arena_t       *word_arena; /* this worker's entries of that call, freed when the call ends */
 };
 
 /* ---- Direct output sink for a single row ---- */
@@ -673,6 +704,76 @@ static int bpe_merge_word_core(
     return 0;
 }
 
+static inline int bpe_word_entry_holds(const bpe_word_entry_t *e, uint64_t h, const uint8_t *p, int64_t n) {
+    return e->hash == h && e->len == (int32_t)n && memcmp((const uint8_t *)(e->ids + e->ntok), p, (size_t)n) == 0;
+}
+
+/* Room for one entry in the worker's arena, or NULL (the word then stays uncached). */
+static void *bpe_word_arena_alloc(bpe_worker_t *w, size_t size) {
+    size = (size + 7u) & ~(size_t)7u;
+    bpe_word_arena_t *a = w->word_arena;
+    if (!a || a->used + size > BPE_WORD_ARENA_BLOCK) {
+        a = (bpe_word_arena_t *)malloc(sizeof(bpe_word_arena_t) + BPE_WORD_ARENA_BLOCK);
+        if (!a) return NULL;
+        a->next = w->word_arena;
+        a->used = 0;
+        w->word_arena = a;
+    }
+    void *at = a->data + a->used;
+    a->used += size;
+    return at;
+}
+
+static void bpe_word_cache_publish(
+    bpe_worker_t *w, uint64_t h, const uint8_t *p, int64_t n, const int32_t *ids, int64_t ntok
+) {
+    bpe_word_entry_t *e = (bpe_word_entry_t *)bpe_word_arena_alloc(
+        w, sizeof(bpe_word_entry_t) + (size_t)ntok * sizeof(int32_t) + (size_t)n);
+    if (!e) return;
+    e->hash = h;
+    e->len  = (int32_t)n;
+    e->ntok = (int32_t)ntok;
+    memcpy(e->ids, ids, (size_t)ntok * sizeof(int32_t));
+    memcpy((uint8_t *)(e->ids + ntok), p, (size_t)n);
+    const bpe_word_cache_t *c = w->word_cache;
+    uint64_t slot = h & c->mask;
+    for (int probe = 0; probe < BPE_WORD_CACHE_PROBES; probe++, slot = (slot + 1) & c->mask) {
+        bpe_word_entry_t *held = NULL;
+        if (atomic_compare_exchange_strong_explicit(&c->slots[slot], &held, e, memory_order_release,
+                                                    memory_order_acquire)) {
+            return;
+        }
+        if (bpe_word_entry_holds(held, h, p, n)) return; /* another thread published this word first */
+    }
+}
+
+/* A long word through the shared cache: its published ids, or its merge, published when the sink took every id. */
+static int bpe_emit_long_word_cached(
+    const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *p, int64_t n, uint64_t h
+) {
+    const bpe_word_cache_t *c = w->word_cache;
+    uint64_t slot = h & c->mask;
+    for (int probe = 0; probe < BPE_WORD_CACHE_PROBES; probe++, slot = (slot + 1) & c->mask) {
+        const bpe_word_entry_t *e = atomic_load_explicit(&c->slots[slot], memory_order_acquire);
+        if (!e) break;
+        if (bpe_word_entry_holds(e, h, p, n)) {
+            for (int32_t i = 0; i < e->ntok; i++) {
+                if (bpe_sink_push1(sink, e->ids[i]) != 0) return -1;
+            }
+            return 0;
+        }
+    }
+    int64_t written = sink->write_pos, uncut = sink->uncut_len;
+    int32_t cap_toks[BPE_L1_TOK_MAX];
+    int32_t cap_ntok = 0;
+    if (bpe_merge_word_core(m, w, sink, p, n, cap_toks, &cap_ntok) != 0) return -1;
+    int64_t ntok = sink->uncut_len - uncut;
+    if (sink->write_pos - written == ntok && ntok <= BPE_WORD_MAX_TOKS) {
+        bpe_word_cache_publish(w, h, p, n, sink->ids + written, ntok);
+    }
+    return 0;
+}
+
 static int bpe_is_self_token(
     const bpe_model_t *m, bpe_worker_t *w, const uint8_t *p, int64_t n, int32_t want_id
 ) {
@@ -748,8 +849,8 @@ static inline int bpe_emit_word(
         return 0;
     }
 
+    uint64_t h = bpe_hash_bytes_long(p, n);
     if (n <= BPE_VOCAB_MAX_KEY_LEN && m->vocab != NULL) {
-        uint64_t h = bpe_hash_bytes_long(p, n);
         uint32_t h32 = (uint32_t)(h >> 32);
         uint64_t vmask = m->vocab_mask;
         const bpe_vocab_slot_t *vtbl = m->vocab;
@@ -766,6 +867,9 @@ static inline int bpe_emit_word(
         }
     }
 
+    if (w->word_cache != NULL && n <= BPE_WORD_MAX_LEN) {
+        return bpe_emit_long_word_cached(m, w, sink, p, n, h);
+    }
     int32_t cap_toks[BPE_L1_TOK_MAX];
     int32_t cap_ntok = 0;
     return bpe_merge_word_core(m, w, sink, p, n, cap_toks, &cap_ntok);
@@ -1830,6 +1934,34 @@ static void *bpe_chunk_worker_main(void *arg) {
     return NULL;
 }
 
+/* Points the call's workers at a fresh, empty long-word cache; where its table cannot be allocated, at none. */
+static void bpe_word_cache_attach(bpe_word_cache_t *c, bpe_worker_t *const *wlist, int32_t active) {
+    c->slots = calloc((size_t)1 << BPE_WORD_CACHE_BITS, sizeof(*c->slots));
+    c->mask  = ((uint64_t)1 << BPE_WORD_CACHE_BITS) - 1u;
+    for (int32_t t = 0; t < active; t++) {
+        wlist[t]->word_cache = c->slots ? c : NULL;
+        wlist[t]->word_arena = NULL;
+    }
+}
+
+static void bpe_word_arena_free(bpe_worker_t *w) {
+    while (w->word_arena) {
+        bpe_word_arena_t *next = w->word_arena->next;
+        free(w->word_arena);
+        w->word_arena = next;
+    }
+}
+
+/* Frees the call's long-word cache and every worker's entries, once no thread reads them. */
+static void bpe_word_cache_detach(bpe_word_cache_t *c, bpe_worker_t *const *wlist, int32_t active) {
+    for (int32_t t = 0; t < active; t++) {
+        bpe_word_arena_free(wlist[t]);
+        wlist[t]->word_cache = NULL;
+    }
+    free(c->slots);
+    c->slots = NULL;
+}
+
 int32_t bpe_encode_chunks(
     const bpe_model_t       *m,
     bpe_worker_t *const     *workers,
@@ -1866,12 +1998,16 @@ int32_t bpe_encode_chunks(
         }
     }
 
+    bpe_word_cache_t word_cache = {0};
+    if (opts->use_word_cache) bpe_word_cache_attach(&word_cache, wlist, active);
+
     if (active == 1) {
         int32_t first_err = BPE_OK;
         for (int32_t c = 0; c < n_chunks; c++) {
             int32_t rc = bpe_encode_range(m, wlist[0], rows, opts, &chunks[c]);
             if (rc != BPE_OK && first_err == BPE_OK) first_err = rc;
         }
+        bpe_word_cache_detach(&word_cache, wlist, active);
         if (owned) {
             bpe_worker_free(owned[0]);
             free(owned);
@@ -1889,6 +2025,7 @@ int32_t bpe_encode_chunks(
     bpe_thread_arg_t *targs = (bpe_thread_arg_t *)calloc((size_t)active, sizeof(bpe_thread_arg_t));
     if (!threads || !started || !targs) {
         free(threads); free(started); free(targs);
+        bpe_word_cache_detach(&word_cache, wlist, active);
         if (owned) {
             for (int32_t t = 0; t < active; t++) bpe_worker_free(owned[t]);
             free(owned);
@@ -1909,6 +2046,7 @@ int32_t bpe_encode_chunks(
     }
 
     free(threads); free(started); free(targs);
+    bpe_word_cache_detach(&word_cache, wlist, active);
     if (owned) {
         for (int32_t t = 0; t < active; t++) bpe_worker_free(owned[t]);
         free(owned);
@@ -1939,6 +2077,7 @@ void bpe_worker_free(bpe_worker_t *w) {
     if (!w) return;
     free(w->symbols);
     free(w->queue);
+    bpe_word_arena_free(w);
     free(w);
 }
 

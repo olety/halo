@@ -95,6 +95,7 @@ typedef struct {
     int32_t        has_cap;               /* 0 = untruncated, 1 = apply cap */
     int32_t        encode_special_tokens; /* 0 = match special added tokens (default), 1 = split */
     int32_t        text_is_nfc;           /* 1: every row is NFC-normalized already; no NFC_UNSAFE fallback */
+    int32_t        use_word_cache;        /* 1: bpe_encode_chunks' threads share one cache of long-word merges */
 } bpe_encode_opts_t;
 
 /* Per-chunk caller-provided output buffers (written directly with zero gather copy). */
