@@ -501,13 +501,17 @@ def test_the_text_bake_writes_the_rust_backend_rows_in_one_call_on_each_thread_c
     assert threads == [num_proc]
 
 
-def test_texts_past_the_one_call_bound_bake_through_the_map_with_the_encoder_and_a_warning(
+def test_a_text_past_the_one_call_bound_bakes_through_the_map_with_the_encoder_and_a_warning(
     tokenizer, encoder, monkeypatch, caplog
 ):
     source = Dataset.from_dict({"text": _fuzz(1500, seed=17)})
     config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=1)
     baked = tokenize_dataset(source, tokenizer, config).with_format("arrow")[:]
-    monkeypatch.setattr(tokenization, "_ONE_CALL_BOUND", 100)
+    longest = max(len(text.encode()) for text in source["text"])
+    # One EOS id per row: the bound holds the longest text's ids at 3 * longest + 1.
+    monkeypatch.setattr(tokenization, "_ONE_CALL_BOUND", 3 * longest + 2)
+    assert tokenization._one_call_reason(source, config, tokenizer) is None
+    monkeypatch.setattr(tokenization, "_ONE_CALL_BOUND", 3 * longest + 1)
     threads, encoded = _bakes_in_one_call(monkeypatch), []
     encode = byte_level_bpe.ByteLevelBpeEncoder.encode_column
     monkeypatch.setattr(
@@ -516,7 +520,47 @@ def test_texts_past_the_one_call_bound_bake_through_the_map_with_the_encoder_and
     with caplog.at_level(logging.WARNING, logger=tokenization.__name__):
         assert tokenize_dataset(source, tokenizer, config).with_format("arrow")[:] == baked
     assert threads == [] and encoded and set(encoded) == {1}
-    assert "through the batch map, not in one call: its texts and their EOS ids may reach 2**31." in caplog.text
+    assert "through the batch map, not in one call: a text and its EOS id may reach 2**31 ids." in caplog.text
+
+
+def test_texts_past_2_31_bytes_together_bake_in_one_call_while_memory_holds_their_ids(tokenizer, monkeypatch):
+    """The bake writes a chunk per row range, so only a row's ids meet the int32 offsets. The 40 chunks share one
+    80 MiB buffer: 3.1 GiB of text, never encoded."""
+    text = pa.array(["word " * (1 << 24) + "end"], pa.string())
+    # Fingerprinted by hand, as every reader of a source names its table: datasets would hash it by pickling it whole.
+    source = Dataset(pa.table({"text": pa.chunked_array([text] * 40)}), fingerprint="text-past-2-31-bytes")
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=1)
+    reserved = 4 * (40 * len(text[0].as_py()) + 40)
+    assert reserved > 4 * 2**31
+    for available, taken in [(2 * reserved, True), (2 * reserved - 1, False), (None, True)]:
+        monkeypatch.setattr(tokenization, "available_memory_bytes", lambda available=available: available)
+        reason = tokenization._one_call_reason(source, config, tokenizer)
+        assert (reason is None) == taken, reason
+    monkeypatch.setattr(tokenization, "available_memory_bytes", lambda: 2 * reserved - 1)
+    assert tokenization._one_call_reason(source, config, tokenizer) == (
+        f"its id buffers would reserve {reserved} bytes, more than 50% of the {2 * reserved - 1} bytes of memory "
+        "available"
+    )
+
+
+@pytest.mark.parametrize("threads", [1, 3])
+def test_a_bake_past_many_row_range_bounds_writes_the_rust_backend_rows_a_chunk_per_range(
+    tokenizer, encoder, monkeypatch, threads
+):
+    texts = [*_fuzz(2000, seed=23), "", None, "x" * 300]
+    column = pa.chunked_array([pa.array(texts[:700], pa.string()), pa.array(texts[700:], pa.string())])
+    monkeypatch.setattr(byte_level_bpe, "_RANGE_BYTES", 256)
+    eos = [tokenizer.eos_token_id]
+    pieces = encoder.encode_column(column, eos, None, threads)
+    assert len(pieces) > 10 * threads * byte_level_bpe._RANGES_PER_THREAD, "a chunk per range of at most 256 bytes"
+    expected = [ids + eos for ids in encode_texts(tokenizer, [text for text in texts if text])]
+    assert _rows(encoder, column, eos, threads=threads) == expected
+    source = Dataset(pa.table({"text": column}))
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=threads)
+    bakes = _bakes_in_one_call(monkeypatch)
+    baked = tokenize_dataset(source, tokenizer, config)
+    assert bakes == [threads]
+    assert baked["input_ids"] == [ids[:15] + eos for ids in encode_texts(tokenizer, [t for t in texts if t])]
 
 
 @pytest.mark.parametrize("kind", [pa.string(), pa.large_string()])

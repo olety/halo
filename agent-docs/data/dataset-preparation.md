@@ -103,9 +103,11 @@ whole to `encode_texts` when it holds an added token the C side does not match i
 token while `split_special_tokens` is on, or one in a document NFC may change), bytes that are not UTF-8 (which raise
 there, as the Rust path raises), or a pre-token past the encoder's length bound. Where the source allows it, the load
 rank bakes the whole text column in one call over its Arrow buffers on the map's worker count of threads and writes one
-cache file per thread, which every rank then reads; otherwise the batch map calls the encoder per batch. Another
-tokenizer keeps the Rust backend alone and logs the reason at INFO; a host where `byte_level_bpe.c` does not build logs
-it as a warning.
+cache file per thread, which every rank then reads; otherwise the batch map calls the encoder per batch. The call takes
+a column of any total size, since each row range of the encode is a chunk of its own with int32 offsets and only one
+text's ids meet that bound; the batch map takes over where the call's id buffers (4 bytes per text byte) would pass half
+the memory available, the cgroup's limit included. Another tokenizer keeps the Rust backend alone and logs the reason
+at INFO; a host where `byte_level_bpe.c` does not build logs it as a warning.
 
 Gemma 4's tokenizer (SentencePiece-style BPE: every space replaced by `▁`, the text kept whole, byte fallback, merges
 applied) encodes the same way, in one call or per batch, through a second C encoder

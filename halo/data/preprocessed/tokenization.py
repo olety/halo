@@ -53,6 +53,7 @@ from halo.data.vlm_render import (
     run_vlm_processor,
 )
 from halo.env import BAKE_WRITE_SHARDS, TEXT_BAKE_ONE_CALL, TEXT_BATCH_MAP, fast_path_on
+from halo.hardware import available_memory_bytes
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.byte_level_bpe import (
     ByteLevelBpeEncoder,
@@ -74,9 +75,13 @@ from halo.runtime.consensus import rank_consensus
 
 logger = logging.getLogger(__name__)
 
-# The one-call bake writes int32 list offsets: three times its texts' bytes (NFC grows a text at most threefold) plus
-# one EOS per row, which bound its ids, stay below.
+# The one-call bake writes each encoder row range as a chunk of int32 list offsets, and a row the C side leaves as a
+# chunk of its own: three times a text's bytes (NFC grows a text at most threefold) plus its EOS ids, which bound that
+# row's ids, stay below.
 _ONE_CALL_BOUND = 2**31
+# The most of the memory available the one-call bake's id buffers may reserve (an int32 per text byte and EOS id); the
+# rest holds its input, its written cache and every other process.
+_ONE_CALL_MEMORY_SHARE = 0.5
 
 # Per-row data failures, dropped with a warning. Image errors are named rather than ``OSError``, so a full disk aborts.
 _VLM_ROW_DATA_ERRORS = (
@@ -299,20 +304,22 @@ def _one_call_reason(dataset: Dataset, config: PreprocessingConfig, tokenizer: P
         return "its rows are a selection"
     if text_field not in dataset.column_names:
         return f"it has no column {text_field!r}"
-    if (
-        not (config.append_eos and tokenizer.eos_token_id is not None)
-        and not config.pack_sequences
-        and config.max_length < 1
-    ):
+    eos = int(config.append_eos and tokenizer.eos_token_id is not None)
+    if not eos and not config.pack_sequences and config.max_length < 1:
         return "its rows keep no id"
     column = dataset.data.column(text_field)
     if not (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
         return f"its column {text_field!r} holds {column.type}, not strings"
-    text_bytes = pc.sum(pc.binary_length(column)).as_py() or 0
+    lengths = pc.binary_length(column)
+    text_bytes = pc.sum(lengths).as_py() or 0
     if not text_bytes:
         return "it holds no text"
-    if 3 * text_bytes + len(column) >= _ONE_CALL_BOUND:
-        return "its texts and their EOS ids may reach 2**31"
+    if 3 * pc.max(lengths).as_py() + eos >= _ONE_CALL_BOUND:
+        return "a text and its EOS id may reach 2**31 ids"
+    reserved, available = 4 * (text_bytes + eos * len(column)), available_memory_bytes()
+    if available is not None and reserved > _ONE_CALL_MEMORY_SHARE * available:
+        share = f"{_ONE_CALL_MEMORY_SHARE:.0%} of the {available} bytes of memory available"
+        return f"its id buffers would reserve {reserved} bytes, more than {share}"
     return None
 
 

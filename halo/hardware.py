@@ -13,10 +13,15 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-# v2's unified hierarchy at the root, v1's cpu controller under cpu/.
+# v2's unified hierarchy at the root, each v1 controller under its own name (cpu/, memory/).
 _CGROUP_ROOT = "/sys/fs/cgroup"
 # One `<id>:<controllers>:<path>` line per hierarchy (v2's has no controllers).
 _PROC_SELF_CGROUP = "/proc/self/cgroup"
+# A cgroup's memory limit, usage and inactive-file key of memory.stat: v2's, then v1's.
+_CGROUP_MEMORY_FILES = (
+    ("memory.max", "memory.current", "inactive_file"),
+    ("memory.limit_in_bytes", "memory.usage_in_bytes", "total_inactive_file"),
+)
 
 
 def current_device() -> torch.device:
@@ -224,16 +229,16 @@ def _read_cgroup_file(path: str) -> str | None:
         return None
 
 
-def _own_cgroup_dirs() -> list[str]:
+def _own_cgroup_dirs(controller: str = "cpu") -> list[str]:
     """The directories of this process's cgroup and every ancestor up to the mount, in v2's unified hierarchy and
-    v1's cpu controller. A level the mount does not show reads as no quota, so the walk still reaches the mount's
+    v1's ``controller``. A level the mount does not show reads as no limit, so the walk still reaches the mount's
     root: v1 Docker mounts the container's own cgroup there, which ``/proc/self/cgroup`` names by its host path."""
     dirs = []
     for line in (_read_cgroup_file(_PROC_SELF_CGROUP) or "").splitlines():
         _, controllers, path = line.split(":", 2)
-        if controllers and "cpu" not in controllers.split(","):
+        if controllers and controller not in controllers.split(","):
             continue
-        mount = os.path.join(_CGROUP_ROOT, "cpu") if controllers else _CGROUP_ROOT
+        mount = os.path.join(_CGROUP_ROOT, controller) if controllers else _CGROUP_ROOT
         parts = [part for part in path.split("/") if part]
         dirs += [os.path.join(mount, *parts[:depth]) for depth in range(len(parts) + 1)]
     return dirs
@@ -258,6 +263,31 @@ def _cgroup_cpu_quota() -> int | None:
     systemd slice) binds every cgroup below it."""
     quotas = (_cpu_quota_at(directory) for directory in _own_cgroup_dirs())
     return min((quota for quota in quotas if quota is not None), default=None)
+
+
+def _memory_headroom_at(directory: str) -> int | None:
+    """Bytes the cgroup at ``directory`` may still charge, or ``None`` where it sets no limit: its limit less its
+    usage, with its inactive file pages counted free, since the kernel reclaims them before it kills (the working set
+    container runtimes report)."""
+    layout = next((files for files in _CGROUP_MEMORY_FILES if os.path.exists(os.path.join(directory, files[0]))), None)
+    if layout is None:
+        return None
+    limit_file, usage_file, inactive_key = layout
+    limit, usage = (_read_cgroup_file(os.path.join(directory, name)) for name in (limit_file, usage_file))
+    # v1 writes an unlimited cgroup's limit as the largest page-aligned int64.
+    if limit is None or usage is None or limit == "max" or int(limit) >= 1 << 62:
+        return None
+    stat = (_read_cgroup_file(os.path.join(directory, "memory.stat")) or "").splitlines()
+    inactive = next((int(line.split()[1]) for line in stat if line.split()[:1] == [inactive_key]), 0)
+    return max(0, int(limit) - int(usage) + inactive)
+
+
+def available_memory_bytes() -> int | None:
+    """``MemAvailable`` capped by the tightest headroom of this process's cgroup and its ancestors (``docker
+    --memory``, a Kubernetes memory limit), which ``/proc/meminfo`` does not show; ``None`` where neither reads."""
+    headrooms = [_memory_headroom_at(directory) for directory in _own_cgroup_dirs("memory")]
+    known = [value for value in (available_host_ram_bytes(), *headrooms) if value is not None]
+    return min(known, default=None)
 
 
 def available_cpu_count() -> int:
