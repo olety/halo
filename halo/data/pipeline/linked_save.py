@@ -5,11 +5,11 @@ writes. A split held otherwise, or a link the filesystem refuses, is saved by sa
 import json
 import os
 import re
-from dataclasses import asdict
 from pathlib import Path
 
 from datasets import Dataset, DatasetDict, config
 from datasets.table import ConcatenationTable, MemoryMappedTable
+from datasets.utils.py_utils import asdict  # save_to_disk's own: it leaves out the fields that hold None
 
 # The only replay that leaves a file's rows as they are: the features a concatenation writes into the schema metadata.
 _METADATA_REPLAYS = frozenset({"replace_schema_metadata"})
