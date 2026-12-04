@@ -25,9 +25,10 @@ SWIZZLE_ROWS, SWIZZLE_GROUPS = 128, 4
 _E8M0_ONE = 127  # the E8M0 code of 1.0, written into the swizzle's padding
 _FP8_MAX = tl.constexpr(FP8_E4M3_MAX)
 _INTERPRETED = os.environ.get("TRITON_INTERPRET") == "1"
-# The devices this path was measured on, by (major, minor) compute capability: the B200 (SM100). Every other device, the
-# B300 (SM103) included, keeps the bf16 path with a WARNING that the format is unmeasured there.
-MEASURED_CAPABILITIES = ((10, 0),)
+# The devices this path was measured on, by (major, minor) compute capability: the B200 (SM100) and the B300 (SM103),
+# each through the kit's checks at 4096x5. Every other device keeps the bf16 path with a WARNING that the format is
+# unmeasured there.
+MEASURED_CAPABILITIES = ((10, 0), (10, 3))
 
 
 # --- scales --------------------------------------------------------------------------------------------------------
@@ -284,7 +285,7 @@ def _startup_gemm_mismatch(device: torch.device) -> str | None:
 
 def mxfp8_refusal(device: torch.device) -> str | None:
     """Why the MXFP8 GEMM cannot run on ``device``, or None: on CUDA it needs a device it was measured on
-    (:data:`MEASURED_CAPABILITIES`, the B200), a torch with E8M0 scales and ``ScalingType.BlockWise1x32``, and a
+    (:data:`MEASURED_CAPABILITIES`, the B200 and the B300), a torch with E8M0 scales and ``ScalingType.BlockWise1x32``, and a
     start-up GEMM in both operand layouts
     that matches its decoded fp32 product (:func:`_startup_gemm_refusal`); on CPU it runs dequantized in fp32."""
     if device.type == "cpu":
@@ -294,7 +295,7 @@ def mxfp8_refusal(device: torch.device) -> str | None:
     index = device.index if device.index is not None else torch.cuda.current_device()
     major, minor = torch.cuda.get_device_capability(index)
     if (major, minor) not in MEASURED_CAPABILITIES:
-        return f"SM{major}{minor}: MXFP8 is unmeasured on this device (measured on SM100, the B200, only)"
+        return f"SM{major}{minor}: MXFP8 is unmeasured on this device (measured on SM100 and SM103, the B200 and the B300, only)"
     scaling, swizzle = getattr(F, "ScalingType", None), getattr(F, "SwizzleType", None)
     if E8M0_DTYPE is None or not hasattr(scaling, "BlockWise1x32") or not hasattr(swizzle, "SWIZZLE_32_4_4"):
         return f"torch {torch.__version__} has no E8M0 dtype or 1x32 block scaling (32_4_4 swizzle) for F.scaled_mm"
