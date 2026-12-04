@@ -34,6 +34,7 @@ from halo.model_loading.bpe_unicode_tables import load_unicode_tables
 from halo.model_loading.gc_pause import cyclic_gc_paused
 from halo.model_loading.gemma_spm_bpe import GemmaSpmEncoder, build_gemma_spm_encoder, gemma_spm_unsupported_reason
 from halo.model_loading.native_build import start_c_library_compile
+from halo.model_loading.persistent_threads import run_on_persistent_thread
 from halo.model_loading.tokenizer_backend import (
     encode_text_batches,
     expect_backend_signature,
@@ -610,21 +611,30 @@ def _serialized(tokenizer: PreTrainedTokenizer) -> str | None:
     return tokenizer.backend_tokenizer.to_str() if is_stock_fast_tokenizer(tokenizer) else None
 
 
-class _Prebuild(threading.Thread):
-    """An encoder build on its own thread, from a serialization read before it started; it reads nothing else of the
-    tokenizer. A build that raises leaves ``built`` None, and the caller builds again. ``ready`` is set once the build
+class _Prebuild:
+    """An encoder build on a persistent helper thread (:func:`run_on_persistent_thread`: none ends while a CPU pin walks
+    the process's threads), from a serialization read before it started; it reads nothing else of the tokenizer. A build that raises leaves ``built`` None, and the caller builds again. ``ready`` is set once the build
     ends. The serialization's signature for the map cache name is asked of the signing process as the build starts
     (:func:`request_content_signature`, off this process's GIL) and kept once the build is ready; without that process
     the thread signs from the JSON the build parsed. A cache name asked for meanwhile waits for it
     (:func:`expect_backend_signature`)."""
 
     def __init__(self, tokenizer: PreTrainedTokenizer, serialized: str):
-        super().__init__(name="byte-level-bpe-prebuild")
         self.tokenizer, self.serialized, self.built, self.ready = tokenizer, serialized, None, threading.Event()
+        self._task: concurrent.futures.Future | None = None
         # A tokenizer class that is no weak dictionary key is signed when the cache name is computed.
         self.signed = None
         with contextlib.suppress(TypeError):
             self.signed = expect_backend_signature(tokenizer, serialized)
+
+    def start(self) -> None:
+        self._task = run_on_persistent_thread("byte-level-bpe-prebuild", self.run)
+
+    def join(self) -> None:
+        """Waits for the build and its signing; an error that escaped them is logged, as a thread's uncaught one was."""
+        error = self._task.exception() if self._task is not None else None
+        if error is not None:
+            logger.warning("The C encoder's prebuild failed", exc_info=error)
 
     def run(self) -> None:
         request = request_content_signature(self.serialized) if self.signed is not None else None
@@ -659,7 +669,7 @@ def join_byte_level_bpe_prebuilds() -> list[_Prebuild]:
 
 
 def _take_built_prebuilds() -> list[_Prebuild]:
-    """Every started build once its encoder is ready; a build still signing finishes on its thread, and the next
+    """Every started build once its encoder is ready; a build still signing finishes on its helper thread, and the next
     :func:`join_byte_level_bpe_prebuilds` joins it."""
     taken = []
     while _prebuilds:

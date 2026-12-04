@@ -3,7 +3,6 @@ its method gives way to the path it replaced; a bake with every switch off gives
 
 import gc
 import logging
-import types
 
 import numpy as np
 import pyarrow as pa
@@ -178,7 +177,7 @@ def test_bpe_model_json_off_reads_the_model_with_json_loads(monkeypatch):
 
 def test_tokenizer_signer_process_off_signs_in_this_process(monkeypatch):
     _off(monkeypatch, env.TOKENIZER_SIGNER_PROCESS)
-    monkeypatch.setattr(tokenizer_backend, "threading", types.SimpleNamespace(Thread=_never))
+    monkeypatch.setattr(tokenizer_backend, "run_on_persistent_thread", _never)
     future = tokenizer_backend.request_content_signature("{}")
     assert future.done() and future.result() is None
 
