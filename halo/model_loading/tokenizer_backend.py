@@ -64,13 +64,17 @@ _PER_CALL_BACKEND_STATE = ("padding", "truncation")
 # Content signatures computed ahead, by tokenizer object: the serialization signed and its signature. Weak keys, so a
 # signature keeps no tokenizer alive.
 _signed_ahead: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+# Signatures being computed ahead, by tokenizer object: the serialization and an event set once it is signed (or not).
+_signing: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _signed_ahead_lock = threading.Lock()
 
 
 def _renew_signed_ahead_lock() -> None:
     """In a forked child: a fresh lock, since a parent thread the child does not have may have held the one copied."""
-    global _signed_ahead_lock
+    global _signed_ahead_lock, _signing
     _signed_ahead_lock = threading.Lock()
+    # The threads that would set these events are not in the child.
+    _signing = weakref.WeakKeyDictionary()
 
 
 os.register_at_fork(after_in_child=_renew_signed_ahead_lock)
@@ -255,28 +259,46 @@ def encode_text_batches(
 def backend_content_signature(tokenizer: PreTrainedTokenizerFast, serialized: str) -> str:
     """What ``tokenizer``'s Rust backend does to text, from ``serialized``, its ``to_str()``: an md5 prefix of that JSON
     without the per-call padding and truncation, its keys sorted. The signature :func:`sign_backend_ahead` computed for
-    this object from this very string is read back instead of computed again."""
+    this object from this very string is read back instead of computed again, after waiting for one being computed."""
     try:
         with _signed_ahead_lock:
-            signed = _signed_ahead.get(tokenizer)
+            signed, pending = _signed_ahead.get(tokenizer), _signing.get(tokenizer)
     except TypeError:  # a tokenizer that cannot be a weak dictionary key, so never signed ahead
-        signed = None
+        signed = pending = None
+    if (signed is None or signed[0] != serialized) and pending is not None and pending[0] == serialized:
+        pending[1].wait()
+        with _signed_ahead_lock:
+            signed = _signed_ahead.get(tokenizer)
     if signed is not None and signed[0] == serialized:
         return signed[1]
     return _content_signature(serialized)
 
 
-def sign_backend_ahead(tokenizer: PreTrainedTokenizerFast, serialized: str) -> None:
+def expect_backend_signature(tokenizer: PreTrainedTokenizerFast, serialized: str) -> threading.Event:
+    """Announces that :func:`sign_backend_ahead` will sign ``serialized`` for ``tokenizer``: a cache name asked for it
+    meanwhile waits for that signature instead of computing it again. The caller sets the returned event once the
+    signing ends, signed or not. Raises TypeError for a tokenizer that cannot be a weak dictionary key."""
+    done = threading.Event()
+    with _signed_ahead_lock:
+        _signing[tokenizer] = (serialized, done)
+    return done
+
+
+def sign_backend_ahead(tokenizer: PreTrainedTokenizerFast, serialized: str, state: dict | None = None) -> None:
     """Computes :func:`backend_content_signature` of ``serialized`` for ``tokenizer`` now, on a thread with time to
-    spare, for a map cache name to read back while the tokenizer still serializes as ``serialized``. Raises TypeError
-    for a tokenizer that cannot be a weak dictionary key."""
-    signature = _content_signature(serialized)
+    spare, for a map cache name to read back while the tokenizer still serializes as ``serialized``; ``state``, that
+    string already parsed, is read (and its per-call keys dropped) instead of parsing it again. Raises TypeError for a
+    tokenizer that cannot be a weak dictionary key."""
+    signature = _content_signature(serialized) if state is None else _parsed_content_signature(state)
     with _signed_ahead_lock:
         _signed_ahead[tokenizer] = (serialized, signature)
 
 
 def _content_signature(serialized: str) -> str:
-    state = json.loads(serialized)
+    return _parsed_content_signature(json.loads(serialized))
+
+
+def _parsed_content_signature(state: dict) -> str:
     for key in _PER_CALL_BACKEND_STATE:
         state.pop(key, None)
     return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]

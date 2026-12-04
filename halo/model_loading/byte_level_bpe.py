@@ -23,7 +23,12 @@ import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
 from halo.model_loading.gc_pause import cyclic_gc_paused
-from halo.model_loading.tokenizer_backend import encode_text_batches, is_stock_fast_tokenizer, sign_backend_ahead
+from halo.model_loading.tokenizer_backend import (
+    encode_text_batches,
+    expect_backend_signature,
+    is_stock_fast_tokenizer,
+    sign_backend_ahead,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +44,8 @@ _BPE_SETTINGS = {"type": "BPE", "dropout": None, "byte_fallback": False, "ignore
 _SOURCE = Path(__file__).with_suffix(".c")
 # The encoder builds prebuild_byte_level_bpe_encoder started; the next resolve or join takes them.
 _prebuilds: list["_Prebuild"] = []
+# Builds an encoder was taken from that may still be signing; the next join waits for them.
+_signing_prebuilds: list["_Prebuild"] = []
 # The compile of byte_level_bpe.c: started once per process (start_byte_level_bpe_compile), read by every build.
 _compile_lock = threading.Lock()
 _compile: concurrent.futures.Future | None = None
@@ -270,13 +277,12 @@ def _build_encoder(tokenizer: PreTrainedTokenizer, serialized: str | None) -> tu
     gate runs first; then the tables, while the compile :func:`start_byte_level_bpe_compile` started (or starts now)
     runs on its thread."""
     with cyclic_gc_paused():
-        return _build_encoder_from(tokenizer, serialized)
+        return _build_encoder_from(tokenizer, serialized, json.loads(serialized) if serialized is not None else None)
 
 
 def _build_encoder_from(
-    tokenizer: PreTrainedTokenizer, serialized: str | None
+    tokenizer: PreTrainedTokenizer, serialized: str | None, spec: dict | None
 ) -> tuple[ByteLevelBpeEncoder | None, str]:
-    spec = json.loads(serialized) if serialized is not None else None
     reason, merges = _gate(spec) if spec else (f"{type(tokenizer).__name__} is not a stock fast tokenizer", None)
     if reason is not None:
         return None, reason
@@ -295,28 +301,56 @@ def _serialized(tokenizer: PreTrainedTokenizer) -> str | None:
 
 class _Prebuild(threading.Thread):
     """An encoder build on its own thread, from a serialization read before it started; it reads nothing else of the
-    tokenizer. A build that raises leaves ``built`` None, and the caller builds again. The thread then signs that
-    serialization for the map cache name (:func:`sign_backend_ahead`), which reads it back while it still holds."""
+    tokenizer. A build that raises leaves ``built`` None, and the caller builds again. ``ready`` is set once the build
+    ends; the thread then signs that serialization for the map cache name (:func:`sign_backend_ahead`) from the JSON the
+    build parsed, and a cache name asked for meanwhile waits for it (:func:`expect_backend_signature`)."""
 
     def __init__(self, tokenizer: PreTrainedTokenizer, serialized: str):
         super().__init__(name="byte-level-bpe-prebuild")
-        self.tokenizer, self.serialized, self.built = tokenizer, serialized, None
+        self.tokenizer, self.serialized, self.built, self.ready = tokenizer, serialized, None, threading.Event()
+        # A tokenizer class that is no weak dictionary key is signed when the cache name is computed.
+        self.signed = None
+        with contextlib.suppress(TypeError):
+            self.signed = expect_backend_signature(tokenizer, serialized)
 
     def run(self) -> None:
-        with contextlib.suppress(Exception):
-            self.built = _build_encoder(self.tokenizer, self.serialized)
-        # A tokenizer class that is no weak dictionary key is signed when the cache name is computed.
-        with contextlib.suppress(TypeError):
-            sign_backend_ahead(self.tokenizer, self.serialized)
+        spec = None
+        try:
+            with cyclic_gc_paused(), contextlib.suppress(Exception):
+                spec = json.loads(self.serialized)
+                self.built = _build_encoder_from(self.tokenizer, self.serialized, spec)
+        finally:
+            self.ready.set()
+        try:
+            if self.signed is not None and spec is not None:
+                with cyclic_gc_paused():
+                    sign_backend_ahead(self.tokenizer, self.serialized, spec)
+        finally:
+            if self.signed is not None:
+                self.signed.set()
 
 
 def join_byte_level_bpe_prebuilds() -> list[_Prebuild]:
-    """Waits for every build :func:`prebuild_byte_level_bpe_encoder` started and hands them over, so none runs on."""
+    """Waits for every build :func:`prebuild_byte_level_bpe_encoder` started, its signing included, and hands them over,
+    so none runs on."""
     joined = []
     while _prebuilds:
         joined.append(_prebuilds.pop())
         joined[-1].join()
+    while _signing_prebuilds:
+        _signing_prebuilds.pop().join()
     return joined
+
+
+def _take_built_prebuilds() -> list[_Prebuild]:
+    """Every started build once its encoder is ready; a build still signing finishes on its thread, and the next
+    :func:`join_byte_level_bpe_prebuilds` joins it."""
+    taken = []
+    while _prebuilds:
+        taken.append(_prebuilds.pop())
+        taken[-1].ready.wait()
+        _signing_prebuilds.append(taken[-1])
+    return taken
 
 
 def prebuild_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> None:
@@ -324,8 +358,14 @@ def prebuild_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> None:
     next :func:`resolve_byte_level_bpe_encoder` or :func:`join_byte_level_bpe_prebuilds` joins it."""
     join_byte_level_bpe_prebuilds()
     if is_stock_fast_tokenizer(tokenizer):
-        _prebuilds.append(_Prebuild(tokenizer, tokenizer.backend_tokenizer.to_str()))
-        _prebuilds[-1].start()
+        prebuild = _Prebuild(tokenizer, tokenizer.backend_tokenizer.to_str())
+        try:
+            prebuild.start()
+        except BaseException:
+            if prebuild.signed is not None:  # nobody will sign: a cache name must not wait for it
+                prebuild.signed.set()
+            raise
+        _prebuilds.append(prebuild)
 
 
 def resolve_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> ByteLevelBpeEncoder | None:
@@ -333,7 +373,7 @@ def resolve_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> ByteLevelB
     of another shape, or no C compiler. Joins any prebuild first, and takes its encoder only where it built for this
     very tokenizer object, still serialized as it was when the build began."""
     serialized = _serialized(tokenizer)
-    joined = join_byte_level_bpe_prebuilds()
+    joined = _take_built_prebuilds()
     built = [p.built for p in joined if p.tokenizer is tokenizer and p.serialized == serialized and p.built]
     encoder, reason = built[0] if built else _build_encoder(tokenizer, serialized)
     if encoder is None:

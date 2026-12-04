@@ -13,6 +13,7 @@ import signal
 import string
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -245,6 +246,27 @@ def test_the_cache_name_signed_on_the_prebuild_thread_is_the_one_computed_withou
     for tokenizer in (signed, plain):
         tokenizer.add_tokens(["hello"], special_tokens=True)
     assert name(signed) == name(plain) != expected and len(computed) == 2
+
+
+def test_a_cache_name_asked_while_the_prebuild_signs_waits_for_its_signature(monkeypatch):
+    signed, plain = load_cached_tokenizer(QWEN3_0_6B), load_cached_tokenizer(QWEN3_0_6B)
+    source = Dataset.from_dict({"text": ["a"]})
+    stamp_cache_key(source, "stamp")
+
+    def name(tokenizer):
+        return transform_cache_name("tokenizing train", source, {"tokenizer": tokenizer, "max_length": 16}, "run")
+
+    expected = name(plain)
+    slow, computed = tokenizer_backend._parsed_content_signature, []
+    monkeypatch.setattr(tokenizer_backend, "_parsed_content_signature", lambda state: time.sleep(0.5) or slow(state))
+    content_signature = tokenizer_backend._content_signature
+    monkeypatch.setattr(
+        tokenizer_backend, "_content_signature", lambda text: computed.append(text) or content_signature(text)
+    )
+    _prebuild(signed)
+    assert resolve_byte_level_bpe_encoder(signed) is not None, "the encoder is taken before the signing ends"
+    assert name(signed) == expected and computed == [], "the cache name read the prebuild's signature"
+    byte_level_bpe.join_byte_level_bpe_prebuilds()
 
 
 class _UnhashableFastTokenizer(PreTrainedTokenizerFast):
