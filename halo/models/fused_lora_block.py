@@ -345,8 +345,8 @@ def quantize_frozen_base(layer: nn.Module, mode: str = FP8) -> tuple[int, int]:
         starts = itertools.accumulate([0, *widths[:-1]])
         slices = tuple(packed_fp8.slice_rows(start, width) for start, width in zip(starts, widths, strict=True))
         released += sum(_release_bf16_weight(linear, s) for linear, s in zip(attention, slices, strict=True))
-        # A slice's codes are views of the packed weight; its own scales are held besides.
-        own = (lambda s: (s.scale_bwd,)) if mode == FP8 else (lambda s: (s.tile_exponents, s.scale_fwd, s.scale_bwd))
+        # A slice's codes (and MXFP8 tile exponents) are views of the packed weight; its own scales are held besides.
+        own = (lambda s: (s.scale_bwd,)) if mode == FP8 else (lambda s: (s.scale_fwd, s.scale_bwd))
         held += packed_fp8.nbytes + sum(t.numel() * t.element_size() for s in slices for t in own(s))
         packed = (packed_fp8, slices)
     for base in _frozen_bases(layer):

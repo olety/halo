@@ -245,7 +245,16 @@ def scaled_mm_mx(
 def _startup_gemm_refusal(device: torch.device) -> str | None:
     """Once per device: a 256 x 256 x 256 MXFP8 forward (``W`` column-major) and input gradient (``W`` row-major)
     against the fp32 products of their decoded operands; why it failed, or None. A GPU or driver whose cuBLASLt refuses
-    a layout or computes another product leaves the run in bf16 instead of failing or drifting mid-run."""
+    a layout or computes another product, or a quantizer kernel that does not compile, leaves the run in bf16 instead
+    of failing or drifting mid-run. Autocast is off inside: the reference product stays fp32."""
+    try:
+        with torch.autocast(device.type, enabled=False):
+            return _startup_gemm_mismatch(device)
+    except Exception as error:  # any failure here refuses the format; it must not abort the first forward
+        return f"its start-up GEMM failed ({type(error).__name__}: {str(error)[:160]})"
+
+
+def _startup_gemm_mismatch(device: torch.device) -> str | None:
     generator = torch.Generator(device=device).manual_seed(0)
     x, dy = (torch.randn(256, 256, device=device, generator=generator, dtype=torch.bfloat16) for _ in range(2))
     weight = quantize_weight_mx(torch.randn(256, 256, device=device, generator=generator) * 0.05)
@@ -255,10 +264,7 @@ def _startup_gemm_refusal(device: torch.device) -> str | None:
         (quantize_activation_mx(dy), weight.qdata, weight.scale_bwd, decoded),
     )
     for (codes, scales), b, b_scales, b_decoded in checks:
-        try:
-            out = scaled_mm_mx(codes, scales, b, b_scales, torch.bfloat16).float()
-        except RuntimeError as error:
-            return f"its start-up GEMM failed ({type(error).__name__}: {str(error)[:160]})"
+        out = scaled_mm_mx(codes, scales, b, b_scales, torch.bfloat16).float()
         expected = dequantize_activation_mx(codes, scales, 256) @ b_decoded
         if not torch.allclose(out, expected, rtol=1e-2, atol=1e-2 * expected.abs().max().item()):
             return "its start-up GEMM differs from the product of its decoded operands"
@@ -273,12 +279,14 @@ def mxfp8_refusal(device: torch.device) -> str | None:
         return None
     if device.type != "cuda":
         return f"device {device.type} is neither CUDA nor CPU"
-    major, minor = torch.cuda.get_device_capability(device)
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    major, minor = torch.cuda.get_device_capability(index)
     if major != 10:
         return f"SM{major}{minor}: the MXFP8 1x32 block-scaled GEMM runs on SM100 (B200, B300) only"
-    if E8M0_DTYPE is None or not hasattr(F.ScalingType, "BlockWise1x32"):
-        return f"torch {torch.__version__} has no E8M0 dtype or BlockWise1x32 scaling for F.scaled_mm"
-    return _startup_gemm_refusal(torch.device("cuda", device.index if device.index is not None else 0))
+    scaling, swizzle = getattr(F, "ScalingType", None), getattr(F, "SwizzleType", None)
+    if E8M0_DTYPE is None or not hasattr(scaling, "BlockWise1x32") or not hasattr(swizzle, "SWIZZLE_32_4_4"):
+        return f"torch {torch.__version__} has no E8M0 dtype or 1x32 block scaling (32_4_4 swizzle) for F.scaled_mm"
+    return _startup_gemm_refusal(torch.device("cuda", index))
 
 
 class _FrozenMXLinear(torch.autograd.Function):
@@ -290,16 +298,16 @@ class _FrozenMXLinear(torch.autograd.Function):
     def forward(ctx, x, x_codes, x_scales, weight: MXFP8Weight):
         if x_codes is None:
             x_codes, x_scales = quantize_activation_mx(x)
-        ctx.weight, ctx.shape, ctx.x_dtype = weight, x.shape, x.dtype
-        out = scaled_mm_mx(x_codes, x_scales, weight.qdata.t(), weight.scale_fwd, linear_output_dtype(x))
+        ctx.weight, ctx.shape, ctx.x_dtype, ctx.dtype = weight, x.shape, x.dtype, linear_output_dtype(x)
+        out = scaled_mm_mx(x_codes, x_scales, weight.qdata.t(), weight.scale_fwd, ctx.dtype)
         return out.view(*x.shape[:-1], weight.out_features)
 
     @staticmethod
     def backward(ctx, grad_out):
         weight = ctx.weight
         dy, dy_scales = quantize_activation_mx(grad_out)
-        dx = scaled_mm_mx(dy, dy_scales, weight.qdata, weight.scale_bwd, ctx.x_dtype)
-        return dx.view(ctx.shape), None, None, None
+        dx = scaled_mm_mx(dy, dy_scales, weight.qdata, weight.scale_bwd, ctx.dtype)
+        return dx.to(ctx.x_dtype).view(ctx.shape), None, None, None
 
 
 class _PackedFrozenMXLinears(torch.autograd.Function):
@@ -311,15 +319,18 @@ class _PackedFrozenMXLinears(torch.autograd.Function):
     def forward(ctx, x, x_codes, x_scales, packed: MXFP8Weight, slices: tuple[MXFP8Weight, ...]):
         if x_codes is None:
             x_codes, x_scales = quantize_activation_mx(x)
-        ctx.packed, ctx.widths, ctx.shape, ctx.x_dtype = (
+        dtype = linear_output_dtype(x)
+        ctx.packed, ctx.widths, ctx.shape, ctx.x_dtype, ctx.dtype = (
             packed,
             tuple(s.out_features for s in slices),
             x.shape,
             x.dtype,
+            dtype,
         )
-        dtype = linear_output_dtype(x)
+        ctx.set_materialize_grads(False)  # an output without a gradient arrives as None and is written as zeros
         return tuple(
-            scaled_mm_mx(x_codes, x_scales, s.qdata.t(), s.scale_fwd, dtype).view(*x.shape[:-1], -1) for s in slices
+            scaled_mm_mx(x_codes, x_scales, s.qdata.t(), s.scale_fwd, dtype).view(*x.shape[:-1], s.out_features)
+            for s in slices
         )
 
     @staticmethod
@@ -334,8 +345,8 @@ class _PackedFrozenMXLinears(torch.autograd.Function):
             dim=1,
         )
         dy, dy_scales = quantize_activation_mx(dy)
-        dx = scaled_mm_mx(dy, dy_scales, ctx.packed.qdata, ctx.packed.scale_bwd, ctx.x_dtype)
-        return dx.view(ctx.shape), None, None, None, None
+        dx = scaled_mm_mx(dy, dy_scales, ctx.packed.qdata, ctx.packed.scale_bwd, ctx.dtype)
+        return dx.to(ctx.x_dtype).view(ctx.shape), None, None, None, None
 
 
 def frozen_mx_linear(

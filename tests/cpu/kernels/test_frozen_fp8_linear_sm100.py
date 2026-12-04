@@ -129,9 +129,11 @@ def test_the_linear_and_its_input_gradient_are_the_decoded_products(given_groups
     torch.manual_seed(0)
     x = torch.randn(3, 5, 96, requires_grad=True)
     weight = torch.randn(64, 96) * 0.1
-    groups = quantize_activation_mx(x.detach()) if given_groups else ()
+    # Given groups are those of 2x (an exact power-of-two scaling): the output doubles only if they are the ones used.
+    groups = quantize_activation_mx(2 * x.detach()) if given_groups else ()
     out = frozen_mx_linear(x, quantize_weight_mx(weight), *groups)
-    torch.testing.assert_close(out, _decoded_product(x.detach().view(15, 96), weight).view(3, 5, 64))
+    expected = _decoded_product(x.detach().view(15, 96), weight).view(3, 5, 64)
+    torch.testing.assert_close(out, 2 * expected if given_groups else expected)
     grad = torch.randn(3, 5, 64)
     out.backward(grad)
     restored_grad = dequantize_activation_mx(*quantize_activation_mx(grad), 15)
@@ -150,7 +152,7 @@ def test_the_packed_linears_equal_the_singles_and_take_one_input_gradient():
     for out, weight in zip(outs, weights, strict=True):
         torch.testing.assert_close(out, _decoded_product(x.detach().view(8, 96), weight).view(2, 4, -1))
     grads = [torch.randn(o.shape) for o in outs]
-    grads[1] = None  # an output that takes no gradient counts as zeros
+    grads[1] = None  # an output that takes no gradient arrives as None (no materialized zeros) and counts as zeros
     torch.autograd.backward(
         [o for o, g in zip(outs, grads, strict=True) if g is not None], [g for g in grads if g is not None]
     )
@@ -167,6 +169,7 @@ def test_the_packed_linears_equal_the_singles_and_take_one_input_gradient():
 )
 def test_the_mxfp8_gemm_is_refused_off_sm10x(monkeypatch, capability, refused):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(mx, "_startup_gemm_refusal", lambda device: None)  # no GPU here: the check passes
     assert (mxfp8_refusal(torch.device("cuda")) is not None) == refused
     monkeypatch.setattr(mx, "_startup_gemm_refusal", lambda device: "its start-up GEMM failed")
@@ -214,3 +217,50 @@ def test_rows_off_the_32_grid_are_refused():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_the_unindexed_cuda_device_is_checked_and_probed_as_the_current_one(monkeypatch):
+    asked, probed = [], []
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: asked.append(device) or (10, 0))
+    monkeypatch.setattr(mx, "_startup_gemm_refusal", lambda device: probed.append(device))
+    assert mxfp8_refusal(torch.device("cuda")) is None
+    assert asked == [1]
+    assert probed == [torch.device("cuda", 1)]
+
+
+def test_the_startup_check_passes_under_autocast_and_refuses_on_any_failure(monkeypatch):
+    check = mx._startup_gemm_refusal.__wrapped__  # uncached
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert check(torch.device("cpu")) is None  # the reference product stays fp32 under autocast
+
+    def broken_kernel(x):
+        raise ValueError("the quantizer kernel does not compile")
+
+    monkeypatch.setattr(mx, "quantize_activation_mx", broken_kernel)
+    assert "does not compile" in check(torch.device("cpu"))
+
+
+def test_the_input_gradient_rounds_to_the_autocast_dtype_like_f_linear():
+    weight = torch.zeros(32, 32)
+    weight[0, 0], weight[1, 0] = 1.0, 2.0**-8  # both exact in MXFP8; their sum is not a bfloat16
+    x = torch.zeros(1, 32, requires_grad=True)
+    reference_x = x.detach().clone().requires_grad_()
+    grad = torch.zeros(1, 32)
+    grad[0, :2] = 1.0
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out = frozen_mx_linear(x, quantize_weight_mx(weight))
+        reference = torch.nn.functional.linear(reference_x, weight)
+    assert out.dtype == reference.dtype == torch.bfloat16
+    out.backward(grad.to(out.dtype))
+    reference.backward(grad.to(reference.dtype))
+    assert x.grad.dtype == torch.float32
+    assert x.grad[0, 0].item() == reference_x.grad[0, 0].item() == 1.0
+
+
+def test_the_packed_linears_take_zero_tokens():
+    widths = (128, 32, 32, 128)
+    packed = quantize_weight_mx(torch.randn(sum(widths), 96))
+    slices = tuple(packed.slice_rows(s, w) for s, w in zip((0, 128, 160, 192), widths, strict=True))
+    outs = packed_frozen_mx_linears(torch.zeros(0, 96), packed, slices)
+    assert [tuple(o.shape) for o in outs] == [(0, w) for w in widths]
