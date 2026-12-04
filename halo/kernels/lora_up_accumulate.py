@@ -1,7 +1,8 @@
 """A LoRA linear's up projection ``base + scaling * h @ lora_B^T`` as one streaming Triton pass: each output tile reads
 its ``base`` tile once and writes once, where torch's ``addmm`` copies ``base`` into a new output and then runs a beta=1
-GEMM over it. It rounds ``scaling * acc`` to bf16 before adding ``base``, as cuBLAS's SM90 and SM100 kernels do; a probe at
-first use per scaling, rank and width checks the two agree bit for bit, and a refusal or a mismatch keeps ``addmm``."""
+GEMM over it. It rounds ``scaling * acc`` to bf16 before adding ``base``, as cuBLAS's SM90, SM100 and SM103 kernels do; a
+probe at first use per scaling, rank and width checks the two agree bit for bit, and a refusal or a mismatch keeps
+``addmm``."""
 
 from __future__ import annotations
 
@@ -19,10 +20,10 @@ logger = logging.getLogger(__name__)
 # ``HALO_LORA_UP_STREAM=0`` keeps torch's addmm everywhere.
 _STREAM_ENABLED = env_flag("HALO_LORA_UP_STREAM", True)
 # Ranks the stream takes are multiples of 16 (tl.dot's inner step) up to the largest at which it was measured faster
-# than addmm, per compute capability it was measured on (bit-equal to addmm on both): the H200 from 2.6x at rank 16 to
-# 1.1x at 256, the B200 1.4x at rank 64, within 7 % at 128 and slower at 256 (widths >= 4096).
+# than addmm, per compute capability it was measured on (bit-equal to addmm on each): the H200 from 2.6x at rank 16 to
+# 1.1x at 256; the B200 and the B300 1.4-1.5x at rank 64, within 10 % at 128 and slower at 256 (widths >= 4096).
 RANK_MULTIPLE = 16
-MEASURED_MAX_RANK = {(9, 0): 256, (10, 0): 64}
+MEASURED_MAX_RANK = {(9, 0): 256, (10, 0): 64, (10, 3): 64}
 # Row counts of the first-use probe, each against torch.addmm on its own random operands.
 _PROBE_ROWS = (1, 127, 1024, 4096)
 

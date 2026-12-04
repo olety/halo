@@ -35,6 +35,8 @@ def _capability(monkeypatch, capability: tuple[int, int], hip: str | None = None
         ((10, 0), 64, True),
         ((10, 0), 80, False),
         ((10, 0), 128, False),
+        ((10, 3), 64, True),
+        ((10, 3), 80, False),
     ],
 )
 def test_the_stream_takes_ranks_in_multiples_of_16_up_to_each_devices_measured_largest(capability, rank, taken):
@@ -53,13 +55,13 @@ def test_the_stream_refuses_other_dtypes_shapes_and_layouts():
     assert up._operand_refusal(base, h, lora_b.t().contiguous().t(), 256)
 
 
-@pytest.mark.parametrize("capability", [(9, 0), (10, 0)])
+@pytest.mark.parametrize("capability", [(9, 0), (10, 0), (10, 3)])
 def test_the_stream_runs_on_each_measured_device(monkeypatch, capability):
     _capability(monkeypatch, capability)
     assert up._device_refusal(torch.device("cuda", 0)) is None
 
 
-@pytest.mark.parametrize(("capability", "hip"), [((10, 3), None), ((8, 9), None), ((12, 0), None), ((9, 4), "6.4")])
+@pytest.mark.parametrize(("capability", "hip"), [((10, 1), None), ((8, 9), None), ((12, 0), None), ((9, 4), "6.4")])
 def test_an_unmeasured_device_keeps_addmm_with_one_warning(monkeypatch, caplog, capability, hip):
     _capability(monkeypatch, capability, hip)
     with caplog.at_level("WARNING", logger=up.__name__):
