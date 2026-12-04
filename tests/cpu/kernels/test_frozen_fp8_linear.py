@@ -124,6 +124,24 @@ def test_side_by_side_gradients_quantize_as_their_concatenation(missing):
     assert torch.equal(scale, expected_scale)
 
 
+def test_the_sign_of_a_zero_code_changes_no_gemm_output():
+    """A negative value rounding to zero codes as -0 (as torch casts it): the GEMM's output is the one the +0 code gives,
+    bit for bit, but for the sign of an output that is exactly zero. The kit's batch digests hash token ids and labels,
+    never a GEMM output, and every op after the GEMM reads -0 as 0, so neither the digests nor a loss can move."""
+    torch.manual_seed(0)
+    x = torch.randn(64, 256)
+    x[:, ::7] = -1.0e-9
+    codes, scale = quantize_activation_1x128(x)
+    negative_zero = codes.view(torch.uint8) == 0x80
+    assert negative_zero[:, ::7].all()
+    positive_zero = codes.view(torch.uint8).masked_fill(negative_zero, 0).view(FP8_DTYPE)
+    weight = quantize_weight_128x128(torch.randn(128, 256))
+    out = fp8.scaled_mm_blockwise(codes, scale, weight.qdata.t(), weight.scale_fwd, torch.float32, 64)
+    plus = fp8.scaled_mm_blockwise(positive_zero, scale, weight.qdata.t(), weight.scale_fwd, torch.float32, 64)
+    differ = out.view(torch.int32) != plus.view(torch.int32)
+    assert torch.equal(out, plus) and (out[differ] == 0).all()
+
+
 def test_a_packed_weights_slices_are_the_weights_quantized_alone():
     torch.manual_seed(3)
     widths = (256, 128, 128, 256)
@@ -344,6 +362,7 @@ for shape in ((256, 384), (144, 160)):
     findings += [] if torch.equal(got.scale_bwd, expected.scale_bwd) else [f"weight {shape}: scale_bwd"]
 for shape in ((13, 160), (16, 1024), (5, 6656)):
     x = torch.randn(shape, dtype=torch.bfloat16) * 3
+    x[0, 3] = -1.0e-9  # rounds to zero: its code is -0, as torch casts it
     got, expected = fp8.quantize_activation_1x128(x), fp8.quantize_activation_1x128_eager(x)
     findings += exact_findings(f"rows {shape}", got[0], expected[0], got[1], expected[1])
 widths = (256, 128, 128, 256)

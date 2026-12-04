@@ -119,7 +119,9 @@ def on_e4m3_grid(v):
     up = ((130 - exponent) << 23).to(tl.float32, bitcast=True)  # 2^(3 - exponent): three mantissa bits
     down = ((124 + exponent) << 23).to(tl.float32, bitcast=True)
     magnitude = ((tl.abs(v) * up + _ROUND_TO_INTEGER) - _ROUND_TO_INTEGER) * down
-    return tl.where(bits < 0, -magnitude, magnitude)  # a negative value rounding to zero stays -0, as torch casts it
+    # The sign bit copied, not negated: Triton lowers ``-x`` as ``0 - x``, which turns a negative value rounding to zero
+    # into +0 where torch's cast gives -0.
+    return (magnitude.to(tl.int32, bitcast=True) | ((bits >> 31) << 31)).to(tl.float32, bitcast=True)
 
 
 @triton.jit
