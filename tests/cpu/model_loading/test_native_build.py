@@ -45,6 +45,34 @@ def test_a_compiler_failing_with_undecodable_output_still_answers_through_the_fu
     assert "\ufffd" in raised.value.stderr
 
 
+_UNITS_SOURCE = """#include <stdint.h>
+#if UNIT == 1
+int64_t unit_one(void);
+int64_t sum(void) { return unit_one() + 2; }
+#else
+__attribute__((visibility("hidden"))) int64_t unit_one(void) { return 1; }
+#endif
+"""
+
+
+def test_units_compile_at_once_and_link_into_one_library(tmp_path):
+    source = tmp_path / "units.c"
+    source.write_text(_UNITS_SOURCE)
+    compiled = start_c_library_compile("units", [source], ("-O1",), [("-DUNIT=1",), ("-DUNIT=2",)])
+    assert start_c_library_compile("units", [source], ("-O1",)) is not compiled
+    library = compiled.result(timeout=120)
+    library.sum.restype = ctypes.c_int64
+    assert library.sum() == 3
+    assert not hasattr(library, "unit_one")
+
+
+def test_a_unit_that_does_not_compile_raises_through_the_future(tmp_path):
+    source = tmp_path / "broken_unit.c"
+    source.write_text("#if UNIT == 2\nint broken( {\n#else\nint fine(void) { return 1; }\n#endif\n")
+    with pytest.raises(subprocess.CalledProcessError):
+        start_c_library_compile("broken-unit", [source], ("-O1",), [("-DUNIT=1",), ("-DUNIT=2",)]).result(timeout=120)
+
+
 def test_a_forked_child_starts_again_a_compile_its_parent_left_running(monkeypatch):
     running, done = concurrent.futures.Future(), concurrent.futures.Future()
     done.set_result("library")

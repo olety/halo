@@ -29,6 +29,7 @@ from halo.env import (
     BYTE_LEVEL_BPE_WORD_CACHE,
     ENCODER_PREBUILD,
     GEMMA_SPM_BPE,
+    NATIVE_COMPILE_UNITS,
     fast_path_on,
 )
 from halo.hardware import available_cpu_count
@@ -95,6 +96,11 @@ _FAMILY_FLAGS = {
     "qwen2": ("-DBPE_FAMILY_QWEN2=1", "-DBPE_FAMILY_CASED=0"),
     "cased": ("-DBPE_FAMILY_QWEN2=0", "-DBPE_FAMILY_CASED=1"),
 }
+# The translation units of a family's build (byte_level_bpe.c's BPE_UNIT), compiled at once: the range encoder and
+# its pool, the model build, and the family's lexers; each at -O1, which encodes within a few per cent of -O2 and
+# compiles in about 0.6 of its time.
+_FAMILY_UNITS = {"qwen2": (1, 2, 3, 4), "cased": (1, 2, 5, 6, 7)}
+_UNIT_OPTIMIZATION = "-O1"
 # The encoder builds prebuild_byte_level_bpe_encoder started; the next resolve or join takes them.
 _prebuilds: list["_Prebuild"] = []
 # Builds an encoder was taken from that may still be signing; the next join waits for them.
@@ -240,8 +246,10 @@ def start_byte_level_bpe_compile(classes: str) -> concurrent.futures.Future:
     """Starts compiling the C encoder with the lexers of the Split regexes that read the Unicode class set ``classes``
     ("qwen2", or "cased" for o200k's and Tekken's) and no others, on a thread, once per process and set
     (:func:`start_c_library_compile`), so a later build finds it compiled; the future holds the loaded library, or the
-    compile's OSError or CalledProcessError."""
-    return start_c_library_compile("byte_level_bpe", [_SOURCE], (*_OPTIMIZATION, *_FAMILY_FLAGS[classes]))
+    compile's OSError or CalledProcessError. Its units compile at once (``HALO_NATIVE_COMPILE_UNITS`` off: as one)."""
+    on = fast_path_on(NATIVE_COMPILE_UNITS)
+    units = [(f"-DBPE_UNIT={unit}", _UNIT_OPTIMIZATION) for unit in _FAMILY_UNITS[classes]] if on else []
+    return start_c_library_compile("byte_level_bpe", [_SOURCE], (*_OPTIMIZATION, *_FAMILY_FLAGS[classes]), units)
 
 
 def _bound(library: ctypes.CDLL) -> ctypes.CDLL:

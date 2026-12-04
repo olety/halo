@@ -24,6 +24,21 @@
 #define BPE_FAMILY_CASED 1
 #endif
 
+/* The translation unit a compile holds: byte_level_bpe.py compiles the units of a build at once and links them, so the
+ * build waits for its slowest unit, not for their sum. BPE_UNIT 0 (unset) holds everything, as one unit; 1 the range
+ * encoder, the chunk pool and its workers; 2 the model build; 3 the Qwen2 ASCII lexer; 4 the Qwen2 Unicode lexer; 5 the
+ * cased family's ASCII lexers; 6 o200k's Unicode lexer; 7 Tekken's. Every unit holds the shared helpers above the
+ * lexers, and the compiler emits only those its own code calls. Across units, a lexer is a hidden symbol. */
+#ifndef BPE_UNIT
+#define BPE_UNIT 0
+#endif
+#define BPE_UNIT_HOLDS(u) (BPE_UNIT == 0 || BPE_UNIT == (u))
+#if BPE_UNIT == 0
+#define BPE_LEXER static
+#else
+#define BPE_LEXER __attribute__((visibility("hidden")))
+#endif
+
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -348,9 +363,11 @@ static uint32_t bpe_scan_ascii_2_scalar(const uint8_t *p, int64_t n, uint8_t t0,
     return flags;
 }
 
+#if BPE_UNIT_HOLDS(1)
 uint32_t bpe_scan_ascii_lt_scalar(const uint8_t *p, int64_t n) {
     return bpe_scan_ascii_1_scalar(p, n, (uint8_t)'<');
 }
+#endif
 
 #if BPE_HAVE_X86_AVX2_TARGET
 __attribute__((target("avx2")))
@@ -429,6 +446,7 @@ static uint32_t bpe_scan_ascii_2_avx2(const uint8_t *p, int64_t n, uint8_t t0, u
 }
 #endif
 
+#if BPE_UNIT_HOLDS(1)
 uint32_t bpe_scan_ascii_triggers_scalar(const bpe_model_t *m, const uint8_t *p, int64_t n) {
     if (!m || m->added_mode != BPE_ADDED_MODE_OTHER_INLINE || m->added_n_triggers == 0) {
         return bpe_scan_ascii_0_scalar(p, n);
@@ -443,7 +461,9 @@ uint32_t bpe_scan_ascii_triggers_scalar(const bpe_model_t *m, const uint8_t *p, 
     }
     return flags;
 }
+#endif
 
+#if BPE_UNIT_HOLDS(1)
 uint32_t bpe_scan_ascii_lt_dispatch(const bpe_model_t *m, const uint8_t *p, int64_t n) {
     if (!m || m->added_mode != BPE_ADDED_MODE_OTHER_INLINE) {
         /* When called directly on a model with 0 added tokens in the Qwen2-only tests, keep '<' check only via
@@ -462,6 +482,7 @@ uint32_t bpe_scan_ascii_lt_dispatch(const bpe_model_t *m, const uint8_t *p, int6
 #endif
     return bpe_scan_ascii_triggers_scalar(m, p, n);
 }
+#endif
 
 /* ---- Direct output sink helpers ---- */
 
@@ -1036,7 +1057,8 @@ static inline int64_t bpe_match_contraction_uni(const uint8_t *t, int64_t pos, i
  * PATTERN 0: QWEN2 LEXERS (pure-ASCII fast path + full Unicode 16.0 + inline added-token trie)
  * ============================================================================================ */
 
-static int bpe_lex_qwen2_ascii_plain(
+#if BPE_UNIT_HOLDS(3)
+BPE_LEXER int bpe_lex_qwen2_ascii_plain(
     const bpe_model_t *m,
     bpe_worker_t      *w,
     bpe_row_sink_t    *sink,
@@ -1103,8 +1125,10 @@ static int bpe_lex_qwen2_ascii_plain(
     }
     return 0;
 }
+#endif
 
-static int bpe_lex_qwen2_unicode(
+#if BPE_UNIT_HOLDS(4)
+BPE_LEXER int bpe_lex_qwen2_unicode(
     const bpe_model_t       *m,
     bpe_worker_t            *w,
     bpe_row_sink_t          *sink,
@@ -1311,6 +1335,7 @@ static int bpe_lex_qwen2_unicode(
     }
     return 0;
 }
+#endif
 #endif
 
 #if BPE_FAMILY_CASED
@@ -1711,35 +1736,63 @@ static inline int bpe_lex_o200k_unicode_impl(
     return 0;
 }
 
-static int bpe_lex_o200k_ascii_plain(
+#if BPE_UNIT_HOLDS(5)
+BPE_LEXER int bpe_lex_o200k_ascii_plain(
     const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink,
     const uint8_t *t, int64_t n, uint8_t *fb_reason
 ) {
     return bpe_lex_o200k_ascii_impl(m, w, sink, t, n, 1, fb_reason);
 }
+#endif
 
-static int bpe_lex_tekken_ascii_plain(
+#if BPE_UNIT_HOLDS(5)
+BPE_LEXER int bpe_lex_tekken_ascii_plain(
     const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink,
     const uint8_t *t, int64_t n, uint8_t *fb_reason
 ) {
     return bpe_lex_o200k_ascii_impl(m, w, sink, t, n, 0, fb_reason);
 }
+#endif
 
-static int bpe_lex_o200k_unicode(
+#if BPE_UNIT_HOLDS(6)
+BPE_LEXER int bpe_lex_o200k_unicode(
     const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink,
     const uint8_t *t, int64_t n, const bpe_encode_opts_t *opts, int check_added, uint8_t *fb_reason
 ) {
     return bpe_lex_o200k_unicode_impl(m, w, sink, t, n, opts, check_added, 1, fb_reason);
 }
+#endif
 
-static int bpe_lex_tekken_unicode(
+#if BPE_UNIT_HOLDS(7)
+BPE_LEXER int bpe_lex_tekken_unicode(
     const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink,
     const uint8_t *t, int64_t n, const bpe_encode_opts_t *opts, int check_added, uint8_t *fb_reason
 ) {
     return bpe_lex_o200k_unicode_impl(m, w, sink, t, n, opts, check_added, 0, fb_reason);
 }
 #endif
+#endif
 
+#if BPE_UNIT != 0
+#if BPE_FAMILY_QWEN2
+BPE_LEXER int bpe_lex_qwen2_ascii_plain(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
+                                        int64_t n, uint8_t *fb_reason);
+BPE_LEXER int bpe_lex_qwen2_unicode(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
+                                    int64_t n, const bpe_encode_opts_t *opts, int check_added, uint8_t *fb_reason);
+#endif
+#if BPE_FAMILY_CASED
+BPE_LEXER int bpe_lex_o200k_ascii_plain(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
+                                        int64_t n, uint8_t *fb_reason);
+BPE_LEXER int bpe_lex_tekken_ascii_plain(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
+                                         int64_t n, uint8_t *fb_reason);
+BPE_LEXER int bpe_lex_o200k_unicode(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
+                                    int64_t n, const bpe_encode_opts_t *opts, int check_added, uint8_t *fb_reason);
+BPE_LEXER int bpe_lex_tekken_unicode(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
+                                     int64_t n, const bpe_encode_opts_t *opts, int check_added, uint8_t *fb_reason);
+#endif
+#endif
+
+#if BPE_UNIT_HOLDS(1)
 /* ---- Single-thread range encoder ---- */
 
 int32_t bpe_encode_range(
@@ -2080,7 +2133,9 @@ void bpe_worker_free(bpe_worker_t *w) {
     bpe_word_arena_free(w);
     free(w);
 }
+#endif
 
+#if BPE_UNIT_HOLDS(2)
 /* ---- Flat sorted-edge ASCII trie builder ---- */
 
 typedef struct {
@@ -2697,3 +2752,4 @@ void bpe_build_str_views(
         out_rows[r].len = ends[r] - starts[r];
     }
 }
+#endif

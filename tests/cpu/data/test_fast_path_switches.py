@@ -127,6 +127,15 @@ def test_lazy_tokenizer_off_loads_the_stock_tokenizer(tmp_path, monkeypatch):
         gc.unfreeze()
 
 
+def test_native_compile_units_off_compiles_the_encoder_as_one_unit(monkeypatch):
+    started = []
+    monkeypatch.setattr(byte_level_bpe, "start_c_library_compile", lambda *args: started.append(args))
+    byte_level_bpe.start_byte_level_bpe_compile("qwen2")
+    _off(monkeypatch, env.NATIVE_COMPILE_UNITS)
+    byte_level_bpe.start_byte_level_bpe_compile("qwen2")
+    assert [len(args[3]) for args in started] == [4, 0]
+
+
 def test_encoder_prebuild_off_starts_no_build_thread(monkeypatch):
     tokenizer = build_word_level_tokenizer(["a", "b"])
     assert byte_level_bpe.is_stock_fast_tokenizer(tokenizer)
