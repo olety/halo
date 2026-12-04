@@ -1,22 +1,15 @@
-/* byte_level_bpe.c — byte-level BPE with the Qwen2 pre-tokenizer over Unicode 16.0 character classes (C11).
+/* byte_level_bpe.c — byte-level BPE with a regex Split pre-tokenizer over Unicode 16.0 character classes (C11).
  *
- * Exactness arguments are documented inline at every invariant:
- *   - 128 KiB L1 inline cache: 64-bit packed key + explicit 4-bit length disambiguates trailing NULs;
- *     bit-width guards (20/20/18 bits for tok0/tok1/tok2) prevent silent ID truncation.
- *   - 4 MiB 16-byte VocabSlot table: explicit is_self bit verified against exact BPE merge so
- *     ignore_merges = false never returns a non-self vocabulary entry; duplicate byte sequences
- *     keep any is_self=1 entry (at most one exists because BPE is deterministic).
- *   - Exact BPE merge: reproduces tokenizers::models::bpe::Word::merge_all (rank, pos) min-heap
- *     and stale-entry check (e->merged != top.merged), plus last-rank-wins on duplicate merges.
- *   - Unicode 16.0 lexer: strict RFC 3629 UTF-8 decoder + 2-stage Unicode 16.0 table (~39.25 KiB)
- *     with bit-7 NFC_UNSAFE (including NFD[0] starter-composition closure). Any NFC_UNSAFE or
- *     invalid UTF-8 byte rewinds the row and falls back whole to Rust/Python.
- *   - Qwen2 regex DFA: exact ordered-choice match of
- *     (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
- *     including U+017F (long s) case fold in (?i:'s), matching Oniguruma 6.9.10.
- *   - Folded '<' added-token check: verified at load to hold only when all added tokens are plain
- *     ASCII starting with '<' (normalized=lstrip=rstrip=single_word=0); enforces LeftmostLongest
- *     and segment-boundary semantics at all 3 places '<' can be encountered (start, Alt 4, Alt 6).
+ * Reproduces tokenizers' encode (no special tokens added) for byte-level BPE tokenizers whose pre-tokenizer is one of
+ * three Split regexes (Qwen2's, o200k's, Tekken's) followed by a ByteLevel step without its own regex, with merges
+ * applied (ignore_merges = 0) or a whole-word vocabulary hit first (ignore_merges = 1):
+ *   1. a 128 KiB per-thread direct-mapped cache of words to their ids, probed first;
+ *   2. a shared table of vocabulary entries (16-byte slots);
+ *   3. tokenizers' Word::merge_all: a (rank, pos) min-heap with its stale-entry rule;
+ *   4. a lexer per regex over a two-stage class table, bit 7 marking code points NFC may change: a row holding one
+ *      (when the tokenizer normalizes with NFC) or invalid UTF-8 rewinds and goes whole to the caller's fallback;
+ *   5. plain ASCII added tokens matched in the lexer, leftmost-longest, through a flat sorted-edge trie;
+ *   6. an AVX2 ASCII/trigger pre-scan picked at run time, with a scalar twin giving the same bits.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -29,9 +22,6 @@
 #include <string.h>
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-/* Avoid #include <immintrin.h>, which adds ~300 ms of header-parse latency to cold gcc builds.
- * GCC/Clang vector_size(32) + __builtin_ia32_pmovmskb256 emit the exact same AVX2 instructions
- * (vmovdqu, vpor, vpcmpeqb, vpmovmskb) inside target("avx2") with <2 ms compile cost. */
 typedef char bpe_v32c __attribute__((vector_size(32)));
 #define BPE_HAVE_X86_AVX2_TARGET 1
 #else
@@ -43,13 +33,6 @@ typedef char bpe_v32c __attribute__((vector_size(32)));
 #define BPE_L1_KEY_MAX     8
 #define BPE_L1_TOK_MAX     3
 
-/* 64-bit payload bit layout:
- *   bits  0.. 3 (4 bits): key byte length (0 = empty slot; 1..8 valid)
- *   bits  4.. 5 (2 bits): ntok (1..3)
- *   bits  6..25 (20 bits): tok0 (0 .. 1,048,575)
- *   bits 26..45 (20 bits): tok1 (0 .. 1,048,575)
- *   bits 46..63 (18 bits): tok2 (0 .. 262,143)
- */
 #define BPE_L1_LEN_MASK    0x0FULL
 #define BPE_L1_NTOK_SHIFT  4
 #define BPE_L1_NTOK_MASK   0x03ULL
@@ -67,21 +50,21 @@ typedef struct {
 _Static_assert(sizeof(bpe_l1_slot_t) == 16, "bpe_l1_slot_t must be 16 bytes");
 _Static_assert(sizeof(bpe_l1_slot_t) * BPE_L1_CACHE_SLOTS == 131072, "L1 cache must be 128 KiB");
 
-/* ---- Shared 4 MiB 16-byte VocabSlot table with is_self bit ---- */
+/* ---- Shared compact 16-byte VocabSlot table with is_self bit ---- */
 #define BPE_VOCAB_LEN_MASK      0xFFFFu
 #define BPE_VOCAB_META_IS_SELF  (1u << 16)
 #define BPE_VOCAB_MAX_KEY_LEN   65535
 
 typedef struct {
     union {
-        uint64_t inline_bytes; /* when len <= 8: zero-padded key bytes (zero arena chase, zero memcmp) */
+        uint64_t inline_bytes;
         struct {
-            uint32_t arena_off; /* when len > 8: byte offset into m->vocab_arena */
-            uint32_t hash32;    /* upper 32 bits of 64-bit hash to reject misses without touching arena */
+            uint32_t arena_off;
+            uint32_t hash32;
         } ext;
     } u;
-    uint32_t id;   /* vocab token ID */
-    uint32_t meta; /* bits 0..15: key byte len (0 = empty); bit 16: is_self (BPE(key) == [id]) */
+    uint32_t id;
+    uint32_t meta; /* bits 0..15: len (0=empty); bit 16: IS_SELF (or unconditional when ignore_merges=1) */
 } bpe_vocab_slot_t;
 
 _Static_assert(sizeof(bpe_vocab_slot_t) == 16, "bpe_vocab_slot_t must be 16 bytes");
@@ -102,7 +85,7 @@ typedef struct {
     int32_t id;
     int32_t prev;
     int32_t next;
-    int32_t len; /* 0 = removed after merge */
+    int32_t len;
 } bpe_symbol_t;
 
 typedef struct {
@@ -111,7 +94,7 @@ typedef struct {
     int32_t merged;
 } bpe_queued_merge_t;
 
-/* ---- Added-token descriptor ---- */
+/* ---- Added-token descriptor & compact flat sorted-edge ASCII trie ---- */
 typedef struct {
     int32_t offset;
     int32_t len;
@@ -119,15 +102,31 @@ typedef struct {
     uint8_t flags;
 } bpe_added_entry_t;
 
-/* ---- Model (immutable after creation + build_vocab; shared read-only across threads) ---- */
+typedef struct {
+    int32_t  match_id;    /* >= 0 if this node ends an added token, else -1 */
+    uint32_t edge_start;  /* index into m->trie_edges */
+    uint16_t edge_count;  /* number of outgoing edges (sorted by ch) */
+    uint8_t  match_flags;
+    uint8_t  pad;
+} bpe_trie_node_t;
+
+typedef struct {
+    uint8_t  ch;
+    uint8_t  pad[3];
+    uint32_t next_node;
+} bpe_trie_edge_t;
+
+/* ---- Immutable shared model ---- */
 struct bpe_model {
     uint8_t            ascii_class[128];
-    uint8_t            nfc_mask; /* BPE_FLAG_NFC_UNSAFE when has_nfc != 0, else 0 */
+    uint8_t            nfc_mask;
+    int32_t            pattern;
+    int32_t            ignore_merges;
     int32_t            use_avx2;
     int32_t            added_mode;
 
-    uint8_t           *u16_stage1; /* BPE_U16_STAGE1_SIZE bytes */
-    uint8_t           *u16_stage2; /* u16_n_blocks * 256 bytes */
+    uint8_t           *u16_stage1;
+    uint8_t           *u16_stage2;
     uint32_t           u16_n_blocks;
 
     int32_t            byte_ids[256];
@@ -142,26 +141,26 @@ struct bpe_model {
 
     /* Added-token state. */
     uint8_t           *added_bytes;
-    bpe_added_entry_t *added_entries;       /* all added tokens, sorted by descending len */
+    bpe_added_entry_t *added_entries;
     int32_t            n_added;
     int32_t            added_has_normalized;
 
-    /* Fast path for BPE_ADDED_MODE_LT_INLINE (all added tokens are plain ASCII starting with '<'). */
-    uint8_t            added_second[256];   /* 1 iff some added token has len >= 2 and content[1] == b */
-    uint16_t           added_bkt_start[256];
-    uint16_t           added_bkt_count[256];
-    bpe_added_entry_t *added_by_second;     /* grouped by content[1], descending len within each bucket */
-    int32_t            added_len1_id;       /* >= 0 if literal "<" is an added token, else -1 */
-    uint8_t            added_len1_flags;
+    /* Compact flat sorted-edge trie for BPE_ADDED_MODE_OTHER_INLINE (O(match_len), LeftmostLongest). */
+    bpe_trie_node_t   *trie_nodes;
+    bpe_trie_edge_t   *trie_edges;
+    uint32_t           trie_n_nodes;
+    uint32_t           trie_n_edges;
 
-    /* Fallback detection tables for BPE_ADDED_MODE_FALLBACK. */
+    /* Trigger bytes for pre-scan & fallback detection. */
     uint8_t            added_first[256];
-    int32_t            added_single_first;  /* >= 0 if all added tokens share one first byte, else -1 */
+    uint8_t            added_trig[2];
+    int32_t            added_n_triggers;
+    int32_t            added_single_first; /* >= 0 iff distinct_first == 1, else -1 */
 };
 
-/* ---- Per-thread worker scratch (64-byte cache-line aligned to eliminate false sharing) ---- */
+/* ---- Per-thread worker scratch (64-byte aligned) ---- */
 struct bpe_worker {
-    bpe_l1_slot_t       cache[BPE_L1_CACHE_SLOTS]; /* 128 KiB direct-mapped L1 inline cache */
+    bpe_l1_slot_t       cache[BPE_L1_CACHE_SLOTS]; /* 128 KiB L1 inline cache */
     bpe_symbol_t       *symbols;
     int64_t             symbols_cap;
     bpe_queued_merge_t *queue;
@@ -171,16 +170,15 @@ struct bpe_worker {
 /* ---- Direct output sink for a single row ---- */
 typedef struct {
     int32_t *ids;
-    int64_t  ids_cap;   /* <= INT32_MAX */
+    int64_t  ids_cap;
     int64_t  row_start;
     int64_t  write_pos;
     int64_t  uncut_len;
     int64_t  cap;
     int32_t  has_cap;
-    int32_t  err;       /* BPE_OK, BPE_ERR_OVERFLOW, or BPE_ERR_NOMEM */
+    int32_t  err;
 } bpe_row_sink_t;
 
-/* Little-endian byte masks for zero-padding 1..8-byte keys. */
 static const uint64_t BPE_LEN_MASK[9] = {
     0x0000000000000000ULL,
     0x00000000000000FFULL,
@@ -203,13 +201,10 @@ static inline uint64_t bpe_mix64(uint64_t x) {
     return x ^ (x >> 31);
 }
 
-/* Hash for 1..8-byte zero-padded keys: mixes byte length so keys differing only in trailing NULs
- * distribute independently. Used identically by L1 cache and VocabSlot (len <= 8). */
 static inline uint64_t bpe_hash_u64(uint64_t key, uint32_t len) {
     return bpe_mix64(key ^ ((uint64_t)len * 0x9e3779b97f4a7c15ULL));
 }
 
-/* Hash for keys with len > 8 bytes (VocabSlot extended probe only). */
 static inline uint64_t bpe_hash_bytes_long(const uint8_t *p, int64_t n) {
     uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t)n;
     int64_t i = 0;
@@ -227,7 +222,6 @@ static inline uint64_t bpe_hash_bytes_long(const uint8_t *p, int64_t n) {
     return bpe_mix64(h);
 }
 
-/* Safe little-endian load of n in [1..8] bytes without reading past buf_end. */
 static inline uint64_t bpe_load_key8(const uint8_t *p, int64_t n, const uint8_t *buf_end) {
     uint64_t v = 0;
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
@@ -244,12 +238,28 @@ static inline uint64_t bpe_load_key8(const uint8_t *p, int64_t n, const uint8_t 
 #endif
 }
 
-/* ---- Runtime-checked AVX2 ASCII + '<' pre-scan with bit-identical SWAR scalar twin ---- */
+/* ---- Runtime-dispatched AVX2 ASCII + 0/1/2-trigger pre-scan with SWAR scalar twin ---- */
 
-uint32_t bpe_scan_ascii_lt_scalar(const uint8_t *p, int64_t n) {
+static uint32_t bpe_scan_ascii_0_scalar(const uint8_t *p, int64_t n) {
     uint64_t high_or = 0;
-    uint64_t lt_or   = 0;
-    const uint64_t lt_pat = 0x3C3C3C3C3C3C3C3CULL; /* '<' == 0x3C */
+    const uint64_t hi_bit = 0x8080808080808080ULL;
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t v;
+        memcpy(&v, p + i, 8);
+        high_or |= v;
+    }
+    uint32_t flags = ((high_or & hi_bit) != 0) ? BPE_SCAN_NON_ASCII : 0u;
+    for (; i < n; i++) {
+        if (p[i] >= 0x80u) flags |= BPE_SCAN_NON_ASCII;
+    }
+    return flags;
+}
+
+static uint32_t bpe_scan_ascii_1_scalar(const uint8_t *p, int64_t n, uint8_t t0) {
+    uint64_t high_or = 0;
+    uint64_t trig_or = 0;
+    const uint64_t pat0   = 0x0101010101010101ULL * (uint64_t)t0;
     const uint64_t lo_one = 0x0101010101010101ULL;
     const uint64_t hi_bit = 0x8080808080808080ULL;
     int64_t i = 0;
@@ -257,56 +267,160 @@ uint32_t bpe_scan_ascii_lt_scalar(const uint8_t *p, int64_t n) {
         uint64_t v;
         memcpy(&v, p + i, 8);
         high_or |= v;
-        /* Mycroft zero-byte detection: nonzero iff at least one byte of (v ^ lt_pat) is 0x00. */
-        uint64_t x = v ^ lt_pat;
-        lt_or |= (x - lo_one) & ~x & hi_bit;
+        uint64_t x = v ^ pat0;
+        trig_or |= (x - lo_one) & ~x & hi_bit;
     }
     uint32_t flags = 0;
     if ((high_or & hi_bit) != 0) flags |= BPE_SCAN_NON_ASCII;
-    if (lt_or != 0)              flags |= BPE_SCAN_HAS_LT;
+    if (trig_or != 0)            flags |= BPE_SCAN_HAS_TRIGGER;
     for (; i < n; i++) {
         uint8_t b = p[i];
         if (b >= 0x80u) flags |= BPE_SCAN_NON_ASCII;
-        if (b == '<')   flags |= BPE_SCAN_HAS_LT;
+        if (b == t0)    flags |= BPE_SCAN_HAS_TRIGGER;
     }
     return flags;
 }
 
+static uint32_t bpe_scan_ascii_2_scalar(const uint8_t *p, int64_t n, uint8_t t0, uint8_t t1) {
+    uint64_t high_or = 0;
+    uint64_t trig_or = 0;
+    const uint64_t pat0   = 0x0101010101010101ULL * (uint64_t)t0;
+    const uint64_t pat1   = 0x0101010101010101ULL * (uint64_t)t1;
+    const uint64_t lo_one = 0x0101010101010101ULL;
+    const uint64_t hi_bit = 0x8080808080808080ULL;
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t v;
+        memcpy(&v, p + i, 8);
+        high_or |= v;
+        uint64_t x0 = v ^ pat0;
+        uint64_t x1 = v ^ pat1;
+        trig_or |= ((x0 - lo_one) & ~x0 & hi_bit) | ((x1 - lo_one) & ~x1 & hi_bit);
+    }
+    uint32_t flags = 0;
+    if ((high_or & hi_bit) != 0) flags |= BPE_SCAN_NON_ASCII;
+    if (trig_or != 0)            flags |= BPE_SCAN_HAS_TRIGGER;
+    for (; i < n; i++) {
+        uint8_t b = p[i];
+        if (b >= 0x80u)        flags |= BPE_SCAN_NON_ASCII;
+        if (b == t0 || b == t1) flags |= BPE_SCAN_HAS_TRIGGER;
+    }
+    return flags;
+}
+
+uint32_t bpe_scan_ascii_lt_scalar(const uint8_t *p, int64_t n) {
+    return bpe_scan_ascii_1_scalar(p, n, (uint8_t)'<');
+}
+
 #if BPE_HAVE_X86_AVX2_TARGET
 __attribute__((target("avx2")))
-static uint32_t bpe_scan_ascii_lt_avx2(const uint8_t *p, int64_t n) {
+static uint32_t bpe_scan_ascii_0_avx2(const uint8_t *p, int64_t n) {
     bpe_v32c high_or = {0};
-    bpe_v32c lt_or   = {0};
-    const bpe_v32c v_lt = {
-        '<','<','<','<','<','<','<','<','<','<','<','<','<','<','<','<',
-        '<','<','<','<','<','<','<','<','<','<','<','<','<','<','<','<'
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        bpe_v32c v;
+        memcpy(&v, p + i, 32);
+        high_or |= v;
+    }
+    uint32_t flags = (__builtin_ia32_pmovmskb256(high_or) != 0) ? BPE_SCAN_NON_ASCII : 0u;
+    for (; i < n; i++) {
+        if (p[i] >= 0x80u) flags |= BPE_SCAN_NON_ASCII;
+    }
+    return flags;
+}
+
+__attribute__((target("avx2")))
+static uint32_t bpe_scan_ascii_1_avx2(const uint8_t *p, int64_t n, uint8_t t0) {
+    bpe_v32c high_or = {0};
+    bpe_v32c trig_or = {0};
+    char c0 = (char)t0;
+    const bpe_v32c v0 = {
+        c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,
+        c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0
     };
     int64_t i = 0;
     for (; i + 32 <= n; i += 32) {
         bpe_v32c v;
         memcpy(&v, p + i, 32);
         high_or |= v;
-        lt_or   |= (bpe_v32c)(v == v_lt);
+        trig_or |= (bpe_v32c)(v == v0);
     }
     uint32_t flags = 0;
     if (__builtin_ia32_pmovmskb256(high_or) != 0) flags |= BPE_SCAN_NON_ASCII;
-    if (__builtin_ia32_pmovmskb256(lt_or)   != 0) flags |= BPE_SCAN_HAS_LT;
+    if (__builtin_ia32_pmovmskb256(trig_or) != 0) flags |= BPE_SCAN_HAS_TRIGGER;
     for (; i < n; i++) {
         uint8_t b = p[i];
         if (b >= 0x80u) flags |= BPE_SCAN_NON_ASCII;
-        if (b == '<')   flags |= BPE_SCAN_HAS_LT;
+        if (b == t0)    flags |= BPE_SCAN_HAS_TRIGGER;
+    }
+    return flags;
+}
+
+__attribute__((target("avx2")))
+static uint32_t bpe_scan_ascii_2_avx2(const uint8_t *p, int64_t n, uint8_t t0, uint8_t t1) {
+    bpe_v32c high_or = {0};
+    bpe_v32c trig_or = {0};
+    char c0 = (char)t0;
+    char c1 = (char)t1;
+    const bpe_v32c v0 = {
+        c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,
+        c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0,c0
+    };
+    const bpe_v32c v1 = {
+        c1,c1,c1,c1,c1,c1,c1,c1,c1,c1,c1,c1,c1,c1,c1,c1,
+        c1,c1,c1,c1,c1,c1,c1,c1,c1,c1,c1,c1,c1,c1,c1,c1
+    };
+    int64_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        bpe_v32c v;
+        memcpy(&v, p + i, 32);
+        high_or |= v;
+        trig_or |= (bpe_v32c)(v == v0) | (bpe_v32c)(v == v1);
+    }
+    uint32_t flags = 0;
+    if (__builtin_ia32_pmovmskb256(high_or) != 0) flags |= BPE_SCAN_NON_ASCII;
+    if (__builtin_ia32_pmovmskb256(trig_or) != 0) flags |= BPE_SCAN_HAS_TRIGGER;
+    for (; i < n; i++) {
+        uint8_t b = p[i];
+        if (b >= 0x80u)         flags |= BPE_SCAN_NON_ASCII;
+        if (b == t0 || b == t1) flags |= BPE_SCAN_HAS_TRIGGER;
     }
     return flags;
 }
 #endif
 
+uint32_t bpe_scan_ascii_triggers_scalar(const bpe_model_t *m, const uint8_t *p, int64_t n) {
+    if (!m || m->added_mode != BPE_ADDED_MODE_OTHER_INLINE || m->added_n_triggers == 0) {
+        return bpe_scan_ascii_0_scalar(p, n);
+    }
+    if (m->added_n_triggers == 1) return bpe_scan_ascii_1_scalar(p, n, m->added_trig[0]);
+    if (m->added_n_triggers == 2) return bpe_scan_ascii_2_scalar(p, n, m->added_trig[0], m->added_trig[1]);
+    uint32_t flags = 0;
+    for (int64_t i = 0; i < n; i++) {
+        uint8_t b = p[i];
+        if (b >= 0x80u)         flags |= BPE_SCAN_NON_ASCII;
+        if (m->added_first[b])  flags |= BPE_SCAN_HAS_TRIGGER;
+    }
+    return flags;
+}
+
 uint32_t bpe_scan_ascii_lt_dispatch(const bpe_model_t *m, const uint8_t *p, int64_t n) {
+    if (!m || m->added_mode != BPE_ADDED_MODE_OTHER_INLINE) {
+        /* When called directly on a model with 0 added tokens in the Qwen2-only tests, keep '<' check only via
+         * explicit bpe_scan_ascii_lt_scalar; inside encode_range, added_mode==NONE needs 0 triggers. */
 #if BPE_HAVE_X86_AVX2_TARGET
-    if (m && m->use_avx2 && n >= 32) return bpe_scan_ascii_lt_avx2(p, n);
-#else
-    (void)m;
+        if (m && m->use_avx2 && n >= 32) return bpe_scan_ascii_0_avx2(p, n);
 #endif
-    return bpe_scan_ascii_lt_scalar(p, n);
+        return bpe_scan_ascii_0_scalar(p, n);
+    }
+#if BPE_HAVE_X86_AVX2_TARGET
+    if (m->use_avx2 && n >= 32) {
+        if (m->added_n_triggers == 1) return bpe_scan_ascii_1_avx2(p, n, m->added_trig[0]);
+        if (m->added_n_triggers == 2) return bpe_scan_ascii_2_avx2(p, n, m->added_trig[0], m->added_trig[1]);
+        if (m->added_n_triggers == 0) return bpe_scan_ascii_0_avx2(p, n);
+    }
+#endif
+    return bpe_scan_ascii_triggers_scalar(m, p, n);
 }
 
 /* ---- Direct output sink helpers ---- */
@@ -346,8 +460,6 @@ static inline int bpe_sink_push_small(bpe_row_sink_t *s, const int32_t *toks, in
 /* ---- L1 inline multi-token cache pack helpers ---- */
 
 static inline int bpe_l1_can_pack(int32_t ntok, const int32_t *toks) {
-    /* Exactness guard: refuse caching if any token ID exceeds its inline bitfield width
-     * (tok0: 20b, tok1: 20b, tok2: 18b) or is negative, preventing silent truncation. */
     if (ntok < 1 || ntok > BPE_L1_TOK_MAX) return 0;
     if ((uint32_t)toks[0] > BPE_L1_TOK20_MASK) return 0;
     if (ntok >= 2 && (uint32_t)toks[1] > BPE_L1_TOK20_MASK) return 0;
@@ -425,7 +537,6 @@ static int bpe_worker_ensure_merge_scratch(bpe_worker_t *w, int64_t n) {
         w->symbols = s;
         w->symbols_cap = cap;
     }
-    /* Upper bound on heap insertions: (n - 1) initial pairs + at most 2 per merge * (n - 1) merges = 3n - 3. */
     int64_t q_need = 3 * n;
     if (q_need > w->queue_cap) {
         int64_t cap = w->queue_cap ? w->queue_cap : 1024;
@@ -438,9 +549,6 @@ static int bpe_worker_ensure_merge_scratch(bpe_worker_t *w, int64_t n) {
     return BPE_OK;
 }
 
-/* Exact Word::merge_all into caller sink; also captures up to BPE_L1_TOK_MAX output ids into
- * cap_toks[0..*cap_ntok-1] (setting *cap_ntok = BPE_L1_TOK_MAX + 1 if more than 3 tokens).
- * Returns 0 on success, -1 on sink/nomem error (sets sink->err). */
 static int bpe_merge_word_core(
     const bpe_model_t *m,
     bpe_worker_t      *w,
@@ -450,7 +558,6 @@ static int bpe_merge_word_core(
     int32_t            cap_toks[BPE_L1_TOK_MAX],
     int32_t           *cap_ntok
 ) {
-    /* Exact fast path for n == 2: at most one pair (b0, b1). */
     if (n == 2) {
         int32_t a = m->byte_ids[p[0]];
         int32_t b = m->byte_ids[p[1]];
@@ -466,9 +573,6 @@ static int bpe_merge_word_core(
         return bpe_sink_push_small(sink, cap_toks, 2);
     }
 
-    /* Exact fast path for n == 3: provably identical to Word::merge_all even under duplicate
-     * merged IDs (pos 0 wins rank ties over pos 1; stale pair at pos 0 either has same merged id
-     * as the newly formed (s0, m12) or is discarded by the stale-entry check). */
     if (n == 3) {
         int32_t a = m->byte_ids[p[0]];
         int32_t b = m->byte_ids[p[1]];
@@ -537,7 +641,6 @@ static int bpe_merge_word_core(
         bpe_symbol_t *cur = &s[top.pos];
         if (cur->len == 0 || cur->next == -1) continue;
         bpe_symbol_t *right = &s[cur->next];
-        /* Exact tokenizers Word::merge_all stale-entry rule (word.rs:200-206). */
         const bpe_merge_entry_t *e = bpe_find_merge(m, cur->id, right->id);
         if (!e || e->merged != top.merged) continue;
 
@@ -561,21 +664,14 @@ static int bpe_merge_word_core(
     return 0;
 }
 
-/* Self-token verification helper for bpe_model_build_vocab: returns 1 iff BPE(p[0..n)) == [want_id],
- * 0 if not, or BPE_ERR_NOMEM on OOM. */
 static int bpe_is_self_token(
     const bpe_model_t *m, bpe_worker_t *w, const uint8_t *p, int64_t n, int32_t want_id
 ) {
     int32_t out_buf[2];
     bpe_row_sink_t sink = {
-        .ids = out_buf,
-        .ids_cap = 2,
-        .row_start = 0,
-        .write_pos = 0,
-        .uncut_len = 0,
-        .cap = 2,
-        .has_cap = 1,
-        .err = BPE_OK,
+        .ids = out_buf, .ids_cap = 2,
+        .row_start = 0, .write_pos = 0, .uncut_len = 0,
+        .cap = 2, .has_cap = 1, .err = BPE_OK,
     };
     int32_t cap_toks[BPE_L1_TOK_MAX];
     int32_t cap_ntok = 0;
@@ -584,7 +680,7 @@ static int bpe_is_self_token(
     return (sink.uncut_len == 1 && out_buf[0] == want_id) ? 1 : 0;
 }
 
-/* ---- 3-tier emit_word hot path: 128 KiB L1 inline cache -> 4 MiB VocabSlot -> exact BPE ---- */
+/* ---- 3-tier emit_word hot path: 128 KiB L1 cache -> VocabSlot (is_self / ignore_merges) -> BPE ---- */
 
 static inline int bpe_emit_word(
     const bpe_model_t *m,
@@ -602,7 +698,6 @@ static inline int bpe_emit_word(
         uint64_t key = bpe_load_key8(p, n, row_end);
         uint64_t h   = bpe_hash_u64(key, (uint32_t)n);
 
-        /* Tier 1: 128 KiB per-thread direct-mapped 16-byte inline multi-token cache (1 load, 0 memcmp). */
         bpe_l1_slot_t *l1 = &w->cache[h & BPE_L1_CACHE_MASK];
         uint64_t payload = l1->payload;
         if (__builtin_expect(l1->packed_key == key && (payload & BPE_L1_LEN_MASK) == (uint64_t)n, 1)) {
@@ -614,7 +709,6 @@ static inline int bpe_emit_word(
             return bpe_sink_push_small(sink, toks, ntok);
         }
 
-        /* Tier 2: shared 4 MiB 16-byte VocabSlot table with is_self bit (reuses hash h, 0 memcmp). */
         if (__builtin_expect(m->vocab != NULL, 1)) {
             uint64_t vmask = m->vocab_mask;
             const bpe_vocab_slot_t *vtbl = m->vocab;
@@ -630,13 +724,11 @@ static inline int bpe_emit_word(
                         }
                         return bpe_sink_push1(sink, id);
                     }
-                    /* Key exists in vocab with is_self == 0: cannot be a self-token, stop probing. */
                     break;
                 }
             }
         }
 
-        /* Tier 3: exact BPE merge + populate 128 KiB L1 inline cache when 1..3 tokens fit. */
         int32_t cap_toks[BPE_L1_TOK_MAX];
         int32_t cap_ntok = 0;
         if (bpe_merge_word_core(m, w, sink, p, n, cap_toks, &cap_ntok) != 0) return -1;
@@ -647,7 +739,6 @@ static inline int bpe_emit_word(
         return 0;
     }
 
-    /* Long word (n > 8): skip 128 KiB L1 cache; probe 4 MiB VocabSlot via hash32 + vocab_arena. */
     if (n <= BPE_VOCAB_MAX_KEY_LEN && m->vocab != NULL) {
         uint64_t h = bpe_hash_bytes_long(p, n);
         uint32_t h32 = (uint32_t)(h >> 32);
@@ -671,7 +762,7 @@ static inline int bpe_emit_word(
     return bpe_merge_word_core(m, w, sink, p, n, cap_toks, &cap_ntok);
 }
 
-/* ---- Strict RFC 3629 UTF-8 decoder + 2-stage Unicode 16.0 lookup ---- */
+/* ---- Strict RFC 3629 UTF-8 decoder + 2-stage Unicode lookup ---- */
 
 static inline uint8_t bpe_decode_utf8_cls(
     const bpe_model_t *m, const uint8_t *t, int64_t pos, int64_t n,
@@ -699,7 +790,6 @@ static inline uint8_t bpe_decode_utf8_cls(
         if (__builtin_expect((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u, 0)) {
             return BPE_FB_INVALID_UTF8;
         }
-        /* Reject overlong (< U+0800) and UTF-16 surrogates (U+D800..U+DFFF). */
         if (__builtin_expect((b0 == 0xE0u && b1 < 0xA0u) || (b0 == 0xEDu && b1 >= 0xA0u), 0)) {
             return BPE_FB_INVALID_UTF8;
         }
@@ -713,7 +803,6 @@ static inline uint8_t bpe_decode_utf8_cls(
         if (__builtin_expect((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u, 0)) {
             return BPE_FB_INVALID_UTF8;
         }
-        /* Reject overlong (< U+10000) and code points > U+10FFFF. */
         if (__builtin_expect((b0 == 0xF0u && b1 < 0x90u) || (b0 == 0xF4u && b1 >= 0x90u), 0)) {
             return BPE_FB_INVALID_UTF8;
         }
@@ -721,11 +810,9 @@ static inline uint8_t bpe_decode_utf8_cls(
              ((uint32_t)(b2 & 0x3Fu) << 6)  | (uint32_t)(b3 & 0x3Fu);
         len = 4;
     } else {
-        /* Reject 0x80..0xC1 (stray continuation / overlong 2-byte) and 0xF5..0xFF. */
         return BPE_FB_INVALID_UTF8;
     }
 
-    /* cp is guaranteed in [0x0080, 0xD7FF] U [0xE000, 0x10FFFF]; (cp >> 8) < 4352. */
     uint8_t entry = m->u16_stage2[((uint32_t)m->u16_stage1[cp >> BPE_U16_BLOCK_SHIFT] << BPE_U16_BLOCK_SHIFT) |
                                   (cp & (BPE_U16_BLOCK_SIZE - 1u))];
     if (__builtin_expect((entry & m->nfc_mask) != 0, 0)) return BPE_FB_NFC_UNSAFE;
@@ -734,35 +821,49 @@ static inline uint8_t bpe_decode_utf8_cls(
     return BPE_FB_NONE;
 }
 
-/* ---- Added-token matching helpers ---- */
+/* ---- Added-token matching helpers (O(match_len) flat sorted-edge trie, exact LeftmostLongest) ---- */
 
-/* Match longest added token at p (where p[0] == '<') under BPE_ADDED_MODE_LT_INLINE.
- * Each second-byte bucket is sorted by descending length, so the first match is LeftmostLongest.
- * Returns matched byte length (> 0) or 0 if no added token matches. */
-static inline int64_t bpe_match_added_lt(
+static inline int64_t bpe_match_added_inline(
     const bpe_model_t *m, const uint8_t *p, int64_t rem, int32_t *out_id
 ) {
-    if (rem >= 2 && m->added_second[p[1]]) {
-        uint16_t start = m->added_bkt_start[p[1]];
-        uint16_t count = m->added_bkt_count[p[1]];
-        const bpe_added_entry_t *e = m->added_by_second + start;
-        const uint8_t *ab = m->added_bytes;
-        for (uint16_t k = 0; k < count; k++) {
-            int32_t alen = e[k].len;
-            if (alen <= rem && memcmp(p + 2, ab + e[k].offset + 2, (size_t)(alen - 2)) == 0) {
-                *out_id = e[k].id;
-                return (int64_t)alen;
+    uint32_t node = 0;
+    int64_t best_len = 0;
+    int32_t best_id = -1;
+    const bpe_trie_node_t *nodes = m->trie_nodes;
+    const bpe_trie_edge_t *edges = m->trie_edges;
+
+    for (int64_t k = 0; k < rem; k++) {
+        uint8_t ch = p[k];
+        const bpe_trie_node_t *nd = &nodes[node];
+        uint32_t cnt = nd->edge_count;
+        if (cnt == 0) break;
+        const bpe_trie_edge_t *e = edges + nd->edge_start;
+        uint32_t next = UINT32_MAX;
+        if (cnt <= 8u) {
+            for (uint32_t idx = 0; idx < cnt; idx++) {
+                if (e[idx].ch == ch) { next = e[idx].next_node; break; }
+                if (e[idx].ch > ch) break;
+            }
+        } else {
+            uint32_t lo = 0, hi = cnt;
+            while (lo < hi) {
+                uint32_t mid = (lo + hi) >> 1;
+                if (e[mid].ch < ch) lo = mid + 1u;
+                else if (e[mid].ch > ch) hi = mid;
+                else { next = e[mid].next_node; break; }
             }
         }
+        if (next == UINT32_MAX) break;
+        node = next;
+        if (nodes[node].match_id >= 0) {
+            best_id = nodes[node].match_id;
+            best_len = k + 1;
+        }
     }
-    if (__builtin_expect(m->added_len1_id >= 0, 0)) {
-        *out_id = m->added_len1_id;
-        return 1;
-    }
-    return 0;
+    if (best_len > 0) *out_id = best_id;
+    return best_len;
 }
 
-/* General fallback scanner when tokenizer breaks the '<'/plain-ASCII added-token assumption. */
 static int bpe_holds_fallback_added(const bpe_model_t *m, const uint8_t *t, int64_t n) {
     if (m->added_has_normalized) return 1;
     if (m->n_added == 0) return 0;
@@ -786,12 +887,42 @@ static int bpe_holds_fallback_added(const bpe_model_t *m, const uint8_t *t, int6
     return 0;
 }
 
-/* ---- Qwen2 pre-tokenizer lexers ---- */
+/* ---- Contraction helpers: (?i:'s|'t|'re|'ve|'m|'ll|'d) including Unicode U+017F ('ſ' -> 's') ---- */
 
-/* Fast pure-ASCII path (no byte >= 0x80 and no '<' anywhere in row):
- * Zero UTF-8 decoding, zero Unicode table lookups, zero NFC_UNSAFE checks, zero added-token checks.
- * Returns 0 on success, 1 on fallback (word too long), -1 on sink/nomem error. */
-static int bpe_lex_ascii_plain(
+static inline int64_t bpe_match_contraction_ascii(const uint8_t *t, int64_t pos, int64_t n) {
+    if (pos + 1 >= n || t[pos] != '\'') return 0;
+    uint8_t d1 = t[pos + 1] | 0x20u;
+    if (d1 == 's' || d1 == 't' || d1 == 'm' || d1 == 'd') return 2;
+    if (pos + 2 < n) {
+        uint8_t d2 = t[pos + 2] | 0x20u;
+        if ((d1 == 'r' && d2 == 'e') || (d1 == 'v' && d2 == 'e') || (d1 == 'l' && d2 == 'l')) return 3;
+    }
+    return 0;
+}
+
+static inline int64_t bpe_match_contraction_uni(const uint8_t *t, int64_t pos, int64_t n) {
+    if (pos + 1 >= n || t[pos] != '\'') return 0;
+    uint8_t b1 = t[pos + 1];
+    if (b1 < 0x80u) {
+        uint8_t d1 = b1 | 0x20u;
+        if (d1 == 's' || d1 == 't' || d1 == 'm' || d1 == 'd') return 2;
+        if (pos + 2 < n && t[pos + 2] < 0x80u) {
+            uint8_t d2 = t[pos + 2] | 0x20u;
+            if ((d1 == 'r' && d2 == 'e') || (d1 == 'v' && d2 == 'e') || (d1 == 'l' && d2 == 'l')) return 3;
+        }
+        return 0;
+    }
+    /* U+017F (LATIN SMALL LETTER LONG S, UTF-8 0xC5 0xBF): sole non-ASCII code point in Unicode 16.0
+     * that case-folds to any contraction suffix in Oniguruma 6.9.10; NFC-safe. */
+    if (pos + 2 < n && b1 == 0xC5u && t[pos + 2] == 0xBFu) return 3;
+    return 0;
+}
+
+/* ============================================================================================
+ * PATTERN 0: QWEN2 LEXERS (pure-ASCII fast path + full Unicode 16.0 + inline added-token trie)
+ * ============================================================================================ */
+
+static int bpe_lex_qwen2_ascii_plain(
     const bpe_model_t *m,
     bpe_worker_t      *w,
     bpe_row_sink_t    *sink,
@@ -807,42 +938,27 @@ static int bpe_lex_ascii_plain(
         uint8_t k = ac[c];
         int64_t j;
 
-        /* Alt 1: (?i:'s|'t|'re|'ve|'m|'ll|'d) — ASCII only (U+017F absent in pure-ASCII row). */
-        if (c == '\'' && i + 1 < n) {
-            uint8_t d1 = t[i + 1] | 0x20u;
-            if (d1 == 's' || d1 == 't' || d1 == 'm' || d1 == 'd') {
-                j = i + 2;
+        if (c == '\'') {
+            int64_t clen = bpe_match_contraction_ascii(t, i, n);
+            if (clen > 0) {
+                j = i + clen;
                 goto emit;
-            }
-            if (i + 2 < n) {
-                uint8_t d2 = t[i + 2] | 0x20u;
-                if ((d1 == 'r' && d2 == 'e') || (d1 == 'v' && d2 == 'e') || (d1 == 'l' && d2 == 'l')) {
-                    j = i + 3;
-                    goto emit;
-                }
             }
         }
 
-        /* Alt 2: [^\r\n\p{L}\p{N}]?\p{L}+ */
         if (k == BPE_CLS_LETTER) {
             j = i + 1;
             while (j < n && ac[t[j]] == BPE_CLS_LETTER) j++;
         } else if ((k == BPE_CLS_SPACE || k == BPE_CLS_OTHER) && i + 1 < n && ac[t[i + 1]] == BPE_CLS_LETTER) {
             j = i + 2;
             while (j < n && ac[t[j]] == BPE_CLS_LETTER) j++;
-        }
-        /* Alt 3: \p{N} */
-        else if (k == BPE_CLS_NUMBER) {
+        } else if (k == BPE_CLS_NUMBER) {
             j = i + 1;
-        }
-        /* Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n]* */
-        else if (k == BPE_CLS_OTHER || (c == ' ' && i + 1 < n && ac[t[i + 1]] == BPE_CLS_OTHER)) {
+        } else if (k == BPE_CLS_OTHER || (c == ' ' && i + 1 < n && ac[t[i + 1]] == BPE_CLS_OTHER)) {
             j = (k == BPE_CLS_OTHER) ? i + 1 : i + 2;
             while (j < n && ac[t[j]] == BPE_CLS_OTHER) j++;
             while (j < n && ac[t[j]] == BPE_CLS_NEWLINE) j++;
-        }
-        /* Alt 5, 6, 7: \s*[\r\n]+ | \s+(?!\S) | \s+ */
-        else {
+        } else {
             int64_t last_nl_end = -1;
             j = i;
             while (j < n) {
@@ -874,28 +990,14 @@ static int bpe_lex_ascii_plain(
     return 0;
 }
 
-/* Full Unicode 16.0 Qwen2 lexer + folded '<' added-token matcher + strict RFC 3629 UTF-8 +
- * whole-row NFC_UNSAFE check.
- *
- * Exactness of folded '<' added tokens (when check_lt != 0):
- *   Because AddedVocabulary splits BEFORE the pre-tokenizer regex, any matching added token at
- *   byte offset p acts as a hard segment boundary ending the text before p. In the Qwen2 regex,
- *   '<' (CLS_OTHER) can only be reached without being at token start `i` in three places:
- *     - Immediately after a single CLS_SPACE or CLS_OTHER char (Place 2a: " <|im_end|>", "!<|im_end|>")
- *     - Inside Alt 4's CLS_OTHER+ run (Place 2b: "!!<|im_end|>", " <<|im_end|>")
- *     - Immediately after Alt 6's \s+ run (Place 3: "   <|im_end|>", suppressing 1-char backtrack)
- *   Checking all 3 plus Place 1 (t[i] == '<') reproduces AddedVocabulary(LeftmostLongest) + Split
- *   identically on every input string.
- *
- * Returns 0 on success, 1 on whole-row fallback (*fb_reason set), -1 on sink/nomem error. */
-static int bpe_lex_unicode(
+static int bpe_lex_qwen2_unicode(
     const bpe_model_t       *m,
     bpe_worker_t            *w,
     bpe_row_sink_t          *sink,
     const uint8_t           *t,
     int64_t                  n,
     const bpe_encode_opts_t *opts,
-    int                      check_lt,
+    int                      check_added,
     uint8_t                 *fb_reason
 ) {
     const uint8_t *row_end = t + n;
@@ -905,10 +1007,10 @@ static int bpe_lex_unicode(
         int64_t next_i = i;
         int32_t trailing_added_id = -1;
 
-        /* Place 1: added token starting at current position t[i] == '<' (checked before Alt 2 & Alt 4). */
-        if (__builtin_expect(check_lt && t[i] == '<', 0)) {
+        /* Place 1: added token at current position. */
+        if (__builtin_expect(check_added && m->added_first[t[i]], 0)) {
             int32_t added_id = 0;
-            int64_t mlen = bpe_match_added_lt(m, t + i, n - i, &added_id);
+            int64_t mlen = bpe_match_added_inline(m, t + i, n - i, &added_id);
             if (mlen > 0) {
                 if (__builtin_expect(opts->encode_special_tokens != 0, 0)) {
                     *fb_reason = BPE_FB_ADDED_TOKEN;
@@ -923,50 +1025,31 @@ static int bpe_lex_unicode(
         int64_t step0 = 0;
         uint8_t k0 = 0;
         uint8_t err = bpe_decode_utf8_cls(m, t, i, n, &step0, &k0);
-        if (__builtin_expect(err != BPE_FB_NONE, 0)) {
-            *fb_reason = err;
-            return 1;
-        }
+        if (__builtin_expect(err != BPE_FB_NONE, 0)) { *fb_reason = err; return 1; }
 
-        /* Alt 1: (?i:'s|'t|'re|'ve|'m|'ll|'d) including Unicode U+017F ('ſ' -> 's'). */
-        if (t[i] == '\'' && i + 1 < n) {
-            int64_t clen = 0;
-            uint8_t d1 = t[i + 1] | 0x20u;
-            if (d1 == 's' || d1 == 't' || d1 == 'm' || d1 == 'd') {
-                clen = 2;
-            } else if (i + 2 < n) {
-                uint8_t d2 = t[i + 2] | 0x20u;
-                if ((d1 == 'r' && d2 == 'e') || (d1 == 'v' && d2 == 'e') || (d1 == 'l' && d2 == 'l')) {
-                    clen = 3;
-                } else if (t[i + 1] == 0xC5u && t[i + 2] == 0xBFu) {
-                    /* U+017F (LATIN SMALL LETTER LONG S): only non-ASCII code point in Unicode 16.0
-                     * that case-folds to any contraction suffix in Oniguruma 6.9.10; NFC-safe. */
-                    clen = 3;
-                }
-            }
+        /* Alt 1: (?i:'s|'t|'re|'ve|'m|'ll|'d) including U+017F. */
+        if (t[i] == '\'') {
+            int64_t clen = bpe_match_contraction_uni(t, i, n);
             if (clen > 0) {
                 word_end = next_i = i + clen;
                 goto emit_uni;
             }
         }
 
-        /* Alt 3: \p{N} (single Unicode number code point). */
+        /* Alt 3: \p{N}. */
         if (k0 == BPE_CLS_NUMBER) {
             word_end = next_i = i + step0;
             goto emit_uni;
         }
 
-        /* Alt 2a: \p{L}+ starting directly with a letter. */
+        /* Alt 2a: \p{L}+. */
         if (k0 == BPE_CLS_LETTER) {
             int64_t j = i + step0;
             while (j < n) {
                 int64_t step = 0;
                 uint8_t kj = 0;
                 err = bpe_decode_utf8_cls(m, t, j, n, &step, &kj);
-                if (__builtin_expect(err != BPE_FB_NONE, 0)) {
-                    *fb_reason = err;
-                    return 1;
-                }
+                if (__builtin_expect(err != BPE_FB_NONE, 0)) { *fb_reason = err; return 1; }
                 if (kj != BPE_CLS_LETTER) break;
                 j += step;
             }
@@ -974,16 +1057,13 @@ static int bpe_lex_unicode(
             goto emit_uni;
         }
 
-        /* Now k0 is BPE_CLS_SPACE, BPE_CLS_OTHER, or BPE_CLS_NEWLINE.
-         * For SPACE or OTHER, peek at i + step0 (checking Place 2a added token first). */
         if (k0 == BPE_CLS_SPACE || k0 == BPE_CLS_OTHER) {
             int64_t p1 = i + step0;
             if (p1 < n) {
-                /* Place 2a: added token immediately after single SPACE or OTHER char
-                 * (e.g. " <|im_end|>", "\t<|im_end|>", "\u00A0<|im_end|>", "!<|im_end|>"). */
-                if (__builtin_expect(check_lt && t[p1] == '<', 0)) {
+                /* Place 2a: added token after single SPACE or OTHER char. */
+                if (__builtin_expect(check_added && m->added_first[t[p1]], 0)) {
                     int32_t added_id = 0;
-                    int64_t mlen = bpe_match_added_lt(m, t + p1, n - p1, &added_id);
+                    int64_t mlen = bpe_match_added_inline(m, t + p1, n - p1, &added_id);
                     if (mlen > 0) {
                         if (__builtin_expect(opts->encode_special_tokens != 0, 0)) {
                             *fb_reason = BPE_FB_ADDED_TOKEN;
@@ -999,22 +1079,16 @@ static int bpe_lex_unicode(
                 int64_t step1 = 0;
                 uint8_t k1 = 0;
                 err = bpe_decode_utf8_cls(m, t, p1, n, &step1, &k1);
-                if (__builtin_expect(err != BPE_FB_NONE, 0)) {
-                    *fb_reason = err;
-                    return 1;
-                }
+                if (__builtin_expect(err != BPE_FB_NONE, 0)) { *fb_reason = err; return 1; }
 
-                /* Alt 2b: [^\r\n\p{L}\p{N}]\p{L}+ */
+                /* Alt 2b: [^\r\n\p{L}\p{N}]\p{L}+. */
                 if (k1 == BPE_CLS_LETTER) {
                     int64_t j = p1 + step1;
                     while (j < n) {
                         int64_t step = 0;
                         uint8_t kj = 0;
                         err = bpe_decode_utf8_cls(m, t, j, n, &step, &kj);
-                        if (__builtin_expect(err != BPE_FB_NONE, 0)) {
-                            *fb_reason = err;
-                            return 1;
-                        }
+                        if (__builtin_expect(err != BPE_FB_NONE, 0)) { *fb_reason = err; return 1; }
                         if (kj != BPE_CLS_LETTER) break;
                         j += step;
                     }
@@ -1022,16 +1096,15 @@ static int bpe_lex_unicode(
                     goto emit_uni;
                 }
 
-                /* Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n]* (note: optional prefix is literal ASCII ' ' only). */
+                /* Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n]*. */
                 if (k0 == BPE_CLS_OTHER || (t[i] == ' ' && k1 == BPE_CLS_OTHER)) {
                     int64_t j = (k1 == BPE_CLS_OTHER) ? (p1 + step1) : p1;
                     int64_t pending_added_len = 0;
-
                     while (j < n) {
-                        /* Place 2b: added token inside CLS_OTHER+ run (stops before [\r\n]*). */
-                        if (__builtin_expect(check_lt && t[j] == '<', 0)) {
+                        /* Place 2b: added token inside CLS_OTHER+ run. */
+                        if (__builtin_expect(check_added && m->added_first[t[j]], 0)) {
                             int32_t added_id = 0;
-                            int64_t mlen = bpe_match_added_lt(m, t + j, n - j, &added_id);
+                            int64_t mlen = bpe_match_added_inline(m, t + j, n - j, &added_id);
                             if (mlen > 0) {
                                 if (__builtin_expect(opts->encode_special_tokens != 0, 0)) {
                                     *fb_reason = BPE_FB_ADDED_TOKEN;
@@ -1045,10 +1118,7 @@ static int bpe_lex_unicode(
                         int64_t step = 0;
                         uint8_t kj = 0;
                         err = bpe_decode_utf8_cls(m, t, j, n, &step, &kj);
-                        if (__builtin_expect(err != BPE_FB_NONE, 0)) {
-                            *fb_reason = err;
-                            return 1;
-                        }
+                        if (__builtin_expect(err != BPE_FB_NONE, 0)) { *fb_reason = err; return 1; }
                         if (kj != BPE_CLS_OTHER) break;
                         j += step;
                     }
@@ -1060,27 +1130,23 @@ static int bpe_lex_unicode(
                     goto emit_uni;
                 }
             } else if (k0 == BPE_CLS_OTHER) {
-                /* Single trailing CLS_OTHER char at end of row (Alt 4). */
                 word_end = next_i = p1;
                 goto emit_uni;
             }
         }
 
-        /* Alt 5, 6, 7: \s*[\r\n]+ | \s+(?!\S) | \s+
-         * Reached only when k0 is BPE_CLS_SPACE or BPE_CLS_NEWLINE. */
+        /* Alt 5, 6, 7: \s*[\r\n]+ | \s+(?!\S) | \s+. */
         {
             int64_t last_nl_end = (k0 == BPE_CLS_NEWLINE) ? (i + step0) : -1;
             int64_t last_char_start = i;
             int64_t j = i + step0;
             int32_t ws_added_id = -1;
             int64_t ws_added_len = 0;
-
             while (j < n) {
-                /* Place 3: added token immediately after \s run -> hard segment boundary!
-                 * Prevents Alt 6 from backtracking by 1 char when last_nl_end == -1. */
-                if (__builtin_expect(check_lt && t[j] == '<', 0)) {
+                /* Place 3: added token immediately after \s run. */
+                if (__builtin_expect(check_added && m->added_first[t[j]], 0)) {
                     int32_t added_id = 0;
-                    int64_t mlen = bpe_match_added_lt(m, t + j, n - j, &added_id);
+                    int64_t mlen = bpe_match_added_inline(m, t + j, n - j, &added_id);
                     if (mlen > 0) {
                         if (__builtin_expect(opts->encode_special_tokens != 0, 0)) {
                             *fb_reason = BPE_FB_ADDED_TOKEN;
@@ -1094,10 +1160,7 @@ static int bpe_lex_unicode(
                 int64_t step = 0;
                 uint8_t kj = 0;
                 err = bpe_decode_utf8_cls(m, t, j, n, &step, &kj);
-                if (__builtin_expect(err != BPE_FB_NONE, 0)) {
-                    *fb_reason = err;
-                    return 1;
-                }
+                if (__builtin_expect(err != BPE_FB_NONE, 0)) { *fb_reason = err; return 1; }
                 if (kj == BPE_CLS_NEWLINE) {
                     last_char_start = j;
                     j += step;
@@ -1109,17 +1172,13 @@ static int bpe_lex_unicode(
                     break;
                 }
             }
-
             if (last_nl_end != -1) {
-                /* Alt 5: \s*[\r\n]+ stops at last_nl_end (strictly <= j, never crosses added token). */
                 word_end = next_i = last_nl_end;
             } else if (ws_added_len > 0) {
-                /* Alt 6 at hard segment boundary before added token: emit entire \s run + added token. */
                 word_end = j;
                 trailing_added_id = ws_added_id;
                 next_i = j + ws_added_len;
             } else {
-                /* Alt 6 (\s+(?!\S)) or Alt 7 (\s+): if not at end of row and >= 2 chars, backtrack 1 char. */
                 if (j < n && last_char_start > i) j = last_char_start;
                 word_end = next_i = j;
             }
@@ -1139,7 +1198,432 @@ static int bpe_lex_unicode(
     return 0;
 }
 
-/* ---- Single-thread range encoder (core unit called by bpe_encode_chunks and future P2) ---- */
+/* ============================================================================================
+ * PATTERNS 1 & 2: O200K & TEKKEN LEXERS (constant-folded is_o200k = 1 / 0)
+ *
+ * O200K:  [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+ *        |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+ *        |\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+ * Tekken: identical except no contraction suffix and single \p{N}.
+ * ============================================================================================ */
+
+/* Pure-ASCII fast path: on ASCII, U={UPPER} and W={LOWER} are disjoint (no CASELESS/MARK), so
+ * (P? U* W+ C?) | (P? U+ W* C?) collapses provably to P? UPPER* LOWER* (non-empty) C?. */
+static inline int bpe_lex_o200k_ascii_impl(
+    const bpe_model_t *m,
+    bpe_worker_t      *w,
+    bpe_row_sink_t    *sink,
+    const uint8_t     *t,
+    int64_t            n,
+    int                is_o200k,
+    uint8_t           *fb_reason
+) {
+    const uint8_t *ac = m->ascii_class;
+    const uint8_t *row_end = t + n;
+
+    for (int64_t i = 0; i < n;) {
+        uint8_t c = t[i];
+        uint8_t k = ac[c];
+        int64_t j;
+
+        /* Alt 1 & Alt 2 on pure ASCII: UPPER/LOWER start, or SPACE/OTHER prefix + UPPER/LOWER. */
+        if (k == BPE_O_UPPER || k == BPE_O_LOWER) {
+            j = i;
+            while (j < n && ac[t[j]] == BPE_O_UPPER) j++;
+            while (j < n && ac[t[j]] == BPE_O_LOWER) j++;
+            if (is_o200k) j += bpe_match_contraction_ascii(t, j, n);
+        } else if ((k == BPE_O_SPACE || k == BPE_O_OTHER) && i + 1 < n &&
+                   (ac[t[i + 1]] == BPE_O_UPPER || ac[t[i + 1]] == BPE_O_LOWER)) {
+            j = i + 1;
+            while (j < n && ac[t[j]] == BPE_O_UPPER) j++;
+            while (j < n && ac[t[j]] == BPE_O_LOWER) j++;
+            if (is_o200k) j += bpe_match_contraction_ascii(t, j, n);
+        }
+        /* Alt 3: \p{N}{1,3} (O200K) or \p{N} (Tekken). */
+        else if (k == BPE_O_NUMBER) {
+            j = i + 1;
+            if (is_o200k) {
+                if (j < n && ac[t[j]] == BPE_O_NUMBER) {
+                    j++;
+                    if (j < n && ac[t[j]] == BPE_O_NUMBER) j++;
+                }
+            }
+        }
+        /* Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*. */
+        else if (k == BPE_O_OTHER || (c == ' ' && i + 1 < n && ac[t[i + 1]] == BPE_O_OTHER)) {
+            j = (k == BPE_O_OTHER) ? i + 1 : i + 2;
+            while (j < n && ac[t[j]] == BPE_O_OTHER) j++;
+            while (j < n && (ac[t[j]] == BPE_O_NEWLINE || t[j] == '/')) j++;
+        }
+        /* Alt 5, 6, 7: \s*[\r\n]+ | \s+(?!\S) | \s+. */
+        else {
+            int64_t last_nl_end = -1;
+            j = i;
+            while (j < n) {
+                uint8_t kj = ac[t[j]];
+                if (kj == BPE_O_NEWLINE) {
+                    j++;
+                    last_nl_end = j;
+                } else if (kj == BPE_O_SPACE) {
+                    j++;
+                } else {
+                    break;
+                }
+            }
+            if (last_nl_end != -1) {
+                j = last_nl_end;
+            } else if (j < n && j - 1 > i) {
+                j = j - 1;
+            }
+        }
+
+        if (__builtin_expect(j - i > BPE_MAX_WORD_BYTES, 0)) {
+            *fb_reason = BPE_FB_WORD_TOO_LONG;
+            return 1;
+        }
+        if (bpe_emit_word(m, w, sink, t + i, j - i, row_end) != 0) return -1;
+        i = j;
+    }
+    return 0;
+}
+
+/* Closed-form O(len) single-pass match of Oniguruma's (U* W+ C?) [and (U+ W* C?) when allow_alt2]
+ * starting at `start` (without P). Exhaustively verified against direct backtracking on 738,992
+ * sequences covering all 8 classes, contraction suffixes, U+017F, and \p{M} overlap.
+ * Returns: 1 on match (*end_out set), 0 on no match, -1 on UTF-8/NFC fallback (*fb_err set). */
+static inline int bpe_o200k_match_uw(
+    const bpe_model_t *m,
+    const uint8_t     *t,
+    int64_t            start,
+    int64_t            n,
+    int                allow_alt2,
+    int                is_o200k,
+    int64_t           *end_out,
+    uint8_t           *fb_err
+) {
+    int64_t j = start;
+    int64_t last_uw_end = -1;
+    int64_t step = 0;
+    uint8_t kj = 0;
+    int have_peek = 0;
+
+    while (j < n) {
+        uint8_t err = bpe_decode_utf8_cls(m, t, j, n, &step, &kj);
+        if (__builtin_expect(err != BPE_FB_NONE, 0)) {
+            *fb_err = err;
+            return -1;
+        }
+        if (kj == BPE_O_UPPER) {
+            j += step;
+        } else if (kj == BPE_O_CASELESS || kj == BPE_O_MARK) {
+            j += step;
+            last_uw_end = j;
+        } else {
+            have_peek = 1;
+            break;
+        }
+    }
+
+    /* Case 1: U* followed by LOWER -> Alt 1 succeeds with greedy W+. */
+    if (have_peek && kj == BPE_O_LOWER) {
+        j += step;
+        while (j < n) {
+            uint8_t err = bpe_decode_utf8_cls(m, t, j, n, &step, &kj);
+            if (__builtin_expect(err != BPE_FB_NONE, 0)) {
+                *fb_err = err;
+                return -1;
+            }
+            if (kj != BPE_O_LOWER && kj != BPE_O_CASELESS && kj != BPE_O_MARK) break;
+            j += step;
+        }
+        if (is_o200k) j += bpe_match_contraction_uni(t, j, n);
+        *end_out = j;
+        return 1;
+    }
+
+    /* Case 2: U* contained >= 1 char in U ∩ W = {CASELESS, MARK} -> Alt 1 backtracks to last_uw_end. */
+    if (last_uw_end != -1) {
+        if (is_o200k) last_uw_end += bpe_match_contraction_uni(t, last_uw_end, n);
+        *end_out = last_uw_end;
+        return 1;
+    }
+
+    /* Case 3: Alt 1 failed (pure UPPER run with no LOWER after); try Alt 2 (U+ W* C?) if allowed. */
+    if (allow_alt2 && j > start) {
+        if (is_o200k) j += bpe_match_contraction_uni(t, j, n);
+        *end_out = j;
+        return 1;
+    }
+    return 0;
+}
+
+static inline int bpe_lex_o200k_unicode_impl(
+    const bpe_model_t       *m,
+    bpe_worker_t            *w,
+    bpe_row_sink_t          *sink,
+    const uint8_t           *t,
+    int64_t                  n,
+    const bpe_encode_opts_t *opts,
+    int                      check_added,
+    int                      is_o200k,
+    uint8_t                 *fb_reason
+) {
+    const uint8_t *row_end = t + n;
+
+    for (int64_t i = 0; i < n;) {
+        int64_t word_end = i;
+        int64_t next_i = i;
+        int32_t trailing_added_id = -1;
+
+        /* Place 1: added token at current position. */
+        if (__builtin_expect(check_added && m->added_first[t[i]], 0)) {
+            int32_t added_id = 0;
+            int64_t mlen = bpe_match_added_inline(m, t + i, n - i, &added_id);
+            if (mlen > 0) {
+                if (__builtin_expect(opts->encode_special_tokens != 0, 0)) {
+                    *fb_reason = BPE_FB_ADDED_TOKEN;
+                    return 1;
+                }
+                if (bpe_sink_push1(sink, added_id) != 0) return -1;
+                i += mlen;
+                continue;
+            }
+        }
+
+        int64_t step0 = 0;
+        uint8_t k0 = 0;
+        uint8_t err = bpe_decode_utf8_cls(m, t, i, n, &step0, &k0);
+        if (__builtin_expect(err != BPE_FB_NONE, 0)) { *fb_reason = err; return 1; }
+
+        /* Alt 3: \p{N}{1,3} (O200K) or \p{N} (Tekken). */
+        if (k0 == BPE_O_NUMBER) {
+            int64_t j = i + step0;
+            if (is_o200k) {
+                for (int cnt = 1; cnt < 3 && j < n; cnt++) {
+                    int64_t step = 0;
+                    uint8_t kj = 0;
+                    err = bpe_decode_utf8_cls(m, t, j, n, &step, &kj);
+                    if (__builtin_expect(err != BPE_FB_NONE, 0)) { *fb_reason = err; return 1; }
+                    if (kj != BPE_O_NUMBER) break;
+                    j += step;
+                }
+            }
+            word_end = next_i = j;
+            goto emit_o_uni;
+        }
+
+        /* Alt 1 / Alt 2 starting directly with UPPER, LOWER, or CASELESS (not in P). */
+        if (k0 == BPE_O_UPPER || k0 == BPE_O_LOWER || k0 == BPE_O_CASELESS) {
+            int64_t end_pos = 0;
+            int mrc = bpe_o200k_match_uw(m, t, i, n, 1, is_o200k, &end_pos, &err);
+            if (__builtin_expect(mrc < 0, 0)) { *fb_reason = err; return 1; }
+            word_end = next_i = end_pos;
+            goto emit_o_uni;
+        }
+
+        /* MARK (\p{M}) is in BOTH P=[^\r\n\p{L}\p{N}] and U ∩ W:
+         * Alt 1 greedily tries P=t[i] + U*W+C? at p1; if that fails, backtracks P to empty and
+         * matches W+=t[i] + C? (so Alt 1 ALWAYS succeeds when k0 == MARK). */
+        if (k0 == BPE_O_MARK) {
+            int64_t p1 = i + step0;
+            if (p1 < n) {
+                /* Place 2a: added token immediately after MARK -> hard segment boundary. */
+                if (__builtin_expect(check_added && m->added_first[t[p1]], 0)) {
+                    int32_t added_id = 0;
+                    int64_t mlen = bpe_match_added_inline(m, t + p1, n - p1, &added_id);
+                    if (mlen > 0) {
+                        if (__builtin_expect(opts->encode_special_tokens != 0, 0)) {
+                            *fb_reason = BPE_FB_ADDED_TOKEN;
+                            return 1;
+                        }
+                        word_end = p1;
+                        trailing_added_id = added_id;
+                        next_i = p1 + mlen;
+                        goto emit_o_uni;
+                    }
+                }
+                int64_t end_pos = 0;
+                int mrc = bpe_o200k_match_uw(m, t, p1, n, 0, is_o200k, &end_pos, &err);
+                if (__builtin_expect(mrc < 0, 0)) { *fb_reason = err; return 1; }
+                if (mrc > 0) {
+                    word_end = next_i = end_pos;
+                    goto emit_o_uni;
+                }
+            }
+            word_end = p1 + (is_o200k ? bpe_match_contraction_uni(t, p1, n) : 0);
+            next_i = word_end;
+            goto emit_o_uni;
+        }
+
+        /* k0 is BPE_O_SPACE or BPE_O_OTHER (in P, not in U ∪ W). */
+        if (k0 == BPE_O_SPACE || k0 == BPE_O_OTHER) {
+            int64_t p1 = i + step0;
+            if (p1 < n) {
+                /* Place 2a: added token immediately after single SPACE or OTHER char. */
+                if (__builtin_expect(check_added && m->added_first[t[p1]], 0)) {
+                    int32_t added_id = 0;
+                    int64_t mlen = bpe_match_added_inline(m, t + p1, n - p1, &added_id);
+                    if (mlen > 0) {
+                        if (__builtin_expect(opts->encode_special_tokens != 0, 0)) {
+                            *fb_reason = BPE_FB_ADDED_TOKEN;
+                            return 1;
+                        }
+                        word_end = p1;
+                        trailing_added_id = added_id;
+                        next_i = p1 + mlen;
+                        goto emit_o_uni;
+                    }
+                }
+
+                /* Try Alt 1 / Alt 2 with P = t[i..p1) + body at p1. */
+                int64_t end_pos = 0;
+                int mrc = bpe_o200k_match_uw(m, t, p1, n, 1, is_o200k, &end_pos, &err);
+                if (__builtin_expect(mrc < 0, 0)) { *fb_reason = err; return 1; }
+                if (mrc > 0) {
+                    word_end = next_i = end_pos;
+                    goto emit_o_uni;
+                }
+
+                /* Alt 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*.
+                 * Note: [^\s\p{L}\p{N}] == {BPE_O_OTHER, BPE_O_MARK}. When t[i]==' ', k1 cannot be
+                 * MARK here because Alt 1 above already matched ' ' + MARK. Inside the '+' run,
+                 * however, MARK can appear after OTHER (e.g. "!!\uFE0F" or ZWJ emoji + VS16). */
+                int64_t step1 = 0;
+                uint8_t k1 = 0;
+                err = bpe_decode_utf8_cls(m, t, p1, n, &step1, &k1);
+                if (__builtin_expect(err != BPE_FB_NONE, 0)) { *fb_reason = err; return 1; }
+
+                if (k0 == BPE_O_OTHER || (t[i] == ' ' && k1 == BPE_O_OTHER)) {
+                    int64_t j = (k1 == BPE_O_OTHER || k1 == BPE_O_MARK) ? (p1 + step1) : p1;
+                    int64_t pending_added_len = 0;
+                    while (j < n) {
+                        /* Place 2b: added token inside [^\s\p{L}\p{N}]+ run (stops before [\r\n/]*). */
+                        if (__builtin_expect(check_added && m->added_first[t[j]], 0)) {
+                            int32_t added_id = 0;
+                            int64_t mlen = bpe_match_added_inline(m, t + j, n - j, &added_id);
+                            if (mlen > 0) {
+                                if (__builtin_expect(opts->encode_special_tokens != 0, 0)) {
+                                    *fb_reason = BPE_FB_ADDED_TOKEN;
+                                    return 1;
+                                }
+                                trailing_added_id = added_id;
+                                pending_added_len = mlen;
+                                break;
+                            }
+                        }
+                        int64_t step = 0;
+                        uint8_t kj = 0;
+                        err = bpe_decode_utf8_cls(m, t, j, n, &step, &kj);
+                        if (__builtin_expect(err != BPE_FB_NONE, 0)) { *fb_reason = err; return 1; }
+                        if (kj != BPE_O_OTHER && kj != BPE_O_MARK) break;
+                        j += step;
+                    }
+                    if (pending_added_len == 0) {
+                        /* Inline added tokens never start with '\r', '\n', or '/'. */
+                        while (j < n && (t[j] == '\r' || t[j] == '\n' || t[j] == '/')) j++;
+                    }
+                    word_end = j;
+                    next_i = j + pending_added_len;
+                    goto emit_o_uni;
+                }
+            } else if (k0 == BPE_O_OTHER) {
+                word_end = next_i = p1;
+                goto emit_o_uni;
+            }
+        }
+
+        /* Alt 5, 6, 7: \s*[\r\n]+ | \s+(?!\S) | \s+. */
+        {
+            int64_t last_nl_end = (k0 == BPE_O_NEWLINE) ? (i + step0) : -1;
+            int64_t last_char_start = i;
+            int64_t j = i + step0;
+            int32_t ws_added_id = -1;
+            int64_t ws_added_len = 0;
+            while (j < n) {
+                /* Place 3: added token immediately after \s run. */
+                if (__builtin_expect(check_added && m->added_first[t[j]], 0)) {
+                    int32_t added_id = 0;
+                    int64_t mlen = bpe_match_added_inline(m, t + j, n - j, &added_id);
+                    if (mlen > 0) {
+                        if (__builtin_expect(opts->encode_special_tokens != 0, 0)) {
+                            *fb_reason = BPE_FB_ADDED_TOKEN;
+                            return 1;
+                        }
+                        ws_added_id = added_id;
+                        ws_added_len = mlen;
+                        break;
+                    }
+                }
+                int64_t step = 0;
+                uint8_t kj = 0;
+                err = bpe_decode_utf8_cls(m, t, j, n, &step, &kj);
+                if (__builtin_expect(err != BPE_FB_NONE, 0)) { *fb_reason = err; return 1; }
+                if (kj == BPE_O_NEWLINE) {
+                    last_char_start = j;
+                    j += step;
+                    last_nl_end = j;
+                } else if (kj == BPE_O_SPACE) {
+                    last_char_start = j;
+                    j += step;
+                } else {
+                    break;
+                }
+            }
+            if (last_nl_end != -1) {
+                word_end = next_i = last_nl_end;
+            } else if (ws_added_len > 0) {
+                word_end = j;
+                trailing_added_id = ws_added_id;
+                next_i = j + ws_added_len;
+            } else {
+                if (j < n && last_char_start > i) j = last_char_start;
+                word_end = next_i = j;
+            }
+        }
+
+    emit_o_uni:
+        if (__builtin_expect(word_end - i > BPE_MAX_WORD_BYTES, 0)) {
+            *fb_reason = BPE_FB_WORD_TOO_LONG;
+            return 1;
+        }
+        if (bpe_emit_word(m, w, sink, t + i, word_end - i, row_end) != 0) return -1;
+        if (__builtin_expect(trailing_added_id >= 0, 0)) {
+            if (bpe_sink_push1(sink, trailing_added_id) != 0) return -1;
+        }
+        i = next_i;
+    }
+    return 0;
+}
+
+static int bpe_lex_o200k_ascii_plain(
+    const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink,
+    const uint8_t *t, int64_t n, uint8_t *fb_reason
+) {
+    return bpe_lex_o200k_ascii_impl(m, w, sink, t, n, 1, fb_reason);
+}
+
+static int bpe_lex_tekken_ascii_plain(
+    const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink,
+    const uint8_t *t, int64_t n, uint8_t *fb_reason
+) {
+    return bpe_lex_o200k_ascii_impl(m, w, sink, t, n, 0, fb_reason);
+}
+
+static int bpe_lex_o200k_unicode(
+    const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink,
+    const uint8_t *t, int64_t n, const bpe_encode_opts_t *opts, int check_added, uint8_t *fb_reason
+) {
+    return bpe_lex_o200k_unicode_impl(m, w, sink, t, n, opts, check_added, 1, fb_reason);
+}
+
+static int bpe_lex_tekken_unicode(
+    const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink,
+    const uint8_t *t, int64_t n, const bpe_encode_opts_t *opts, int check_added, uint8_t *fb_reason
+) {
+    return bpe_lex_o200k_unicode_impl(m, w, sink, t, n, opts, check_added, 0, fb_reason);
+}
+
+/* ---- Single-thread range encoder ---- */
 
 int32_t bpe_encode_range(
     const bpe_model_t       *m,
@@ -1180,15 +1664,22 @@ int32_t bpe_encode_range(
     if (out->offsets) out->offsets[0] = 0;
     if (n_rows == 0) return BPE_OK;
 
-    /* Clamp effective capacity to INT32_MAX so Arrow ListArray int32 offsets can never overflow. */
     int64_t safe_ids_cap = out->ids_cap < (int64_t)INT32_MAX ? out->ids_cap : (int64_t)INT32_MAX;
+
+    /* Rows NFC-normalized already need no NFC_UNSAFE check: they are lexed with a copy of the model whose mask is off
+     * (the copy shares every table). */
+    bpe_model_t nfc_free;
+    if (opts->text_is_nfc && m->nfc_mask) {
+        nfc_free          = *m;
+        nfc_free.nfc_mask = 0u;
+        m                 = &nfc_free;
+    }
 
     for (int64_t k = 0; k < n_rows; k++) {
         int64_t r = out->row_begin + k;
         const uint8_t *ptr = rows[r].ptr;
         int64_t len = rows[r].len;
 
-        /* Empty or NULL row: writes 0 tokens (no EOS), matching Halo's text bake & encode_batch_fast. */
         if (len <= 0 || !ptr) {
             out->n_empty++;
             out->offsets[k + 1] = (int32_t)out->ids_len;
@@ -1196,8 +1687,6 @@ int32_t bpe_encode_range(
             continue;
         }
 
-        /* Fallback-mode added tokens: if row contains any added token (or normalized added tokens
-         * exist), send whole row to Rust fallback. */
         if (__builtin_expect(m->added_mode == BPE_ADDED_MODE_FALLBACK, 0)) {
             if (bpe_holds_fallback_added(m, ptr, len)) {
                 if (out->n_fallback < out->fallback_cap) {
@@ -1215,7 +1704,8 @@ int32_t bpe_encode_range(
         }
 
         uint32_t scan_flags = bpe_scan_ascii_lt_dispatch(m, ptr, len);
-        int check_lt = (m->added_mode == BPE_ADDED_MODE_LT_INLINE) && ((scan_flags & BPE_SCAN_HAS_LT) != 0);
+        int check_added = (m->added_mode == BPE_ADDED_MODE_OTHER_INLINE) &&
+                          ((scan_flags & BPE_SCAN_HAS_TRIGGER) != 0);
 
         bpe_row_sink_t sink = {
             .ids       = out->ids,
@@ -1230,21 +1720,24 @@ int32_t bpe_encode_range(
 
         uint8_t fb_reason = BPE_FB_NONE;
         int rc;
-        if (__builtin_expect((scan_flags & BPE_SCAN_NON_ASCII) == 0 && !check_lt, 1)) {
-            rc = bpe_lex_ascii_plain(m, w, &sink, ptr, len, &fb_reason);
+        int plain_ascii = ((scan_flags & BPE_SCAN_NON_ASCII) == 0) && !check_added;
+        if (m->pattern == BPE_PATTERN_QWEN2) {
+            rc = plain_ascii ? bpe_lex_qwen2_ascii_plain(m, w, &sink, ptr, len, &fb_reason)
+                             : bpe_lex_qwen2_unicode(m, w, &sink, ptr, len, opts, check_added, &fb_reason);
+        } else if (m->pattern == BPE_PATTERN_O200K) {
+            rc = plain_ascii ? bpe_lex_o200k_ascii_plain(m, w, &sink, ptr, len, &fb_reason)
+                             : bpe_lex_o200k_unicode(m, w, &sink, ptr, len, opts, check_added, &fb_reason);
         } else {
-            rc = bpe_lex_unicode(m, w, &sink, ptr, len, opts, check_lt, &fb_reason);
+            rc = plain_ascii ? bpe_lex_tekken_ascii_plain(m, w, &sink, ptr, len, &fb_reason)
+                             : bpe_lex_tekken_unicode(m, w, &sink, ptr, len, opts, check_added, &fb_reason);
         }
 
         if (__builtin_expect(rc < 0, 0)) {
-            /* Buffer overflow or OOM: rewind current row cleanly and report completed prefix. */
             out->status = sink.err ? sink.err : BPE_ERR_NOMEM;
             return out->status;
         }
 
         if (__builtin_expect(rc > 0, 0)) {
-            /* Whole-row fallback (NFC_UNSAFE, invalid UTF-8, encode_special_tokens, or huge word):
-             * rewind partial writes for row r and record row index for Rust/Python fallback. */
             if (fb_reason == BPE_FB_INVALID_UTF8) out->has_invalid_utf8 = 1;
             if (out->n_fallback < out->fallback_cap) {
                 out->fallback_rows[out->n_fallback] = r;
@@ -1259,7 +1752,6 @@ int32_t bpe_encode_range(
             continue;
         }
 
-        /* Row encoded completely in C: finalize truncation (for negative cap) and append EOS. */
         if (sink.uncut_len > out->longest_uncut) out->longest_uncut = sink.uncut_len;
 
         int64_t kept;
@@ -1291,7 +1783,7 @@ int32_t bpe_encode_range(
     return BPE_OK;
 }
 
-/* ---- Multi-thread chunk dispatcher (pthreads with atomic work-stealing) ---- */
+/* ---- Multi-thread chunk dispatcher ---- */
 
 typedef struct {
     const bpe_model_t       *m;
@@ -1369,11 +1861,7 @@ int32_t bpe_encode_chunks(
     }
 
     bpe_batch_ctx_t ctx = {
-        .m        = m,
-        .rows     = rows,
-        .opts     = opts,
-        .chunks   = chunks,
-        .n_chunks = n_chunks,
+        .m = m, .rows = rows, .opts = opts, .chunks = chunks, .n_chunks = n_chunks,
     };
     atomic_init(&ctx.next_chunk, 0);
 
@@ -1396,17 +1884,12 @@ int32_t bpe_encode_chunks(
     for (int32_t t = 1; t < active; t++) {
         started[t] = (pthread_create(&threads[t], NULL, bpe_chunk_worker_main, &targs[t]) == 0) ? 1 : 0;
     }
-    /* Calling thread acts as worker 0; atomic claiming guarantees all chunks finish even if
-     * some pthread_create call fails. */
     bpe_chunk_worker_main(&targs[0]);
-
     for (int32_t t = 1; t < active; t++) {
         if (started[t]) pthread_join(threads[t], NULL);
     }
 
-    free(threads);
-    free(started);
-    free(targs);
+    free(threads); free(started); free(targs);
     if (owned) {
         for (int32_t t = 0; t < active; t++) bpe_worker_free(owned[t]);
         free(owned);
@@ -1440,7 +1923,112 @@ void bpe_worker_free(bpe_worker_t *w) {
     free(w);
 }
 
-/* ---- Model construction & parallel VocabSlot builder ---- */
+/* ---- Flat sorted-edge ASCII trie builder ---- */
+
+typedef struct {
+    int32_t  match_id;
+    uint8_t  match_flags;
+    uint32_t first_edge; /* UINT32_MAX = none */
+    uint16_t edge_count;
+} bpe_trie_build_node_t;
+
+typedef struct {
+    uint8_t  ch;
+    uint32_t next_node;
+    uint32_t sibling; /* UINT32_MAX = end */
+} bpe_trie_build_edge_t;
+
+static int bpe_build_added_trie(bpe_model_t *m) {
+    uint64_t total_chars = 0;
+    for (int32_t a = 0; a < m->n_added; a++) {
+        if (m->added_entries[a].len > 0) total_chars += (uint64_t)m->added_entries[a].len;
+    }
+    uint64_t max_nodes = total_chars + 1u;
+    if (max_nodes > (uint64_t)UINT32_MAX - 1u) return -1;
+
+    bpe_trie_build_node_t *bn = (bpe_trie_build_node_t *)malloc((size_t)max_nodes * sizeof(*bn));
+    bpe_trie_build_edge_t *be = (bpe_trie_build_edge_t *)malloc((size_t)(total_chars > 0 ? total_chars : 1u) * sizeof(*be));
+    if (!bn || !be) {
+        free(bn); free(be);
+        return -1;
+    }
+
+    uint32_t n_nodes = 1u;
+    uint32_t n_edges = 0u;
+    bn[0] = (bpe_trie_build_node_t){.match_id = -1, .match_flags = 0, .first_edge = UINT32_MAX, .edge_count = 0};
+
+    for (int32_t a = 0; a < m->n_added; a++) {
+        int32_t alen = m->added_entries[a].len;
+        if (alen <= 0) continue;
+        const uint8_t *s = m->added_bytes + m->added_entries[a].offset;
+        uint32_t cur = 0u;
+        for (int32_t k = 0; k < alen; k++) {
+            uint8_t ch = s[k];
+            uint32_t found = UINT32_MAX;
+            for (uint32_t ei = bn[cur].first_edge; ei != UINT32_MAX; ei = be[ei].sibling) {
+                if (be[ei].ch == ch) { found = be[ei].next_node; break; }
+            }
+            if (found == UINT32_MAX) {
+                if (bn[cur].edge_count == UINT16_MAX) { free(bn); free(be); return -1; }
+                uint32_t nid = n_nodes++;
+                bn[nid] = (bpe_trie_build_node_t){.match_id = -1, .match_flags = 0, .first_edge = UINT32_MAX, .edge_count = 0};
+                uint32_t eid = n_edges++;
+                be[eid] = (bpe_trie_build_edge_t){.ch = ch, .next_node = nid, .sibling = bn[cur].first_edge};
+                bn[cur].first_edge = eid;
+                bn[cur].edge_count++;
+                found = nid;
+            }
+            cur = found;
+        }
+        if (bn[cur].match_id < 0) {
+            bn[cur].match_id    = m->added_entries[a].id;
+            bn[cur].match_flags = m->added_entries[a].flags;
+        }
+    }
+
+    bpe_trie_node_t *nodes = (bpe_trie_node_t *)malloc((size_t)n_nodes * sizeof(*nodes));
+    bpe_trie_edge_t *edges = (bpe_trie_edge_t *)malloc((size_t)(n_edges > 0 ? n_edges : 1u) * sizeof(*edges));
+    if (!nodes || !edges) {
+        free(bn); free(be); free(nodes); free(edges);
+        return -1;
+    }
+
+    uint32_t cursor = 0u;
+    for (uint32_t u = 0; u < n_nodes; u++) {
+        uint32_t start = cursor;
+        uint16_t cnt = bn[u].edge_count;
+        for (uint32_t ei = bn[u].first_edge; ei != UINT32_MAX; ei = be[ei].sibling) {
+            edges[cursor++] = (bpe_trie_edge_t){.ch = be[ei].ch, .pad = {0, 0, 0}, .next_node = be[ei].next_node};
+        }
+        /* Insertion-sort outgoing edges by byte value for deterministic linear/binary search. */
+        for (uint32_t i = 1u; i < cnt; i++) {
+            bpe_trie_edge_t key = edges[start + i];
+            uint32_t j = i;
+            while (j > 0u && edges[start + j - 1u].ch > key.ch) {
+                edges[start + j] = edges[start + j - 1u];
+                j--;
+            }
+            edges[start + j] = key;
+        }
+        nodes[u] = (bpe_trie_node_t){
+            .match_id = bn[u].match_id,
+            .edge_start = start,
+            .edge_count = cnt,
+            .match_flags = bn[u].match_flags,
+            .pad = 0,
+        };
+    }
+
+    free(bn);
+    free(be);
+    m->trie_nodes   = nodes;
+    m->trie_edges   = edges;
+    m->trie_n_nodes = n_nodes;
+    m->trie_n_edges = n_edges;
+    return 0;
+}
+
+/* ---- Model construction & VocabSlot builder ---- */
 
 static int bpe_cmp_added_desc_len(const void *pa, const void *pb) {
     const bpe_added_entry_t *a = (const bpe_added_entry_t *)pa;
@@ -1451,8 +2039,6 @@ static int bpe_cmp_added_desc_len(const void *pa, const void *pb) {
 }
 
 static uint64_t bpe_pow2_for_load75(uint64_t n) {
-    /* Smallest power of 2 >= n + n/3 + 16 (load factor <= 75%).
-     * For Qwen3 (151,387 entries), 151,387 + 50,462 + 16 = 201,865 -> 262,144 slots = 4 MiB. */
     uint64_t need = n + (n / 3u) + 16u;
     uint64_t cap = 16u;
     while (cap < need) {
@@ -1462,7 +2048,12 @@ static uint64_t bpe_pow2_for_load75(uint64_t n) {
     return cap;
 }
 
-bpe_model_t *bpe_model_create(
+static inline uint8_t bpe_probe_u16_cls(const uint8_t *s1, const uint8_t *s2, uint32_t cp) {
+    return s2[((uint32_t)s1[cp >> BPE_U16_BLOCK_SHIFT] << BPE_U16_BLOCK_SHIFT) |
+              (cp & (BPE_U16_BLOCK_SIZE - 1u))] & BPE_CLS_MASK;
+}
+
+bpe_model_t *bpe_model_create_ex(
     const int32_t *byte_ids,
     const int32_t *merge_left,
     const int32_t *merge_right,
@@ -1476,24 +2067,49 @@ bpe_model_t *bpe_model_create(
     const uint8_t *u16_stage1,
     const uint8_t *u16_stage2,
     uint32_t       u16_n_blocks,
-    int32_t        has_nfc
+    int32_t        has_nfc,
+    int32_t        pattern,
+    int32_t        ignore_merges
 ) {
     if (!byte_ids || n_merges < 0 || n_added < 0 || !u16_stage1 || !u16_stage2 || u16_n_blocks == 0) {
+        return NULL;
+    }
+    if (pattern != BPE_PATTERN_QWEN2 && pattern != BPE_PATTERN_O200K && pattern != BPE_PATTERN_TEKKEN) {
         return NULL;
     }
     if (n_merges > 0 && (!merge_left || !merge_right || !merge_out)) return NULL;
     if (n_added > 0 && (!added_offsets || !added_ids)) return NULL;
 
-    /* Validate stage1 indices before copying so runtime Unicode lookups are provably in-bounds. */
     for (uint32_t i = 0; i < BPE_U16_STAGE1_SIZE; i++) {
         if ((uint32_t)u16_stage1[i] >= u16_n_blocks) return NULL;
+    }
+
+    /* Verify that the caller's 2-stage Unicode table matches the requested split pattern's class enum. */
+    if (pattern == BPE_PATTERN_QWEN2) {
+        if (bpe_probe_u16_cls(u16_stage1, u16_stage2, 'A') != BPE_CLS_LETTER ||
+            bpe_probe_u16_cls(u16_stage1, u16_stage2, 'a') != BPE_CLS_LETTER ||
+            bpe_probe_u16_cls(u16_stage1, u16_stage2, '0') != BPE_CLS_NUMBER ||
+            bpe_probe_u16_cls(u16_stage1, u16_stage2, ' ') != BPE_CLS_SPACE  ||
+            bpe_probe_u16_cls(u16_stage1, u16_stage2, '\n') != BPE_CLS_NEWLINE) {
+            return NULL;
+        }
+    } else {
+        if (bpe_probe_u16_cls(u16_stage1, u16_stage2, 'A') != BPE_O_UPPER   ||
+            bpe_probe_u16_cls(u16_stage1, u16_stage2, 'a') != BPE_O_LOWER   ||
+            bpe_probe_u16_cls(u16_stage1, u16_stage2, '0') != BPE_O_NUMBER  ||
+            bpe_probe_u16_cls(u16_stage1, u16_stage2, ' ') != BPE_O_SPACE   ||
+            bpe_probe_u16_cls(u16_stage1, u16_stage2, '\n') != BPE_O_NEWLINE ||
+            bpe_probe_u16_cls(u16_stage1, u16_stage2, 0x0301u) != BPE_O_MARK) {
+            return NULL;
+        }
     }
 
     bpe_model_t *m = (bpe_model_t *)calloc(1, sizeof(bpe_model_t));
     if (!m) return NULL;
 
-    m->nfc_mask      = has_nfc ? BPE_FLAG_NFC_UNSAFE : 0u;
-    m->added_len1_id = -1;
+    m->nfc_mask           = has_nfc ? BPE_FLAG_NFC_UNSAFE : 0u;
+    m->pattern            = pattern;
+    m->ignore_merges      = ignore_merges ? 1 : 0;
     m->added_single_first = -1;
 
 #if BPE_HAVE_X86_AVX2_TARGET
@@ -1503,17 +2119,27 @@ bpe_model_t *bpe_model_create(
     m->use_avx2 = 0;
 #endif
 
-    for (int c = 0; c < 128; c++) {
-        int is_letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-        m->ascii_class[c] = is_letter ? BPE_CLS_LETTER
-                          : (c >= '0' && c <= '9') ? BPE_CLS_NUMBER
-                          : (c == '\r' || c == '\n') ? BPE_CLS_NEWLINE
-                          : (c == ' ' || (c >= '\t' && c <= '\f')) ? BPE_CLS_SPACE
-                          : BPE_CLS_OTHER;
+    if (pattern == BPE_PATTERN_QWEN2) {
+        for (int c = 0; c < 128; c++) {
+            int is_letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+            m->ascii_class[c] = is_letter ? BPE_CLS_LETTER
+                              : (c >= '0' && c <= '9') ? BPE_CLS_NUMBER
+                              : (c == '\r' || c == '\n') ? BPE_CLS_NEWLINE
+                              : (c == ' ' || (c >= '\t' && c <= '\f')) ? BPE_CLS_SPACE
+                              : BPE_CLS_OTHER;
+        }
+    } else {
+        for (int c = 0; c < 128; c++) {
+            m->ascii_class[c] = (c >= 'A' && c <= 'Z') ? BPE_O_UPPER
+                              : (c >= 'a' && c <= 'z') ? BPE_O_LOWER
+                              : (c >= '0' && c <= '9') ? BPE_O_NUMBER
+                              : (c == '\r' || c == '\n') ? BPE_O_NEWLINE
+                              : (c == ' ' || (c >= '\t' && c <= '\f')) ? BPE_O_SPACE
+                              : BPE_O_OTHER;
+        }
     }
     memcpy(m->byte_ids, byte_ids, 256 * sizeof(int32_t));
 
-    /* Copy 2-stage Unicode 16.0 table so caller need not pin table memory. */
     size_t s2_bytes = (size_t)u16_n_blocks * BPE_U16_BLOCK_SIZE;
     m->u16_stage1 = (uint8_t *)malloc(BPE_U16_STAGE1_SIZE);
     m->u16_stage2 = (uint8_t *)malloc(s2_bytes);
@@ -1525,8 +2151,6 @@ bpe_model_t *bpe_model_create(
     memcpy(m->u16_stage2, u16_stage2, s2_bytes);
     m->u16_n_blocks = u16_n_blocks;
 
-    /* Build compact merge hash table (4 MiB for Qwen3's 151,387 merges, load factor 57.8%).
-     * Duplicate (left, right) pairs overwrite in rank order (last wins, matching tokenizers). */
     uint64_t mcap = bpe_pow2_for_load75((uint64_t)n_merges);
     if (mcap == 0) {
         bpe_model_free(m);
@@ -1548,7 +2172,6 @@ bpe_model_t *bpe_model_create(
         m->merges[h] = (bpe_merge_entry_t){key, (int32_t)r, merge_out[r]};
     }
 
-    /* Inspect & index added tokens; verify the '<' plain-ASCII assumption for inline folding. */
     if (n_added == 0) {
         m->added_mode = BPE_ADDED_MODE_NONE;
         return m;
@@ -1569,7 +2192,7 @@ bpe_model_t *bpe_model_create(
     m->added_bytes[total_added_bytes] = 0;
     m->n_added = n_added;
 
-    int all_lt_plain_ascii = 1;
+    int all_other_plain_ascii = 1;
     int distinct_first = 0;
     const uint8_t complex_flags = BPE_ADDED_FLAG_NORMALIZED | BPE_ADDED_FLAG_LSTRIP |
                                   BPE_ADDED_FLAG_RSTRIP | BPE_ADDED_FLAG_SINGLE_WORD;
@@ -1586,85 +2209,71 @@ bpe_model_t *bpe_model_create(
         m->added_entries[a] = (bpe_added_entry_t){off, alen, added_ids[a], fl};
 
         if (fl & BPE_ADDED_FLAG_NORMALIZED) m->added_has_normalized = 1;
-        if (alen == 0) {
-            /* Empty added tokens are ignored by tokenizers; keep safe. */
-            continue;
-        }
+        if (alen == 0) continue;
+
         uint8_t first = m->added_bytes[off];
         if (!m->added_first[first]) {
             m->added_first[first] = 1;
+            if (distinct_first < 2) m->added_trig[distinct_first] = first;
             distinct_first++;
             m->added_single_first = (distinct_first == 1) ? (int32_t)first : -1;
         }
-        if ((fl & complex_flags) != 0 || first != '<') {
-            all_lt_plain_ascii = 0;
+        /* Inline trie invariant: every non-empty added token is plain ASCII with no strip/single_word/
+         * normalized flags, and starts with a CLS_OTHER byte (0 in all 3 patterns) other than '\''
+         * (contraction introducer) and '/' (Alt 4 [\r\n/]* tail). */
+        if ((fl & complex_flags) != 0 || first >= 0x80u ||
+            m->ascii_class[first] != 0u || first == '\'' || first == '/') {
+            all_other_plain_ascii = 0;
         } else {
             for (int32_t j = 0; j < alen; j++) {
                 if (m->added_bytes[off + j] >= 0x80u) {
-                    all_lt_plain_ascii = 0;
+                    all_other_plain_ascii = 0;
                     break;
                 }
             }
         }
     }
+    m->added_n_triggers = distinct_first;
 
     qsort(m->added_entries, (size_t)n_added, sizeof(bpe_added_entry_t), bpe_cmp_added_desc_len);
 
-    if (all_lt_plain_ascii) {
-        /* Bucket added tokens (len >= 2) by second byte, descending length inside each bucket. */
-        uint16_t bkt_counts[256] = {0};
-        uint32_t total_len2 = 0;
-        for (int32_t a = 0; a < n_added; a++) {
-            int32_t alen = m->added_entries[a].len;
-            if (alen == 1) {
-                if (m->added_len1_id < 0) {
-                    m->added_len1_id    = m->added_entries[a].id;
-                    m->added_len1_flags = m->added_entries[a].flags;
-                }
-            } else if (alen >= 2) {
-                uint8_t b1 = m->added_bytes[m->added_entries[a].offset + 1];
-                if (bkt_counts[b1] == UINT16_MAX || total_len2 >= UINT16_MAX) {
-                    all_lt_plain_ascii = 0;
-                    break;
-                }
-                bkt_counts[b1]++;
-                total_len2++;
-            }
-        }
-        if (all_lt_plain_ascii) {
-            if (total_len2 > 0) {
-                m->added_by_second = (bpe_added_entry_t *)malloc(total_len2 * sizeof(bpe_added_entry_t));
-                if (!m->added_by_second) {
-                    bpe_model_free(m);
-                    return NULL;
-                }
-            }
-            uint16_t cursor[256];
-            uint16_t run = 0;
-            for (int b = 0; b < 256; b++) {
-                m->added_bkt_start[b] = run;
-                m->added_bkt_count[b] = bkt_counts[b];
-                m->added_second[b]    = bkt_counts[b] > 0 ? 1u : 0u;
-                cursor[b]             = run;
-                run                   = (uint16_t)(run + bkt_counts[b]);
-            }
-            /* added_entries is already sorted by descending len, so preserving order keeps
-             * descending len within every bucket (ensuring LeftmostLongest on first hit). */
-            for (int32_t a = 0; a < n_added; a++) {
-                if (m->added_entries[a].len >= 2) {
-                    uint8_t b1 = m->added_bytes[m->added_entries[a].offset + 1];
-                    m->added_by_second[cursor[b1]++] = m->added_entries[a];
-                }
-            }
-            m->added_mode = BPE_ADDED_MODE_LT_INLINE;
+    if (all_other_plain_ascii && distinct_first > 0) {
+        if (bpe_build_added_trie(m) == 0) {
+            m->added_mode = BPE_ADDED_MODE_OTHER_INLINE;
         } else {
             m->added_mode = BPE_ADDED_MODE_FALLBACK;
         }
+    } else if (distinct_first == 0 && !m->added_has_normalized) {
+        m->added_mode = BPE_ADDED_MODE_NONE;
     } else {
         m->added_mode = BPE_ADDED_MODE_FALLBACK;
     }
 
     return m;
+}
+
+bpe_model_t *bpe_model_create(
+    const int32_t *byte_ids,
+    const int32_t *merge_left,
+    const int32_t *merge_right,
+    const int32_t *merge_out,
+    int64_t        n_merges,
+    const uint8_t *added_bytes,
+    const int32_t *added_offsets,
+    const int32_t *added_ids,
+    const uint8_t *added_flags,
+    int32_t        n_added,
+    const uint8_t *u16_stage1,
+    const uint8_t *u16_stage2,
+    uint32_t       u16_n_blocks,
+    int32_t        has_nfc
+) {
+    return bpe_model_create_ex(
+        byte_ids, merge_left, merge_right, merge_out, n_merges,
+        added_bytes, added_offsets, added_ids, added_flags, n_added,
+        u16_stage1, u16_stage2, u16_n_blocks, has_nfc,
+        BPE_PATTERN_QWEN2, 0
+    );
 }
 
 typedef struct {
@@ -1725,55 +2334,55 @@ int64_t bpe_model_build_vocab(
     }
     if (max_arena_bytes > (uint64_t)UINT32_MAX) return BPE_ERR_NOMEM;
 
-    uint8_t *is_self = (uint8_t *)calloc(n_tokens > 0 ? (size_t)n_tokens : 1u, 1);
-    if (!is_self) return BPE_ERR_NOMEM;
+    uint8_t *is_self = NULL;
+    if (!m->ignore_merges) {
+        is_self = (uint8_t *)calloc(n_tokens > 0 ? (size_t)n_tokens : 1u, 1);
+        if (!is_self) return BPE_ERR_NOMEM;
 
-    /* Phase 1: parallel BPE self-token verification across n_threads pthreads. */
-    int32_t use_threads = n_threads;
-    int64_t max_useful = (n_tokens / 1024) + 1;
-    if ((int64_t)use_threads > max_useful) use_threads = (int32_t)max_useful;
-    if (use_threads < 1) use_threads = 1;
+        int32_t use_threads = n_threads;
+        int64_t max_useful = (n_tokens / 1024) + 1;
+        if ((int64_t)use_threads > max_useful) use_threads = (int32_t)max_useful;
+        if (use_threads < 1) use_threads = 1;
 
-    int32_t verify_err = BPE_OK;
-    if (use_threads == 1) {
-        bpe_self_task_t task = {m, tokens, offsets, ids, is_self, 0, n_tokens, BPE_OK};
-        bpe_verify_self_worker(&task);
-        verify_err = task.err;
-    } else {
-        pthread_t       *ths = (pthread_t *)calloc((size_t)use_threads, sizeof(pthread_t));
-        uint8_t         *st  = (uint8_t *)calloc((size_t)use_threads, 1);
-        bpe_self_task_t *ts  = (bpe_self_task_t *)calloc((size_t)use_threads, sizeof(bpe_self_task_t));
-        if (!ths || !st || !ts) {
-            free(ths); free(st); free(ts); free(is_self);
-            return BPE_ERR_NOMEM;
+        int32_t verify_err = BPE_OK;
+        if (use_threads == 1) {
+            bpe_self_task_t task = {m, tokens, offsets, ids, is_self, 0, n_tokens, BPE_OK};
+            bpe_verify_self_worker(&task);
+            verify_err = task.err;
+        } else {
+            pthread_t       *ths = (pthread_t *)calloc((size_t)use_threads, sizeof(pthread_t));
+            uint8_t         *st  = (uint8_t *)calloc((size_t)use_threads, 1);
+            bpe_self_task_t *ts  = (bpe_self_task_t *)calloc((size_t)use_threads, sizeof(bpe_self_task_t));
+            if (!ths || !st || !ts) {
+                free(ths); free(st); free(ts); free(is_self);
+                return BPE_ERR_NOMEM;
+            }
+            int64_t chunk = (n_tokens + use_threads - 1) / use_threads;
+            for (int32_t t = 0; t < use_threads; t++) {
+                int64_t s = (int64_t)t * chunk;
+                int64_t e = s + chunk;
+                if (s > n_tokens) s = n_tokens;
+                if (e > n_tokens) e = n_tokens;
+                ts[t] = (bpe_self_task_t){m, tokens, offsets, ids, is_self, s, e, BPE_OK};
+            }
+            for (int32_t t = 1; t < use_threads; t++) {
+                st[t] = (pthread_create(&ths[t], NULL, bpe_verify_self_worker, &ts[t]) == 0) ? 1 : 0;
+                if (!st[t]) bpe_verify_self_worker(&ts[t]);
+            }
+            bpe_verify_self_worker(&ts[0]);
+            for (int32_t t = 1; t < use_threads; t++) {
+                if (st[t]) pthread_join(ths[t], NULL);
+                if (ts[t].err != BPE_OK && verify_err == BPE_OK) verify_err = ts[t].err;
+            }
+            if (ts[0].err != BPE_OK && verify_err == BPE_OK) verify_err = ts[0].err;
+            free(ths); free(st); free(ts);
         }
-        int64_t chunk = (n_tokens + use_threads - 1) / use_threads;
-        for (int32_t t = 0; t < use_threads; t++) {
-            int64_t s = (int64_t)t * chunk;
-            int64_t e = s + chunk;
-            if (s > n_tokens) s = n_tokens;
-            if (e > n_tokens) e = n_tokens;
-            ts[t] = (bpe_self_task_t){m, tokens, offsets, ids, is_self, s, e, BPE_OK};
+        if (verify_err != BPE_OK) {
+            free(is_self);
+            return verify_err;
         }
-        for (int32_t t = 1; t < use_threads; t++) {
-            st[t] = (pthread_create(&ths[t], NULL, bpe_verify_self_worker, &ts[t]) == 0) ? 1 : 0;
-            if (!st[t]) bpe_verify_self_worker(&ts[t]);
-        }
-        bpe_verify_self_worker(&ts[0]);
-        for (int32_t t = 1; t < use_threads; t++) {
-            if (st[t]) pthread_join(ths[t], NULL);
-            if (ts[t].err != BPE_OK && verify_err == BPE_OK) verify_err = ts[t].err;
-        }
-        if (ts[0].err != BPE_OK && verify_err == BPE_OK) verify_err = ts[0].err;
-        free(ths); free(st); free(ts);
     }
 
-    if (verify_err != BPE_OK) {
-        free(is_self);
-        return verify_err;
-    }
-
-    /* Phase 2: pack into compact 4 MiB 16-byte VocabSlot table + arena for len > 8. */
     uint64_t vcap = bpe_pow2_for_load75(n_multi);
     if (vcap == 0) {
         free(is_self);
@@ -1797,7 +2406,7 @@ int64_t bpe_model_build_vocab(
         if (len < 2 || len > BPE_VOCAB_MAX_KEY_LEN) continue;
 
         const uint8_t *p = tokens + off;
-        uint32_t self_bit = is_self[k] ? BPE_VOCAB_META_IS_SELF : 0u;
+        uint32_t self_bit = (m->ignore_merges || is_self[k]) ? BPE_VOCAB_META_IS_SELF : 0u;
 
         if (len <= BPE_L1_KEY_MAX) {
             uint64_t key = bpe_load_key8(p, len, tok_end);
@@ -1812,8 +2421,6 @@ int64_t bpe_model_build_vocab(
                     break;
                 }
                 if ((meta & BPE_VOCAB_LEN_MASK) == (uint32_t)len && vtbl[slot].u.inline_bytes == key) {
-                    /* Duplicate decoded bytes (e.g. non-ByteLevel vocab char replaced with '?'):
-                     * an is_self=1 entry always wins; an is_self=0 entry never clobbers is_self=1. */
                     if (self_bit && !(meta & BPE_VOCAB_META_IS_SELF)) {
                         vtbl[slot].id   = (uint32_t)ids[k];
                         vtbl[slot].meta = (uint32_t)len | BPE_VOCAB_META_IS_SELF;
@@ -1871,8 +2478,17 @@ void bpe_model_free(bpe_model_t *m) {
     free(m->vocab_arena);
     free(m->added_bytes);
     free(m->added_entries);
-    free(m->added_by_second);
+    free(m->trie_nodes);
+    free(m->trie_edges);
     free(m);
+}
+
+int32_t bpe_model_pattern(const bpe_model_t *m) {
+    return m ? m->pattern : -1;
+}
+
+int32_t bpe_model_ignore_merges(const bpe_model_t *m) {
+    return m ? m->ignore_merges : 0;
 }
 
 int32_t bpe_model_added_mode(const bpe_model_t *m) {

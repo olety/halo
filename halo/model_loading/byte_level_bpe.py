@@ -1,8 +1,8 @@
-"""A C encoder of byte-level BPE tokenizers with the Qwen2 pre-tokenizer, for the raw-text bake: the ids
-:func:`encode_texts` gives, from ``byte_level_bpe.c`` compiled once per process into a temporary directory removed as
-soon as the library is loaded. It encodes an Arrow string column on threads; a row it cannot prove it reproduces (a code
-point NFC may change, invalid UTF-8, an added token it does not match itself) goes whole through the Rust backend. A
-tokenizer it does not cover, or a host without a C compiler, keeps the Rust backend, with a warning."""
+"""A C encoder of byte-level BPE tokenizers whose pre-tokenizer is a regex Split it lexes, for the raw-text bake: the
+ids :func:`encode_texts` gives, from ``byte_level_bpe.c`` compiled once per process into a temporary directory removed
+as soon as the library is loaded. It encodes an Arrow string column on threads; a row it cannot prove it reproduces
+(invalid UTF-8, an added token it does not match itself) goes whole through the Rust backend. Another tokenizer, or a
+host without a C compiler, keeps the Rust backend, with a warning."""
 
 import concurrent.futures
 import contextlib
@@ -38,12 +38,14 @@ logger = logging.getLogger(__name__)
 QWEN2_SPLIT_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
-# The pre-tokenizer steps and BPE settings the C encoder reproduces, key by key.
-_PRE_TOKENIZER_STEPS = (
-    {"type": "Split", "pattern": {"Regex": QWEN2_SPLIT_PATTERN}, "behavior": "Isolated", "invert": False},
-    {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False},
-)
-_BPE_SETTINGS = {"type": "BPE", "dropout": None, "byte_fallback": False, "ignore_merges": False}
+# Each Split regex the C encoder lexes: byte_level_bpe.h's pattern number and the Unicode class set it reads.
+_SPLIT_PATTERNS = {QWEN2_SPLIT_PATTERN: (0, "qwen2")}
+# The two pre-tokenizer steps and the BPE settings the C encoder reproduces, key by key.
+_SPLIT_STEP = {"type": "Split", "behavior": "Isolated", "invert": False}
+_BYTE_LEVEL_STEP = {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False}
+_BPE_SETTINGS = {"type": "BPE", "dropout": None, "byte_fallback": False}
+# The longest vocabulary entry, in bytes, the C token table holds.
+_LONGEST_TOKEN = 65535
 _SOURCE = Path(__file__).with_suffix(".c")
 # The encoder builds prebuild_byte_level_bpe_encoder started; the next resolve or join takes them.
 _prebuilds: list["_Prebuild"] = []
@@ -54,13 +56,14 @@ _compile_lock = threading.Lock()
 _compile: concurrent.futures.Future | None = None
 _P, _I64, _I32, _U32 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32, ctypes.c_uint32
 _SIGNATURES = {
-    "bpe_model_create": (_P, [_P, _P, _P, _P, _I64, _P, _P, _P, _P, _I32, _P, _P, _U32, _I32]),
+    "bpe_model_create_ex": (_P, [_P, _P, _P, _P, _I64, _P, _P, _P, _P, _I32, _P, _P, _U32, _I32, _I32, _I32]),
     "bpe_model_build_vocab": (_I64, [_P, _P, _P, _P, _I64, _I32]),
     "bpe_model_free": (None, [_P]),
     "bpe_encode_chunks": (_I32, [_P, _P, _I32, _P, _P, _P, _I32]),
 }
-# byte_level_bpe.h's status codes and added-token flags.
+# byte_level_bpe.h's status codes, the fallback reason of a code point NFC may change, and added-token flags.
 _STATUS_NO_MEMORY = -2
+_FALLBACK_NFC_UNSAFE = 1
 _ADDED_FLAGS = (("special", 1), ("normalized", 2), ("lstrip", 4), ("rstrip", 8), ("single_word", 16))
 # Row ranges per thread an encode cuts its rows into; the threads take them in turn.
 _RANGES_PER_THREAD = 4
@@ -71,7 +74,14 @@ _RANGE_BYTES = 1 << 30
 class _EncodeOptions(ctypes.Structure):
     """byte_level_bpe.h's ``bpe_encode_opts_t``."""
 
-    _fields_ = [("eos", _P), ("n_eos", _I64), ("cap", _I64), ("has_cap", _I32), ("encode_special_tokens", _I32)]
+    _fields_ = [
+        ("eos", _P),
+        ("n_eos", _I64),
+        ("cap", _I64),
+        ("has_cap", _I32),
+        ("encode_special_tokens", _I32),
+        ("text_is_nfc", _I32),
+    ]
 
 
 class _RangeOutput(ctypes.Structure):
@@ -105,8 +115,15 @@ def _byte_characters() -> list[str]:
     return [characters[byte] for byte in range(256)]
 
 
-# A vocabulary entry's characters back to its bytes, each as the Latin-1 character of that byte.
-_BYTE_OF_CHARACTER = str.maketrans({character: chr(byte) for byte, character in enumerate(_byte_characters())})
+def _byte_of_code_point() -> np.ndarray:
+    """Each code point up to the last byte character's: the byte it stands for, or -1."""
+    characters = _byte_characters()
+    table = np.full(max(map(ord, characters)) + 1, -1, np.int16)
+    table[[ord(character) for character in characters]] = np.arange(256)
+    return table
+
+
+_BYTE_OF_CODE_POINT = _byte_of_code_point()
 
 
 def _merge_pairs(model: dict) -> list[list[str]]:
@@ -139,21 +156,41 @@ def _unsupported_reason(spec: dict) -> str | None:
     return _gate(spec)[0]
 
 
+def _split_pattern(spec: dict) -> str | None:
+    """The regex of the tokenizer's Split step where its pre-tokenizer is a Split the C encoder lexes followed by a
+    ByteLevel without its own regex, else None."""
+    pre = spec.get("pre_tokenizer") or {}
+    steps = pre.get("pretokenizers") or []
+    if pre.get("type") != "Sequence" or len(steps) != 2:
+        return None
+    wanted = zip(steps, (_SPLIT_STEP, _BYTE_LEVEL_STEP), strict=True)
+    if any(step.get(k) != v for step, want in wanted for k, v in want.items()):
+        return None
+    pattern = (steps[0].get("pattern") or {}).get("Regex")
+    return pattern if pattern in _SPLIT_PATTERNS else None
+
+
 def _gate(spec: dict) -> tuple[str | None, np.ndarray | None]:
     """:func:`_unsupported_reason`, and the merge ids it read on the way (None until it reads them), so a build reads
     them once."""
     # Truncation and padding set on the backend need no refusal: encode_texts clears both before every encode.
-    model, pre = spec["model"], spec.get("pre_tokenizer") or {}
-    steps, vocab = pre.get("pretokenizers") or [], model["vocab"]
+    model = spec["model"]
+    vocab = model["vocab"]
     if spec.get("normalizer") not in (None, {"type": "NFC"}):
         return f"its normalizer {spec['normalizer'].get('type')} is neither NFC nor absent", None
-    shaped = pre.get("type") == "Sequence" and len(steps) == 2
-    if not shaped or any(
-        step.get(k) != v for step, want in zip(steps, _PRE_TOKENIZER_STEPS, strict=True) for k, v in want.items()
+    if _split_pattern(spec) is None:
+        return (
+            "its pre-tokenizer is not a regex Split the C encoder lexes, then a ByteLevel without its own regex",
+            None,
+        )
+    if (
+        any(model.get(k) != v for k, v in _BPE_SETTINGS.items())
+        or model.get("continuing_subword_prefix")
+        or not isinstance(model.get("ignore_merges", False), bool)
     ):
-        return "its pre-tokenizer is not Qwen2's regex Split followed by a ByteLevel without its own regex", None
-    if any(model.get(k) != v for k, v in _BPE_SETTINGS.items()) or model.get("continuing_subword_prefix"):
-        return "its model is not a plain BPE (dropout, byte fallback, ignored merges or a subword prefix)", None
+        return "its model is not a plain BPE (dropout, byte fallback or a subword prefix)", None
+    if model.get("ignore_merges") and max(map(len, vocab), default=0) > _LONGEST_TOKEN:
+        return f"it ignores merges and holds a vocabulary entry past {_LONGEST_TOKEN} bytes", None
     if model.get("end_of_word_suffix") or not set(_byte_characters()) <= vocab.keys():
         return "its BPE appends an end-of-word suffix or lacks a byte", None
     merges = _merge_ids(model)
@@ -216,14 +253,31 @@ def _addresses(*arrays: np.ndarray) -> list[int]:
     return [array.ctypes.data for array in arrays]
 
 
+def _token_table(vocab: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The vocabulary entries of two or more byte characters as their bytes back to back, their int64 offsets and their
+    ids. An entry holding another character never comes out of the byte-level BPE, and is left out."""
+    code_points = np.frombuffer("".join(vocab).encode("utf-32-le", "surrogatepass"), np.uint32)
+    sizes = np.fromiter(map(len, vocab), np.int64, len(vocab))
+    known = code_points < len(_BYTE_OF_CODE_POINT)
+    as_bytes = np.full(len(code_points), -1, np.int16)
+    as_bytes[known] = _BYTE_OF_CODE_POINT[code_points[known]]
+    starts = np.concatenate(([0], np.cumsum(sizes)[:-1]))
+    clean = np.ones(len(vocab), bool)
+    filled = sizes > 0
+    clean[filled] = np.logical_and.reduceat(as_bytes >= 0, starts[filled])
+    keep = clean & (sizes > 1)
+    tokens = as_bytes[np.repeat(keep, sizes)].astype(np.uint8)
+    offsets = np.concatenate(([0], np.cumsum(sizes[keep])))
+    return tokens, offsets, np.fromiter(vocab.values(), np.int32, len(vocab))[keep]
+
+
 def _encoder_tables(spec: dict, merges: np.ndarray | None = None) -> dict:
-    """The arrays the C model is built from, of a tokenizer serialization the gate passed. A vocabulary entry holding a
-    character outside the byte table reads as other bytes; the C side keeps a token only where those bytes' own BPE
-    gives its id, so the token table holds exact ids either way."""
-    vocab, added = spec["model"]["vocab"], spec["added_tokens"]
+    """The arrays and settings the C model is built from, of a tokenizer serialization the gate passed."""
+    vocab, added, model = spec["model"]["vocab"], spec["added_tokens"], spec["model"]
     contents = [token["content"].encode() for token in added]
-    tokens = "".join(vocab).translate(_BYTE_OF_CHARACTER).encode("latin-1", "replace")
     flags = [sum(bit for flag, bit in _ADDED_FLAGS if token[flag]) for token in added]
+    tokens, token_offsets, token_ids = _token_table(vocab)
+    pattern, classes = _SPLIT_PATTERNS[_split_pattern(spec)]
     return {
         "byte_ids": np.array([vocab[character] for character in _byte_characters()], np.int32),
         "merges": (_merge_ids(spec["model"]) if merges is None else merges).astype(np.int32),
@@ -232,9 +286,13 @@ def _encoder_tables(spec: dict, merges: np.ndarray | None = None) -> dict:
         "added_ids": np.array([token["id"] for token in added] or [0], np.int32),
         "added_flags": np.array(flags or [0], np.uint8),
         "has_nfc": spec.get("normalizer") == {"type": "NFC"},
-        "tokens": np.frombuffer(tokens + b"\0", np.uint8),
-        "token_offsets": np.array([0, *itertools.accumulate(map(len, vocab))], np.int64),
-        "token_ids": np.fromiter(vocab.values(), np.int32, len(vocab)),
+        "pattern": pattern,
+        "classes": classes,
+        "ignore_merges": bool(model.get("ignore_merges", False)),
+        "tokens": np.concatenate((tokens, np.zeros(1, np.uint8))),
+        "token_offsets": token_offsets,
+        "token_ids": token_ids,
+        "largest_id": max(max(vocab.values(), default=0), *(token["id"] for token in added), 0),
         "added_tokens": sorted(
             (token["id"], token["content"], *(token[flag] for flag, _ in _ADDED_FLAGS)) for token in added
         ),
@@ -262,8 +320,8 @@ class ByteLevelBpeEncoder:
 
     def __init__(self, tokenizer: PreTrainedTokenizer, tables: dict, library: ctypes.CDLL, identity: str):
         merges, added, added_offsets = tables["merges"], tables["added"], tables["added_offsets"]
-        stage1, stage2, blocks = load_unicode_tables()
-        model = library.bpe_model_create(
+        stage1, stage2, blocks = load_unicode_tables(tables["classes"])
+        model = library.bpe_model_create_ex(
             *_addresses(tables["byte_ids"], *merges),
             merges.shape[1],
             *_addresses(added, added_offsets, tables["added_ids"], tables["added_flags"]),
@@ -272,17 +330,22 @@ class ByteLevelBpeEncoder:
             stage2,
             blocks,
             int(tables["has_nfc"]),
+            tables["pattern"],
+            int(tables["ignore_merges"]),
         )
         if not model:
-            raise MemoryError("bpe_model_create could not allocate the encoder's tables")
+            raise MemoryError("bpe_model_create_ex could not allocate the encoder's tables")
         weakref.finalize(self, library.bpe_model_free, model)
         token_ids = tables["token_ids"]
         token_table = _addresses(tables["tokens"], tables["token_offsets"], token_ids)
         if library.bpe_model_build_vocab(model, *token_table, len(token_ids), available_cpu_count()) < 0:
             raise MemoryError("bpe_model_build_vocab could not allocate the encoder's token table")
         self._tokenizer, self._library, self._model = tokenizer, library, model
-        self._added_tokens, self.identity = tables["added_tokens"], identity
-        self.largest_id = max(int(token_ids.max(initial=0)), *(token[0] for token in self._added_tokens), 0)
+        self._added_tokens, self.identity, self.largest_id = tables["added_tokens"], identity, tables["largest_id"]
+        # A row the C side leaves for a code point NFC may change is normalized here and encoded in C again, unless it
+        # holds a character an added token starts with (NFC could join it to the text before or after).
+        self._normalizer = tokenizer.backend_tokenizer.normalizer if tables["has_nfc"] else None
+        self._added_first = frozenset(token[1][:1] for token in self._added_tokens if token[1])
 
     def encode_column(
         self, column: pa.Array | pa.ChunkedArray, eos: list[int], cap: int | None, threads: int
@@ -311,15 +374,24 @@ class ByteLevelBpeEncoder:
         # byte_level_bpe.h's bpe_str_t per row: its first byte's address and its length.
         rows = np.empty((len(starts), 2), np.int64)
         rows[:, 0], rows[:, 1] = data.ctypes.data + starts, ends - starts
+        bounds, outputs, buffers = self._encode_rows(rows, eos, cap, threads, text_is_nfc=False)
+        return self._assemble(data, starts, ends, eos, cap, threads, bounds, outputs, buffers)
+
+    def _encode_rows(
+        self, rows: np.ndarray, eos: list[int], cap: int | None, threads: int, text_is_nfc: bool
+    ) -> tuple[list[int], ctypes.Array, list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
+        """``rows`` (bpe_str_t pairs) encoded in C, in row ranges on ``threads`` threads: the ranges' bounds, their
+        outputs, and their ids, offsets, fallback rows and fallback reasons."""
         bounds = _row_ranges(rows[:, 1], threads)
         outputs, buffers = (_RangeOutput * (len(bounds) - 1))(), []
         for index, (first, last) in enumerate(itertools.pairwise(bounds)):
             # Every byte gives at most one id, and every row its EOS ids: the range never outgrows its buffer.
             capacity = int(rows[first:last, 1].sum()) + (last - first) * len(eos)
-            ids, row_offsets, fallback = (
+            ids, row_offsets, fallback, reasons = (
                 np.empty(capacity, np.int32),
                 np.empty(last - first + 1, np.int32),
                 np.empty(last - first, np.int64),
+                np.empty(last - first, np.uint8),
             )
             outputs[index] = _RangeOutput(
                 first,
@@ -329,14 +401,14 @@ class ByteLevelBpeEncoder:
                 0,
                 row_offsets.ctypes.data,
                 fallback.ctypes.data,
-                None,
+                reasons.ctypes.data,
                 last - first,
             )
-            buffers.append((ids, row_offsets, fallback))
+            buffers.append((ids, row_offsets, fallback, reasons))
         eos_ids = np.array(eos or [0], np.int32)
         bounded = 0 if cap is None else min(max(cap, -(2**62)), 2**62)
         special = int(bool(getattr(self._tokenizer, "split_special_tokens", False)))
-        options = _EncodeOptions(eos_ids.ctypes.data, len(eos), bounded, cap is not None, special)
+        options = _EncodeOptions(eos_ids.ctypes.data, len(eos), bounded, cap is not None, special, text_is_nfc)
         status = self._library.bpe_encode_chunks(
             self._model,
             None,
@@ -350,7 +422,7 @@ class ByteLevelBpeEncoder:
             raise MemoryError("the C encoder could not allocate its workers")
         if status < 0:
             raise RuntimeError(f"the C encoder refused a row range (status {status})")
-        return self._assemble(data, starts, ends, eos, cap, threads, bounds, outputs, buffers)
+        return bounds, outputs, buffers
 
     def _assemble(
         self,
@@ -362,31 +434,30 @@ class ByteLevelBpeEncoder:
         threads: int,
         bounds: list[int],
         outputs: ctypes.Array,
-        buffers: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+        buffers: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
     ) -> tuple[np.ndarray, np.ndarray]:
-        """The C rows and the rows it left to the Rust backend, in order, kept where not empty: ids back to back and
-        int64 offsets. The C rows' runs are copied on threads (numpy releases the GIL for a plain copy)."""
-        lengths = np.concatenate([np.diff(row_offsets).astype(np.int64) for _, row_offsets, _ in buffers])
+        """The C rows and the rows it left (:meth:`_encode_fallbacks`), in order, kept where not empty: ids back to back
+        and int64 offsets. The C rows' runs are copied on threads (numpy releases the GIL for a plain copy)."""
+        lengths = np.concatenate([np.diff(row_offsets).astype(np.int64) for _, row_offsets, _, _ in buffers])
         longest = max(output.longest_uncut for output in outputs)
-        fallback_rows = np.concatenate(
-            [fallback[: output.n_fallback] for output, (_, _, fallback) in zip(outputs, buffers, strict=True)]
+        fallback_rows, reasons = (
+            np.concatenate([buffer[: output.n_fallback] for output, buffer in zip(outputs, column, strict=True)])
+            for column in ([b[2] for b in buffers], [b[3] for b in buffers])
         )
         spliced = {}
         if len(fallback_rows):
             texts = [
                 data[a:b].tobytes().decode() for a, b in zip(starts[fallback_rows], ends[fallback_rows], strict=True)
             ]
-            step = -(-len(texts) // threads)
-            batches = [texts[index : index + step] for index in range(0, len(texts), step)]
-            encoded = [ids for batch in encode_text_batches(self._tokenizer, batches, threads) for ids in batch]
-            for row, full in zip(fallback_rows.tolist(), encoded, strict=True):
-                longest = max(longest, len(full))
-                spliced[row] = np.array((full if cap is None else full[:cap]) + eos, np.int32)
-                lengths[row] = len(spliced[row])
+            encoded, longest_left = self._encode_fallbacks(texts, reasons, eos, cap, threads)
+            longest = max(longest, longest_left)
+            for row, kept in zip(fallback_rows.tolist(), encoded, strict=True):
+                spliced[row] = kept
+                lengths[row] = len(kept)
         out_offsets = np.concatenate(([0], np.cumsum(lengths[lengths > 0])))
         ids = np.empty(int(out_offsets[-1]), np.int32)
         copies, position = [], 0
-        for (first, last), (range_ids, row_offsets, fallback), output in zip(
+        for (first, last), (range_ids, row_offsets, fallback, _), output in zip(
             itertools.pairwise(bounds), buffers, outputs, strict=True
         ):
             # The C rows between two rows the Rust backend took are one run of the range's ids.
@@ -405,6 +476,50 @@ class ByteLevelBpeEncoder:
                 done.result()
         self._tokenizer._eventual_warn_about_too_long_sequence(range(longest), None, True)
         return ids, out_offsets
+
+    def _encode_fallbacks(
+        self,
+        texts: list[str],
+        reasons: np.ndarray,
+        eos: list[int],
+        cap: int | None,
+        threads: int,
+    ) -> tuple[list[np.ndarray], int]:
+        """The rows the C encode left, each as ``ids[:cap] + eos``, and the longest of their uncut encodes. A
+        row left for a code point NFC may change, holding no character an added token starts with before or after NFC,
+        is normalized by the tokenizer's own normalizer (the Rust backend lexes that text) and encoded in C again; the
+        rest, and any row the C side leaves again, go through the Rust backend."""
+        normalized = {}
+        if self._normalizer is not None:
+            for index, (reason, text) in enumerate(zip(reasons.tolist(), texts, strict=True)):
+                if reason == _FALLBACK_NFC_UNSAFE and self._added_first.isdisjoint(text):
+                    nfc = self._normalizer.normalize_str(text)
+                    if self._added_first.isdisjoint(nfc):
+                        normalized[index] = nfc.encode()
+        encoded, longest = [None] * len(texts), 0
+        if normalized:
+            data = np.frombuffer(b"".join(normalized.values()) + b"\0", np.uint8)
+            sizes = np.fromiter(map(len, normalized.values()), np.int64, len(normalized))
+            rows = np.empty((len(sizes), 2), np.int64)
+            rows[:, 0], rows[:, 1] = data.ctypes.data + np.cumsum(sizes) - sizes, sizes
+            bounds, outputs, buffers = self._encode_rows(rows, eos, cap, threads, text_is_nfc=True)
+            left = {int(row) for output, b in zip(outputs, buffers, strict=True) for row in b[2][: output.n_fallback]}
+            indexes = list(normalized)
+            for (first, last), (ids, row_offsets, _, _) in zip(itertools.pairwise(bounds), buffers, strict=True):
+                for position, index in enumerate(indexes[first:last], start=first):
+                    if position not in left:
+                        low, high = row_offsets[position - first], row_offsets[position - first + 1]
+                        encoded[index] = ids[low:high].copy()
+            longest = max(output.longest_uncut for output in outputs)
+        rust = [index for index, kept in enumerate(encoded) if kept is None]
+        if rust:
+            step = -(-len(rust) // threads)
+            batches = [[texts[index] for index in rust[at : at + step]] for at in range(0, len(rust), step)]
+            whole = [ids for batch in encode_text_batches(self._tokenizer, batches, threads) for ids in batch]
+            for index, full in zip(rust, whole, strict=True):
+                longest = max(longest, len(full))
+                encoded[index] = np.array((full if cap is None else full[:cap]) + eos, np.int32)
+        return encoded, longest
 
     def __reduce__(self):
         return resolve_byte_level_bpe_encoder, (self._tokenizer,)

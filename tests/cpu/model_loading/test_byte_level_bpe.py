@@ -139,12 +139,21 @@ def test_simple_characters_encode_in_c_as_the_rust_backend(tokenizer, encoder, m
     assert sent == []
 
 
-def test_a_combining_mark_goes_to_rust_with_the_simple_character_before_it(tokenizer, encoder, monkeypatch):
-    marks = ["\u0301", "\u0338"]
+def test_a_row_with_a_combining_mark_is_normalized_and_encoded_in_c(tokenizer, encoder, monkeypatch):
+    marks = ["\u0301", "\u0338", "\u0301\u0327", "\u0327\u0301"]
     texts = [a + c + mark + b for c in _SIMPLE for mark in marks for a, b in (("x", " y"), (" ", "."), ("1", "1"))]
+    texts += ["\u212b and \u2126", "cafe\u0301 " * 400, "\u1100\u1161\u11a8 x", "e\u0301" * 50_000]
+    sent = _sent_to_rust(monkeypatch)
+    assert _rows(encoder, texts, threads=3) == encode_texts(tokenizer, texts)
+    assert sent == []
+
+
+def test_a_row_with_a_combining_mark_and_an_added_tokens_first_character_goes_to_rust(tokenizer, encoder, monkeypatch):
+    # NFC joins "<" and U+0338 into U+226E: matched before normalization, "<|im_end|>" would not be matched after it.
+    texts = ["x<|im_end|>\u0338", "<\u0338 a", "cafe\u0301 <think>"]
     sent = _sent_to_rust(monkeypatch)
     assert _rows(encoder, texts) == encode_texts(tokenizer, texts)
-    assert all(any(c + mark in span for span in sent) for c in _SIMPLE for mark in marks)
+    assert sent == texts
 
 
 def test_a_batch_holding_each_text_twice_encodes_both_copies_alike(tokenizer, encoder):
@@ -351,12 +360,12 @@ def test_an_encode_whose_rust_rows_raise_raises(tokenizer, monkeypatch):
         raise RuntimeError("the fallback encode failed")
 
     monkeypatch.setattr(byte_level_bpe, "encode_text_batches", failing)
-    # A combining accent may change under NFC: the C side hands that row to the Rust backend.
+    # A combining accent may change under NFC, and "<" may start an added token: the C side hands that row to Rust.
     with pytest.raises(RuntimeError, match="the fallback encode failed"):
-        _rows(encoder, ["cafe\u0301 beside ascii", "plain"], threads=2)
+        _rows(encoder, ["cafe\u0301 <think>", "plain"], threads=2)
     monkeypatch.undo()
-    assert _rows(encoder, ["cafe\u0301 beside ascii", "plain"], threads=2) == encode_texts(
-        tokenizer, ["cafe\u0301 beside ascii", "plain"]
+    assert _rows(encoder, ["cafe\u0301 <think>", "plain"], threads=2) == encode_texts(
+        tokenizer, ["cafe\u0301 <think>", "plain"]
     )
 
 
@@ -468,6 +477,14 @@ def test_the_token_table_takes_only_tokens_whose_own_bpe_gives_them(tokenizer):
     assert _rows(encoder, texts, threads=2) == encode_texts(tokenizer, texts)
 
 
+def test_the_token_table_holds_only_entries_of_byte_characters_as_their_bytes():
+    space, newline = byte_level_bpe._byte_characters()[32], byte_level_bpe._byte_characters()[10]
+    vocab = {"a": 0, f"{space}the": 1, "日本": 2, "": 3, f"x{newline}": 4, "ab\ud800": 5, "\u0100\u0101": 6}
+    tokens, offsets, ids = byte_level_bpe._token_table(vocab)
+    assert [tokens[a:b].tobytes() for a, b in itertools.pairwise(offsets)] == [b" the", b"x\n", b"\x00\x01"]
+    assert ids.tolist() == [1, 4, 6]
+
+
 def _bake_on_rank(rank: int, out: str) -> None:
     source = Dataset.from_dict({"text": _fuzz(2000, seed=3)})
     config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=2)
@@ -493,7 +510,7 @@ def test_a_tokenizer_of_another_shape_keeps_the_rust_backend_with_a_warning(toke
         assert resolve_byte_level_bpe_encoder(build_word_level_tokenizer(["w"])) is None
     assert "Rust backend alone: its normalizer NFKC is neither NFC nor absent." in caplog.text
     assert "Rust backend alone: its post-processor changes a sequence's ids with special tokens off." in caplog.text
-    assert "Rust backend alone: its pre-tokenizer is not Qwen2's regex Split" in caplog.text
+    assert "Rust backend alone: its pre-tokenizer is not a regex Split the C encoder lexes" in caplog.text
 
 
 _SPEC_CHANGES = {
@@ -504,6 +521,15 @@ _SPEC_CHANGES = {
     ),
     "id past int32": (lambda spec: spec["model"]["vocab"].update(zq=2**31), "its vocabulary holds ids outside int32"),
     "negative id": (lambda spec: spec["model"]["vocab"].update(zq=-1), "its vocabulary holds ids outside int32"),
+    "another regex": (
+        lambda spec: spec["pre_tokenizer"]["pretokenizers"][0]["pattern"].update(Regex=r"\s+|\S+"),
+        "its pre-tokenizer is not",
+    ),
+    "byte fallback": (lambda spec: spec["model"].update(byte_fallback=True), "its model is not a plain BPE"),
+    "a long entry when merges are ignored": (
+        lambda spec: spec["model"].update(ignore_merges=True) or spec["model"]["vocab"].update({"a" * 65536: 7}),
+        "it ignores merges and holds a vocabulary entry past 65535 bytes",
+    ),
 }
 
 
