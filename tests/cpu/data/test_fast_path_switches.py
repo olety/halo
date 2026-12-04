@@ -3,6 +3,7 @@ its method gives way to the path it replaced; a bake with every switch off gives
 
 import gc
 import logging
+import os
 import subprocess
 
 import numpy as np
@@ -36,10 +37,24 @@ _TEXTS = [f"w{n % 13} said: it's {n} times naïve — “yes” 中文 {'x' * (n
 
 @pytest.fixture(autouse=True)
 def _isolated(tmp_path, monkeypatch):
+    before = dict(os.environ)
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
     monkeypatch.setattr(env, "_switched_off", set())
     for switch in FAST_PATH_SWITCHES:
         monkeypatch.delenv(switch, raising=False)
+    yield
+    _restore_environ(before)
+
+
+def _restore_environ(before: dict[str, str]) -> None:
+    """``os.environ`` as it was in ``before``. A multi-process ``Dataset.map`` assigns ``os.environ`` a deep copy it took
+    when it began, so a switch a test turned off before a bake would outlive monkeypatch's undo, which edits the object
+    it patched, and read off for every later test in the process."""
+    for name in [name for name in os.environ if name not in before]:
+        del os.environ[name]
+    for name, value in before.items():
+        if os.environ.get(name) != value:
+            os.environ[name] = value
 
 
 def _off(monkeypatch, *switches: str) -> None:
@@ -448,6 +463,19 @@ def test_the_bake_keeps_its_tokenized_rows_in_files(monkeypatch):
     config = PreprocessingConfig(model_name_or_path="test/model", mode="text")
     preparation._tokenize_splits({"train": Dataset.from_dict({"text": ["a b"]})}, None, config, None)
     assert [kwargs["keep_rows_in_memory"] for kwargs in seen] == [False]
+
+
+def _same_row(row: dict) -> dict:
+    return row
+
+
+def test_a_switch_turned_off_around_a_multi_process_map_reads_on_once_the_environment_is_restored():
+    before = dict(os.environ)
+    with pytest.MonkeyPatch.context() as patch:
+        _off(patch, env.TEXT_BAKE_ONE_CALL)
+        Dataset.from_dict({"n": list(range(8))}).map(_same_row, num_proc=2)
+    _restore_environ(before)
+    assert env.TEXT_BAKE_ONE_CALL not in os.environ and fast_path_on(env.TEXT_BAKE_ONE_CALL)
 
 
 if __name__ == "__main__":
