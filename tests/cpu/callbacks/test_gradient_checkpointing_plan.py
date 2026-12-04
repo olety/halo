@@ -877,6 +877,50 @@ def test_a_floor_never_relaxes_the_plan_the_launch_measures(tmp_path):
     assert _launch(tracker, out, finish=False, total_device_bytes=tight) == _modes(4)
 
 
+def test_kept_memory_stays_only_where_the_plan_without_it_is_the_same():
+    """Memory the run holds only to save work (the frozen FP8 weights' kept transposes) is priced out of every peak and
+    the reserve: where the plan is the same without it, it stays; where it would move layers to recompute, it is
+    released and the plan priced without it is the one taken."""
+    step = _memory()
+
+    def plan_at(budget):
+        return lambda s: (*resolve_layer_modes(s, LAYERS, budget), budget)
+
+    # Roomy: all eight uncheckpointed with or without the 10 kept bytes.
+    assert plan_callback.resolve_plan_with_kept_memory(step, 10, plan_at(10**9)) == (
+        step,
+        ALL_UNCHECKED,
+        170,
+        10**9,
+        False,
+    )
+    # Tight: with the 10 bytes seven layers fit at 160 of 165; without them all eight fit at 160.
+    freed, modes, predicted, budget, released = plan_callback.resolve_plan_with_kept_memory(step, 10, plan_at(165))
+    assert (modes, predicted, budget, released) == (ALL_UNCHECKED, 160, 165, True)
+    assert (freed.peak, freed.head_phase_peak, freed.backward_peak, freed.reserved_peak) == (90, 80, 90, 90)
+    # Nothing kept: the measured plan, nothing released.
+    assert plan_callback.resolve_plan_with_kept_memory(step, 0, plan_at(165)) == (step, _modes(7), 160, 165, False)
+
+
+@pytest.mark.parametrize(("kept_layers", "released"), [(0.01, False), (2, True)])
+def test_the_callback_releases_the_kept_fp8_transposes_only_where_they_change_its_plan(
+    tmp_path, monkeypatch, kept_layers, released
+):
+    """At a budget where the measured step fits four uncheckpointed layers, kept transposes worth a hundredth of a
+    layer's activations leave that plan and stay; worth two layers', the plan priced without them holds more
+    uncheckpointed layers, so the callback releases them and takes it."""
+    reading = _measured("dense", _LiveBytes())[2]
+    target = (predict_peak(reading, _modes(4)) + predict_peak(reading, _modes(5))) // 2
+    tight = int(target / DENSE_BUDGET_FRACTION)
+    kept = int(kept_layers * layer_extra_bytes(reading, UNCHECKED))
+    calls = []
+    monkeypatch.setattr(plan_callback, "kept_transpose_bytes", lambda: kept)
+    monkeypatch.setattr(plan_callback, "release_kept_transposes", lambda: calls.append(kept) or kept)
+    modes = _launch(_LiveBytes(), str(tmp_path), finish=True, total_device_bytes=tight)
+    assert calls == ([kept] if released else [])
+    assert (modes.count(UNCHECKED) > 4) == released and (modes == _modes(4)) != released
+
+
 def _record_worker(rank: int, out_dir: str):
     outcome = {}
     writers = []

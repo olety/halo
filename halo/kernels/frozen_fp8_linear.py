@@ -7,14 +7,15 @@ follow the fused LoRA block's switch (``HALO_FUSED_LORA_BLOCK_KERNELS``) and run
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+import weakref
+from dataclasses import dataclass, field
 
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from halo.env import env_flag
+from halo.env import env_flag, env_non_negative_int
 from halo.kernels.fused_glu import fused_glu_enabled
 
 FP8_DTYPE = torch.float8_e4m3fn
@@ -29,6 +30,15 @@ _ROUND_TO_INTEGER = tl.constexpr(12582912.0)
 # The fused LoRA block's kernel switch: ``0`` runs these quantizations as torch ops on CUDA too.
 _KERNELS_ENABLED = env_flag("HALO_FUSED_LORA_BLOCK_KERNELS", True)
 _INTERPRETED = os.environ.get("TRITON_INTERPRET") == "1"
+# Round to the E4M3 grid in fp32 before the cast only under the interpreter, whose cast drops the carry across a power
+# of two; the GPU's cast (cvt.rn.satfinite) gives the same code for every fp32 within 448, -0 included (on an H200).
+_EXACT_GRID = tl.constexpr(_INTERPRETED)
+# On a run of at most this many tokens per forward a weight keeps the transposed codes of its first input gradient:
+# the transposes cost the same at every token count (the whole frozen base, 25 GB of codes on Glimmer, each step), so
+# they weigh most where the step is short and the activations leave memory free; 0 transposes at every backward.
+TRANSPOSE_CACHE_SWITCH = "HALO_FUSED_LORA_BLOCK_FP8_TRANSPOSE_CACHE_TOKENS"
+TRANSPOSE_CACHE_TOKENS_DEFAULT = 2048
+_TRANSPOSE_CACHE_TOKENS = env_non_negative_int(TRANSPOSE_CACHE_SWITCH, TRANSPOSE_CACHE_TOKENS_DEFAULT)
 
 
 def _kernels_apply(t: torch.Tensor) -> bool:
@@ -65,7 +75,9 @@ def _scaled_mm_block_scales(decode: torch.Tensor) -> torch.Tensor:
 class FrozenFP8Weight:
     """A frozen ``[out_features, in_features]`` weight held once as E4M3 ``qdata`` (contiguous ``[N, K]``) with its
     128x128 decoding scales laid out for both GEMMs: ``scale_fwd`` ``[round_up(KB, 4), NB]`` for ``x @ W.T`` and
-    ``scale_bwd`` ``[round_up(NB, 4), KB]`` for ``dy @ W`` (``KB``, ``NB``: the 128-blocks along K and N)."""
+    ``scale_bwd`` ``[round_up(NB, 4), KB]`` for ``dy @ W`` (``KB``, ``NB``: the 128-blocks along K and N).
+    ``kept_transpose`` holds the contiguous ``[K, N]`` codes once the first input gradient kept them
+    (:func:`input_gradient_codes`)."""
 
     qdata: torch.Tensor
     scale_fwd: torch.Tensor
@@ -73,6 +85,9 @@ class FrozenFP8Weight:
     out_features: int
     in_features: int
     out_dtype: torch.dtype
+    # Empty until the first input gradient decides: then ``[codes]`` (kept) or ``[None]`` (transpose at every backward).
+    # Not an init field, so ``dataclasses.replace`` gives the new weight an empty list of its own.
+    kept_transpose: list[torch.Tensor | None] = field(default_factory=list, init=False, compare=False, repr=False)
 
     @property
     def nbytes(self) -> int:
@@ -102,7 +117,8 @@ class FrozenFP8Weight:
 @triton.jit
 def on_e4m3_grid(v):
     """``v`` (fp32, within 448) rounded to the nearest even E4M3 value in exact fp32 steps, so the cast that follows
-    is exact: Triton's interpreter casts with the carry of a rounding across a power of two dropped (125 to 64)."""
+    is exact: Triton's interpreter casts with the carry of a rounding across a power of two dropped (125 to 64).
+    Applied under the interpreter only (``_EXACT_GRID``)."""
     bits = v.to(tl.int32, bitcast=True)
     exponent = tl.maximum(((bits >> 23) & 0xFF) - 127, -6)  # subnormals: 2^-6's spacing
     up = ((130 - exponent) << 23).to(tl.float32, bitcast=True)  # 2^(3 - exponent): three mantissa bits
@@ -121,7 +137,8 @@ def quantize_row_groups(vals):
     safe = tl.maximum(amax, _MIN_AMAX)
     decode = tl.where(amax == 0.0, 1.0, tl.math.div_rn(safe, _FP8_MAX))
     encode = tl.where(amax == 0.0, 0.0, tl.math.div_rn(tl.zeros_like(safe) + _FP8_MAX, safe))
-    codes = tl.clamp(on_e4m3_grid(vals * encode[:, None]), -_FP8_MAX, _FP8_MAX).to(tl.float8e4nv)
+    scaled = vals * encode[:, None]
+    codes = tl.clamp(on_e4m3_grid(scaled) if _EXACT_GRID else scaled, -_FP8_MAX, _FP8_MAX).to(tl.float8e4nv)
     return codes, decode
 
 
@@ -161,7 +178,8 @@ def _quantize_weight_kernel(
         rows = nb * 128 + chunk * ROW_CHUNK + tl.arange(0, ROW_CHUNK)
         mask = (rows[:, None] < n_rows) & (cols[None, :] < k)
         tile = tl.load(w_ptr + rows[:, None] * stride_n + cols[None, :] * stride_k, mask=mask, other=0.0)
-        codes = tl.clamp(on_e4m3_grid(tile.to(tl.float32) * encode), -_FP8_MAX, _FP8_MAX).to(tl.float8e4nv)
+        scaled = tile.to(tl.float32) * encode
+        codes = tl.clamp(on_e4m3_grid(scaled) if _EXACT_GRID else scaled, -_FP8_MAX, _FP8_MAX).to(tl.float8e4nv)
         tl.store(q_ptr + rows[:, None] * k + cols[None, :], codes, mask=mask)
 
 
@@ -222,7 +240,9 @@ def empty_fp8_rows(n_rows: int, width: int, device: torch.device) -> tuple[torch
     return codes, scale_t
 
 
-@triton.jit(do_not_specialize=["n_rows", "m_pad", "stride_x"])
+# The row strides of the per-step kernels stay specialized: their divisibility by 16 lets Triton prove that each row
+# starts on 16 bytes and move 8 bf16 values at once; unspecialized, every value moved alone.
+@triton.jit(do_not_specialize=["n_rows", "m_pad"])
 def _quantize_rows_kernel(
     x_ptr, q_ptr, scale_t_ptr, n_rows, m_pad, width, stride_x, k_blocks,
     BLOCK_K: tl.constexpr, ROWS: tl.constexpr,
@@ -260,7 +280,8 @@ def quantize_activation_1x128(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
         rows = rows.contiguous()
     if not _kernels_apply(rows):
         return quantize_activation_1x128_eager(rows)
-    (m, k), block_k, row_tile = rows.shape, 512, 4
+    # 1,024 columns x 4 rows a program: 2.9-3.1 TB/s at 16,384 rows on an H200 against 2.4-2.5 with 512 columns
+    (m, k), block_k, row_tile = rows.shape, 1024, 4
     qdata, scale_t = empty_fp8_rows(m, k, rows.device)
     _quantize_rows_kernel[(triton.cdiv(m, row_tile), triton.cdiv(k, block_k))](
         rows, qdata, scale_t, m, scale_t.shape[1], k, rows.stride(0), scale_t.shape[0], BLOCK_K=block_k,
@@ -292,7 +313,7 @@ def _quantize_concat_part(src_ptr, stride, col0, q_ptr, scale_t_ptr, row0, block
         tl.store(scale_t_ptr + block * m_pad + row + tl.arange(0, 1), decode, mask=row < n_rows)
 
 
-@triton.jit(do_not_specialize=["n_rows", "m_pad", "s0", "s1", "s2", "s3"])
+@triton.jit(do_not_specialize=["n_rows", "m_pad"])
 def _quantize_concat_kernel(
     p0, p1, p2, p3, q_ptr, scale_t_ptr, n_rows, m_pad, w0, w1, w2, width, s0, s1, s2, s3,
     HAS_0: tl.constexpr, HAS_1: tl.constexpr, HAS_2: tl.constexpr, HAS_3: tl.constexpr, ROWS: tl.constexpr,
@@ -352,18 +373,97 @@ def _transpose_bytes_kernel(src_ptr, dst_ptr, n, k, BLOCK: tl.constexpr):
     tl.store(dst_ptr + rk[:, None] * n + rn[None, :], tl.trans(tile), mask=(rk[:, None] < k) & (rn[None, :] < n))
 
 
+@triton.jit
+def _transpose_words_kernel(
+    src_ptr, dst_ptr, n, n_words, k_words, BN: tl.constexpr, BKW: tl.constexpr, EVEN: tl.constexpr
+):
+    """The byte transpose of a ``[N, K]`` matrix read and written as 32-bit words: ``src`` is ``[N, K / 4]`` words,
+    ``dst`` ``[K, N / 4]``. Each 4x4 byte block moves in registers (byte ``i`` of output word ``(4 kw + j, nw)`` is
+    byte ``j`` of input word ``(4 nw + i, kw)``), then the tile of words is transposed. ``EVEN`` (the tiles divide the
+    matrix) drops the masks; the word counts stay specialized, since their alignment is what lets each thread move 16
+    bytes at once (masked, or with the counts unspecialized, it measured slower than the byte kernel)."""
+    n0 = tl.program_id(0).to(tl.int64) * BN
+    kw = tl.program_id(1).to(tl.int64) * BKW + tl.arange(0, BKW)
+    rn = n0 + tl.arange(0, BN)
+    src = src_ptr + rn[:, None] * k_words + kw[None, :]
+    words = tl.load(src) if EVEN else tl.load(src, mask=(rn[:, None] < n) & (kw[None, :] < k_words))
+    blocks = tl.reshape(words, (BN // 4, 4, BKW))  # (output word column, its byte i, input word column)
+    shift = (tl.arange(0, 4) * 8)[None, :, None]
+    nw = n0 // 4 + tl.arange(0, BN // 4)
+    for j in tl.static_range(4):
+        # the bytes of the four words are disjoint, so their sum is their bitwise or
+        packed = tl.trans(tl.sum(((blocks >> (8 * j)) & 0xFF) << shift, axis=1))
+        dst = dst_ptr + (4 * kw[:, None] + j) * n_words + nw[None, :]
+        if EVEN:
+            tl.store(dst, packed)
+        else:
+            tl.store(dst, packed, mask=(kw[:, None] < k_words) & (nw[None, :] < n_words))
+
+
 def fp8_transpose(qdata: torch.Tensor) -> torch.Tensor:
     """A contiguous ``[N, K]`` E4M3 matrix as a contiguous ``[K, N]`` copy, whose ``.t()`` is the column-major
-    ``[N, K]`` operand the input-gradient GEMM takes."""
+    ``[N, K]`` operand the input-gradient GEMM takes. Byte for byte the same copy in every form; with ``N`` and ``K``
+    multiples of 4 (every FP8 weight: :func:`quantize_weight_128x128` takes multiples of 16) it moves 32-bit words:
+    on an H200 at Glimmer's weights 2.3-3.6 TB/s against the byte kernel's 1.2-1.3, 2.7x over a step's transposes."""
     if not _kernels_apply(qdata):
         return qdata.t().contiguous()
     n, k = qdata.shape
     out = torch.empty((k, n), device=qdata.device, dtype=torch.uint8)
+    # 32-bit words need the matrix to start on a word: a weight's codes do (fresh, or 128-row slices of a fresh one)
+    if n % 4 == 0 and k % 4 == 0 and qdata.is_contiguous() and qdata.data_ptr() % 4 == 0:
+        block_n, block_kw = (16, 4) if _INTERPRETED else (128, 32)
+        _transpose_words_kernel[(triton.cdiv(n, block_n), triton.cdiv(k // 4, block_kw))](
+            qdata.view(torch.uint8).view(torch.int32), out.view(torch.int32), n, n // 4, k // 4, BN=block_n,
+            BKW=block_kw, EVEN=n % block_n == 0 and (k // 4) % block_kw == 0, num_warps=4,
+        )  # fmt: skip
+        return out.view(qdata.dtype)
     block = 64 if _INTERPRETED else 128
     _transpose_bytes_kernel[(triton.cdiv(n, block), triton.cdiv(k, block))](
         qdata.view(torch.uint8), out, n, k, BLOCK=block, num_warps=4 if _INTERPRETED else 8
     )
     return out.view(qdata.dtype)
+
+
+def input_gradient_codes(weight: FrozenFP8Weight, rows: int) -> torch.Tensor:
+    """The column-major ``[N, K]`` operand of ``dy @ W`` for an input gradient of ``rows`` tokens: the weight's codes
+    transposed by :func:`fp8_transpose`. The weight's FIRST input gradient decides, once: at most
+    ``HALO_FUSED_LORA_BLOCK_FP8_TRANSPOSE_CACHE_TOKENS`` rows keeps its transposed codes for every later backward, more
+    transposes at every backward. So the kept codes are made in the first step's backward, before the checkpointing
+    plan measures the step it prices (step 2), whatever later steps' token counts are. The frozen codes never change,
+    and autograd runs this backward on the stream that made them. The same bytes either way."""
+    if weight.kept_transpose:
+        kept = weight.kept_transpose[0]
+        return (kept if kept is not None else fp8_transpose(weight.qdata)).t()
+    transposed = fp8_transpose(weight.qdata)
+    keep = rows <= _TRANSPOSE_CACHE_TOKENS
+    weight.kept_transpose.append(transposed if keep else None)
+    if keep:
+        _WEIGHTS_KEEPING_TRANSPOSES.append(weakref.ref(weight))
+    return transposed.t()
+
+
+# The weights that keep transposed codes, so the checkpointing plan can price them at the step it measures and release
+# them where they would change its plan.
+_WEIGHTS_KEEPING_TRANSPOSES: list[weakref.ref[FrozenFP8Weight]] = []
+
+
+def _weights_keeping_transposes() -> list[FrozenFP8Weight]:
+    return [weight for ref in _WEIGHTS_KEEPING_TRANSPOSES if (weight := ref()) is not None]
+
+
+def kept_transpose_bytes() -> int:
+    """The bytes of transposed codes this process's weights keep (:func:`input_gradient_codes`): resident memory from
+    the first step's backward on."""
+    return sum(t.nbytes for w in _weights_keeping_transposes() if (t := w.kept_transpose[0]) is not None)
+
+
+def release_kept_transposes() -> int:
+    """Drop every kept copy, so every later backward transposes again (the same bytes); the bytes released."""
+    released = kept_transpose_bytes()
+    for weight in _weights_keeping_transposes():
+        weight.kept_transpose[0] = None
+    _WEIGHTS_KEEPING_TRANSPOSES.clear()
+    return released
 
 
 # --- the GEMM and its autograd -------------------------------------------------------------------------------------
@@ -430,7 +530,7 @@ class _FrozenFP8Linear(torch.autograd.Function):
         dy_fp8, dy_scale = quantize_activation_1x128(grad_out)
         rows = grad_out.numel() // weight.out_features
         dx = scaled_mm_blockwise(
-            dy_fp8, dy_scale, fp8_transpose(weight.qdata).t(), weight.scale_bwd, ctx.x_dtype, rows
+            dy_fp8, dy_scale, input_gradient_codes(weight, rows), weight.scale_bwd, ctx.x_dtype, rows
         )
         return dx.view(ctx.shape), None, None, None
 
@@ -460,7 +560,7 @@ class _PackedFrozenFP8Linears(torch.autograd.Function):
     def backward(ctx, *grads):
         rows = ctx.shape[:-1].numel()
         dy_fp8, dy_scale = quantize_concat_1x128(grads, ctx.widths, rows, ctx.x_dtype)
-        w_col = fp8_transpose(ctx.packed.qdata).t()
+        w_col = input_gradient_codes(ctx.packed, rows)
         dx = scaled_mm_blockwise(dy_fp8, dy_scale, w_col, ctx.packed.scale_bwd, ctx.x_dtype, rows)
         return dx.view(ctx.shape), None, None, None, None
 
@@ -550,7 +650,7 @@ def packed_emulated_fp8_linears(x: torch.Tensor, packed: torch.Tensor, widths: t
 # --- SwiGLU with the down projection's 1x128 groups ----------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["n_rows", "m_pad", "stride_g", "stride_u"])
+@triton.jit(do_not_specialize=["n_rows", "m_pad"])
 def _swiglu_fp8_fwd_kernel(
     gate_ptr, up_ptr, out_ptr, q_ptr, scale_t_ptr, n_rows, m_pad, width, stride_g, stride_u, k_blocks,
     BLOCK_K: tl.constexpr, ROWS: tl.constexpr,
@@ -572,7 +672,7 @@ def _swiglu_fp8_fwd_kernel(
         tl.store(scale_t_ptr + groups * m_pad + row, decode, mask=(groups < k_blocks) & (row < n_rows))
 
 
-@triton.jit(do_not_specialize=["n_rows", "stride_g", "stride_u", "stride_dout"])
+@triton.jit(do_not_specialize=["n_rows"])
 def _swiglu_bwd_kernel(
     gate_ptr, up_ptr, dout_ptr, dgate_ptr, dup_ptr, n_rows, width, stride_g, stride_u, stride_dout,
     BLOCK_K: tl.constexpr, ROWS: tl.constexpr,

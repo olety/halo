@@ -20,6 +20,7 @@ from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.data.collators.collator_rules import rank_micro_batch_tokens
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import detect_gpu_model
+from halo.kernels.frozen_fp8_linear import kept_transpose_bytes, release_kept_transposes
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.chunked_head_loss import micro_batch_forward_tokens
 from halo.models.gradient_checkpointing import _declares_non_reentrant, in_backward_pass
@@ -215,6 +216,35 @@ def step_memory_across_ranks(local: StepMemory) -> StepMemory:
     )
 
 
+def without_resident_bytes(step: StepMemory, n: int) -> StepMemory:
+    """``step`` without ``n`` bytes it held from before its forward to its end: out of every peak and the reserve."""
+    return replace(
+        step,
+        peak=step.peak - n,
+        head_phase_peak=step.head_phase_peak - n,
+        backward_peak=step.backward_peak - n,
+        reserved_peak=step.reserved_peak - n,
+        resident_bytes=max(0, step.resident_bytes - n),
+    )
+
+
+def resolve_plan_with_kept_memory(
+    world: StepMemory, kept_bytes: int, plan: Callable[[StepMemory], tuple[tuple[int, ...], int, int]]
+) -> tuple[StepMemory, tuple[int, ...], int, int, bool]:
+    """``world`` and its plan (modes, predicted peak, budget), and whether the run releases ``kept_bytes`` of resident
+    memory it holds only to save work (the frozen FP8 weights' kept transposes): they stay only where the plan priced
+    without them is the same plan, so keeping them never moves a layer to more recompute. Released, the plan is the
+    one priced without them."""
+    modes, predicted, budget = plan(world)
+    if kept_bytes <= 0:
+        return world, modes, predicted, budget, False
+    freed = without_resident_bytes(world, kept_bytes)
+    freed_modes, freed_predicted, freed_budget = plan(freed)
+    if freed_modes == modes:
+        return world, modes, predicted, budget, False
+    return freed, freed_modes, freed_predicted, freed_budget, True
+
+
 def agree_plan(plan: GradientCheckpointingPlan) -> None:
     """COLLECTIVE: raise on every rank when any rank resolved a different plan: inputs are world-reduced, so it is a
     resolver bug, and under FSDP it would hang, as checkpointed and plain layers gather at different times."""
@@ -396,15 +426,24 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             reading, self.largest_micro_batch_tokens, dense_attention=self.dense_attention
         )
         world = step_memory_across_ranks(priced)
-        budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
         held = _NO_EXTRA_CAP
         if self.failed_layer_modes is not None:
             held = sum(layer_extra_bytes(world, mode) for mode in self.failed_layer_modes)
         # COLLECTIVE: a rank whose node kept no unfinished copy plans under the cap of one that did.
         held = rank_min([held])[0]
-        modes, predicted = resolve_layer_modes(
-            world, self.context.num_layers, budget, self.floor_index, None if held == _NO_EXTRA_CAP else held
-        )
+
+        def plan(step: StepMemory) -> tuple[tuple[int, ...], int, int]:
+            budget = plan_budget_bytes(step, self.total_device_bytes, self.context.ep_group_size)
+            modes, predicted = resolve_layer_modes(
+                step, self.context.num_layers, budget, self.floor_index, None if held == _NO_EXTRA_CAP else held
+            )
+            return modes, predicted, budget
+
+        # COLLECTIVE: every rank prices the largest kept copy, so the ranks release together or not at all.
+        kept = rank_max([kept_transpose_bytes()])[0]
+        world, modes, predicted, budget, release = resolve_plan_with_kept_memory(world, kept, plan)
+        if release:
+            release_kept_transposes()
         self.plan = GradientCheckpointingPlan(
             layer_modes=modes, fingerprint=self.context.fingerprint, floor_index=self.floor_index
         )
@@ -416,9 +455,11 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             floor = (
                 f", floored at {FLOOR_BUDGET_SCALES[self.floor_index]:.0%} of the budget" if self.floor_index else ""
             )
+            verdict = "released: the plan without them differs" if release else "kept: the plan is the same"
+            kept_note = f"; the kept FP8 transposes ({kept / gib:.2f} GiB) {verdict}" if kept else ""
             logger.info(
-                f"Checkpointing plan at step {state.global_step}: {describe_layer_modes(modes)}{floor}; predicted "
-                f"peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully "
+                f"Checkpointing plan at step {state.global_step}: {describe_layer_modes(modes)}{floor}{kept_note}; "
+                f"predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully "
                 f"checkpointed: peak {world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, one "
                 f"layer's activations {world.layer_recompute_bytes / gib:.3f} GiB, its dense matmul outputs "
                 f"{world.matmul_bytes / gib:.3f} GiB; priced for {priced.micro_batch_tokens} tokens per micro-batch, "
