@@ -1,7 +1,8 @@
 """The lazy tokenizer (``HALO_LAZY_TOKENIZER``) against ``AutoTokenizer.from_pretrained`` on the same snapshot: it
 answers the bake's reads as the stock tokenizer does without loading it, its C encoder and its bake give the stock rows,
 its map cache key loads nothing and follows its file, it pickles lazy, what it does not serve loads the stock tokenizer
-once, and a checkpoint it cannot prove loads stock."""
+once, a mapping of named special tokens (Inkling 2's extra_special_tokens) is served as the stock load names them, and a
+checkpoint it cannot prove loads stock."""
 
 import gc
 import json
@@ -35,6 +36,9 @@ from halo.model_loading.lazy_tokenizer import (
 )
 from halo.model_loading.tokenizer_backend import is_stock_fast_tokenizer
 from tests.common.models import GEMMA4_26B_A4B, GPT_OSS_20B_OPENAI, QWEN3_0_6B
+
+# The checkpoint of the Inkling CPU rows, whose tokenizer_config.json names 15 special tokens in a mapping.
+INKLING_2_SMALL = "thinkingmachines/Inkling-2-Small"
 from tests.common.tokenizers import skip_uncached
 
 # What the bake, its cache key and the kit read of a tokenizer before the clock stops.
@@ -242,6 +246,121 @@ def _split_pattern(spec: dict, config: dict) -> None:
     spec["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"] = r"\s+"
 
 
+def _special_added(spec: dict, count: int) -> list[str]:
+    return [entry["content"] for entry in spec["added_tokens"] if entry["special"] and not entry["normalized"]][:count]
+
+
+def _name_specials(copy: Path) -> dict[str, str]:
+    """Names three of ``copy``'s special added tokens in an extra_special_tokens mapping, as Inkling 2 writes one."""
+    spec = json.loads((copy / "tokenizer.json").read_text(encoding="utf-8"))
+    config = json.loads((copy / "tokenizer_config.json").read_text(encoding="utf-8"))
+    named = {f"named_{i}": content for i, content in enumerate(reversed(_special_added(spec, 3)))}
+    config["extra_special_tokens"] = named
+    config.pop("additional_special_tokens", None)  # beside a mapping, the lazy tokenizer leaves it to the stock load
+    (copy / "tokenizer_config.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+    return named
+
+
+@pytest.mark.parametrize("model", [QWEN3_0_6B, GPT_OSS_20B_OPENAI])
+def test_named_special_tokens_are_served_as_the_stock_load_names_them(model, tmp_path, loads):
+    copy = _copy(model, tmp_path / "copy")
+    named = _name_specials(copy)
+    stock = AutoTokenizer.from_pretrained(str(copy))
+    loads.clear()
+    lazy = try_load_lazy_tokenizer_from_dir(str(copy))
+    assert is_lazy_byte_level_bpe_tokenizer(lazy)
+    assert set(named.values()) <= set(stock.all_special_tokens)
+    for name in _SERVED:
+        assert getattr(lazy, name) == getattr(stock, name), name
+    assert lazy.extra_special_tokens == stock.extra_special_tokens
+    assert _added(lazy) == _added(stock)
+    assert loads == []
+    assert is_unmaterialized_lazy_tokenizer(lazy)
+    clone = pickle.loads(pickle.dumps(lazy))
+    assert clone.all_special_ids == stock.all_special_ids
+    # A name of the mapping is not served: it loads the stock tokenizer, which answers it.
+    assert lazy.named_0 == named["named_0"]
+    assert loads == [str(copy)]
+
+
+def test_the_bake_with_named_special_tokens_gives_the_stock_rows(tmp_path, monkeypatch, loads):
+    copy = _copy(GPT_OSS_20B_OPENAI, tmp_path / "copy")
+    _name_specials(copy)
+    source = _source(tmp_path)
+    config = PreprocessingConfig(
+        model_name_or_path=str(copy), mode="text", text_field="text", max_length=16, num_proc=2
+    )
+    try:
+        lazy = prepare_dataset_tool.load_tokenizer(config)
+        assert is_lazy_byte_level_bpe_tokenizer(lazy)
+        lazy_rows = _bake(source, lazy, config)
+        assert loads == []
+        assert is_unmaterialized_lazy_tokenizer(lazy)
+        monkeypatch.setenv(env.LAZY_TOKENIZER, "0")
+        stock = prepare_dataset_tool.load_tokenizer(config)
+        assert not is_lazy_byte_level_bpe_tokenizer(stock)
+        assert lazy_rows == _bake(source, stock, config)
+    finally:
+        join_byte_level_bpe_prebuilds()
+        gc.unfreeze()
+
+
+def test_the_mistral_regex_fix_declared_off_is_served(tmp_path, loads):
+    copy = _copy(GPT_OSS_20B_OPENAI, tmp_path / "copy")
+    config = json.loads((copy / "tokenizer_config.json").read_text(encoding="utf-8"))
+    config["fix_mistral_regex"] = False
+    (copy / "tokenizer_config.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+    stock = AutoTokenizer.from_pretrained(str(copy))
+    loads.clear()
+    lazy = try_load_lazy_tokenizer_from_dir(str(copy))
+    assert is_lazy_byte_level_bpe_tokenizer(lazy)
+    for name in _SERVED:
+        assert getattr(lazy, name) == getattr(stock, name), name
+    assert loads == []
+    assert lazy.backend_tokenizer.to_str() == stock.backend_tokenizer.to_str()
+
+
+@pytest.mark.parametrize("lazy_on", [True, False])
+def test_inkling_2_bakes_lazy_as_stock(lazy_on, tmp_path, monkeypatch, loads):
+    path = str(_snapshot(INKLING_2_SMALL))
+    source = _source(tmp_path)
+    config = PreprocessingConfig(model_name_or_path=path, mode="text", text_field="text", max_length=16, num_proc=2)
+    try:
+        if not lazy_on:
+            monkeypatch.setenv(env.LAZY_TOKENIZER, "0")
+        tokenizer = prepare_dataset_tool.load_tokenizer(config)
+        assert is_lazy_byte_level_bpe_tokenizer(tokenizer) == lazy_on
+        rows = _bake(source, tokenizer, config)
+        assert (loads == []) == lazy_on  # the lazy bake loads no stock tokenizer
+        stock = AutoTokenizer.from_pretrained(path)
+        for name in _SERVED:
+            assert getattr(tokenizer, name) == getattr(stock, name), name
+        monkeypatch.setenv(env.LAZY_TOKENIZER, "0" if lazy_on else "1")
+        other = prepare_dataset_tool.load_tokenizer(config)
+        assert is_lazy_byte_level_bpe_tokenizer(other) != lazy_on
+        assert rows == _bake(source, other, config)
+    finally:
+        join_byte_level_bpe_prebuilds()
+        gc.unfreeze()
+
+
+def _named_under_a_standard_name(spec: dict, config: dict) -> None:
+    config["extra_special_tokens"] = {"eos_token": _special_added(spec, 1)[0]}
+
+
+def _named_outside_added_tokens(spec: dict, config: dict) -> None:
+    config["extra_special_tokens"] = {"image_token": "<|not an added token|>"}
+
+
+def _named_beside_additional(spec: dict, config: dict) -> None:
+    config["extra_special_tokens"] = {"named_0": _special_added(spec, 1)[0]}
+    config["additional_special_tokens"] = _special_added(spec, 2)[1:]
+
+
+def _named_not_a_string(spec: dict, config: dict) -> None:
+    config["extra_special_tokens"] = {"named_0": {"content": _special_added(spec, 1)[0], "special": True}}
+
+
 _PADDING = {"strategy": "BatchLongest", "direction": "Right", "pad_to_multiple_of": None, "pad_id": 0}
 _REFUSED = {
     "remote code": lambda spec, config: config.update(auto_map={"AutoTokenizer": ["custom.Tokenizer", None]}),
@@ -252,6 +371,11 @@ _REFUSED = {
     ),
     "another split pattern": _split_pattern,
     "byte fallback": lambda spec, config: spec["model"].update(byte_fallback=True),
+    "a named special token under a standard name": _named_under_a_standard_name,
+    "a named special token outside added_tokens": _named_outside_added_tokens,
+    "a named special token mapping beside additional_special_tokens": _named_beside_additional,
+    "a named special token that is not a string": _named_not_a_string,
+    "the Mistral regex fix asked for": lambda spec, config: config.update(fix_mistral_regex=True),
 }
 
 

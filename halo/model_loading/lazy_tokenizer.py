@@ -304,8 +304,10 @@ def _resolve_local_tokenizer_class(directory: Path, tokenizer_config: dict) -> t
     """
     if "auto_map" in tokenizer_config:
         return None, "tokenizer_config.json declares auto_map"
-    if "fix_mistral_regex" in tokenizer_config:
-        return None, "tokenizer_config.json declares fix_mistral_regex"
+    if tokenizer_config.get("fix_mistral_regex", False) is not False:
+        # Only True makes TokenizersBackend._patch_mistral_regex rewrite the split; False (Inkling 2 writes it) never
+        # changes the tokenizer, and the model_type check below still sends Mistral's types to the stock load.
+        return None, "tokenizer_config.json sets fix_mistral_regex"
 
     model_config: dict[str, Any] = {}
     config_path = directory / "config.json"
@@ -561,6 +563,25 @@ def _verify_and_build_state(
     raw_extra = tokenizer_config.get("extra_special_tokens")
     if raw_extra == {}:
         raw_extra = None  # an empty mapping names no extra token (gpt-oss writes one)
+    named_extra: dict[str, str] = {}
+    if isinstance(raw_extra, dict):
+        # A mapping names model-specific special tokens (Inkling 2 writes one). The stock load moves it to
+        # model_specific_special_tokens, and __init__ appends its names to the instance's SPECIAL_TOKENS_ATTRIBUTES and
+        # its tokens to the named map, so they follow the standard ones in all_special_tokens and extra_special_tokens
+        # stays empty (transformers 5.24.1, PreTrainedTokenizerBase.from_pretrained and _set_model_specific_special_tokens).
+        if "additional_special_tokens" in tokenizer_config:
+            return None, "extra_special_tokens mapping beside additional_special_tokens"
+        for name, value in raw_extra.items():
+            if (
+                not isinstance(name, str)
+                or not name.isidentifier()
+                or name in _SPECIAL_TOKENS_ATTRIBUTES
+                or name.endswith(("_id", "_ids"))
+                or hasattr(LazyByteLevelBpeTokenizer, name)
+                or not isinstance(value, str)
+            ):
+                return None, f"extra_special_tokens entry {name!r} is not a new name for a token string"
+        named_extra, raw_extra = dict(raw_extra), None
     if raw_extra is None and "additional_special_tokens" in tokenizer_config:
         raw_extra = tokenizer_config.get("additional_special_tokens")
     if raw_extra is None:
@@ -575,8 +596,11 @@ def _verify_and_build_state(
     special_map: dict[str, str | None] = {}
     special_ids: dict[str, int | None] = {}
     try:
-        for attr in _SPECIAL_TOKENS_ATTRIBUTES:
-            raw_val = tokenizer_config[attr] if attr in tokenizer_config else class_defaults[attr]
+        for attr in (*_SPECIAL_TOKENS_ATTRIBUTES, *named_extra):
+            if attr in named_extra:
+                raw_val = named_extra[attr]
+            else:
+                raw_val = tokenizer_config[attr] if attr in tokenizer_config else class_defaults[attr]
             parsed = _parse_token_entry(raw_val)
             if parsed is None:
                 special_map[attr] = None
@@ -675,6 +699,7 @@ def _verify_and_build_state(
             "total_len": vocab_size + len(outside_vocab_ids),
             "special_map": special_map,
             "special_ids": special_ids,
+            "special_attributes": (*_SPECIAL_TOKENS_ATTRIBUTES, *named_extra),
             "extra_special_tokens": extra_special_tokens,
             "spec_by_id": spec_by_id,
             "spec_by_content": spec_by_content,
@@ -1085,7 +1110,7 @@ class LazyByteLevelBpeTokenizer:
         special_map = object.__getattribute__(self, "_special_map")
         extras = object.__getattribute__(self, "_extra_special_tokens")
         seen: list[str] = []
-        for attr in _SPECIAL_TOKENS_ATTRIBUTES:
+        for attr in object.__getattribute__(self, "_special_attributes"):
             tok = special_map[attr]
             if tok is not None and tok not in seen:
                 seen.append(tok)
