@@ -94,6 +94,22 @@ def test_texts_with_non_ascii_spans_and_added_tokens_encode_as_the_rust_backend(
     assert _rows(encoder, texts) == encode_texts(tokenizer, texts)
 
 
+def test_a_long_s_after_an_apostrophe_encodes_as_the_rust_backend(tokenizer, encoder):
+    # U+017F folds to "s" under the contraction group's case-insensitive match, so "'\u017f" splits as "'s" does; the
+    # only other code points whose simple fold is one of s t r e v m l d are those ASCII letters' capitals.
+    long_s = "\u017f"
+    texts = [
+        f"A'{long_s}x",
+        f"it'{long_s}",
+        f"'{long_s}",
+        f"x'{long_s}t",
+        f"'{long_s}'{long_s} '{long_s}",
+        f"DON'{long_s}",
+    ]
+    texts += [f"{a}'{b}{c}" for a in ("I", "we", "3") for b in "STREVMLD" for c in ("", "x", " y")]
+    assert _rows(encoder, texts) == encode_texts(tokenizer, texts)
+
+
 def test_named_texts_beside_a_cut_encode_as_the_rust_backend(tokenizer, encoder):
     rng = random.Random(17)
     texts = _NAMED + ["".join(rng.choices(string.ascii_lowercase, k=20)) for _ in range(20)]

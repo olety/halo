@@ -22,6 +22,7 @@ import numpy as np
 import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
+from halo.model_loading.gc_pause import cyclic_gc_paused
 from halo.model_loading.tokenizer_backend import encode_text_batches, is_stock_fast_tokenizer, sign_backend_ahead
 
 logger = logging.getLogger(__name__)
@@ -268,6 +269,13 @@ def _build_encoder(tokenizer: PreTrainedTokenizer, serialized: str | None) -> tu
     """The encoder of ``tokenizer`` serialized as ``serialized`` (None: not a stock fast tokenizer), or why none. The
     gate runs first; then the tables, while the compile :func:`start_byte_level_bpe_compile` started (or starts now)
     runs on its thread."""
+    with cyclic_gc_paused():
+        return _build_encoder_from(tokenizer, serialized)
+
+
+def _build_encoder_from(
+    tokenizer: PreTrainedTokenizer, serialized: str | None
+) -> tuple[ByteLevelBpeEncoder | None, str]:
     spec = json.loads(serialized) if serialized is not None else None
     reason, merges = _gate(spec) if spec else (f"{type(tokenizer).__name__} is not a stock fast tokenizer", None)
     if reason is not None:
