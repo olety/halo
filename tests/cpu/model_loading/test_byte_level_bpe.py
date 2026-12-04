@@ -269,6 +269,26 @@ def test_a_cache_name_asked_while_the_prebuild_signs_waits_for_its_signature(mon
     byte_level_bpe.join_byte_level_bpe_prebuilds()
 
 
+def test_a_bake_through_the_c_encoder_reads_its_largest_id_not_the_vocabulary(monkeypatch):
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    largest = max(tokenizer.get_vocab().values())
+    assert resolve_byte_level_bpe_encoder(tokenizer).largest_id == largest
+
+    def no_vocabulary():
+        raise AssertionError("get_vocab() builds the whole vocabulary as a dict")
+
+    monkeypatch.setattr(tokenizer, "get_vocab", no_vocabulary)
+    config = PreprocessingConfig(model_name_or_path=QWEN3_0_6B, mode="text", max_length=16, num_proc=1)
+    tokenized = tokenize_dataset(Dataset.from_dict({"text": ["one row", "", "two"]}), tokenizer, config)
+    assert len(tokenized) == 2
+
+
+def test_an_added_token_id_past_int32_keeps_the_rust_backend():
+    spec = json.loads(load_cached_tokenizer(QWEN3_0_6B).backend_tokenizer.to_str())
+    spec["added_tokens"][0]["id"] = 2**31
+    assert byte_level_bpe._unsupported_reason(spec) == "an added token's id is outside int32"
+
+
 class _UnhashableFastTokenizer(PreTrainedTokenizerFast):
     """A fast tokenizer that cannot be a dictionary key, as a class defining ``__eq__`` alone."""
 

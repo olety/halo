@@ -128,6 +128,8 @@ def _gate(spec: dict) -> tuple[str | None, np.ndarray | None]:
         return "it matches an added token after normalization", merges
     if not 0 <= min(vocab.values()) <= max(vocab.values()) <= np.iinfo(np.int32).max:
         return "its vocabulary holds ids outside int32", merges
+    if not all(0 <= added["id"] <= np.iinfo(np.int32).max for added in spec["added_tokens"]):
+        return "an added token's id is outside int32", merges
     if _adds_ids_without_specials(spec.get("post_processor")):
         return "its post-processor changes a sequence's ids with special tokens off", merges
     return None, merges
@@ -198,7 +200,8 @@ def _encoder_tables(spec: dict, merges: np.ndarray | None = None) -> dict:
 
 class ByteLevelBpeEncoder:
     """One tokenizer's C encoder in this process, from :func:`_encoder_tables` of its serialization, whose digest is
-    ``identity``. It pickles as the tokenizer, rebuilt where it is unpickled."""
+    ``identity``; ``largest_id`` is the largest id of its vocabulary and added tokens, the largest
+    ``tokenizer.get_vocab()`` holds. It pickles as the tokenizer, rebuilt where it is unpickled."""
 
     def __init__(self, tokenizer: PreTrainedTokenizer, tables: dict, library: ctypes.CDLL, identity: str):
         merges, added, added_offsets = tables["merges"], tables["added"], tables["added_offsets"]
@@ -213,6 +216,7 @@ class ByteLevelBpeEncoder:
             raise MemoryError("bpe_add_self_tokens could not allocate the encoder's token table")
         self._tokenizer, self._library, self._model = tokenizer, library, model
         self._added_tokens, self.identity = tables["added_tokens"], identity
+        self.largest_id = max(int(token_ids.max(initial=0)), *(index for index, _, _ in self._added_tokens), 0)
         self._lock = threading.Lock()
 
     def encode_column(

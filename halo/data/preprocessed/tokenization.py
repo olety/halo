@@ -258,22 +258,29 @@ def _bake_labels(
 
 def _per_row_text_reason(dataset: Dataset, tokenizer: PreTrainedTokenizer) -> str | None:
     """Why a raw-text source keeps the per-row map and its filter, or None for the batch map. The batch encodes through
-    the Rust backend and writes fixed column types, which hold only for a plain source and a stock fast tokenizer whose
-    ids fit them."""
+    the Rust backend and writes fixed column types, which hold only for a plain source and a stock fast tokenizer (whose
+    ids must also fit them: :func:`_wide_ids_reason`)."""
     # The per-row writer tries the type of a source column named like an output column, though the map removes it.
     shadowed = sorted(set(dataset.column_names) & TEXT_ROW_VALUE_TYPES.keys())
     if shadowed:
         return f"its source columns {shadowed} share the output's names"
     if not is_stock_fast_tokenizer(tokenizer):
         return f"{type(tokenizer).__name__} is not a stock fast tokenizer"
-    ids_type = TEXT_ROW_VALUE_TYPES["input_ids"]
-    # The per-row writer widens a writer batch holding a larger id to int64.
-    if max(tokenizer.get_vocab().values(), default=0) > np.iinfo(ids_type).max:
-        return f"its vocabulary holds ids past {ids_type}"
     if dataset.format["type"] is not None:
         return f"its rows are formatted as {dataset.format['type']}"
     if dataset.list_indexes():
         return "it has an index attached"
+    return None
+
+
+def _wide_ids_reason(tokenizer: PreTrainedTokenizer, encoder: ByteLevelBpeEncoder | None) -> str | None:
+    """Why the batch's id column cannot hold the tokenizer's ids, or None: the per-row writer widens a writer batch
+    holding a larger id to int64. The largest id is the C encoder's, built from this tokenizer's serialization as it
+    stands, where one resolved; otherwise ``get_vocab()``'s, which builds the whole vocabulary as a dict."""
+    ids_type = TEXT_ROW_VALUE_TYPES["input_ids"]
+    largest = encoder.largest_id if encoder is not None else max(tokenizer.get_vocab().values(), default=0)
+    if largest > np.iinfo(ids_type).max:
+        return f"its vocabulary holds ids past {ids_type}"
     return None
 
 
@@ -337,11 +344,15 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
-    per_row_reason = _per_row_text_reason(dataset, tokenizer) if config.mode == "text" else None
+    text = config.mode == "text"
+    per_row_reason = _per_row_text_reason(dataset, tokenizer) if text else None
+    encoder = resolve_byte_level_bpe_encoder(tokenizer) if text and per_row_reason is None else None
+    if text and per_row_reason is None:
+        per_row_reason = _wide_ids_reason(tokenizer, encoder)
     if per_row_reason:
         logger.info(f"Tokenizing {split_name} per row: {per_row_reason}.")
-    batched = config.mode == "text" and per_row_reason is None
-    encoder = resolve_byte_level_bpe_encoder(tokenizer) if batched else None
+        encoder = None
+    batched = text and per_row_reason is None
     # Before any map forks: a prebuild still running would be copied into the workers half done.
     join_byte_level_bpe_prebuilds()
     one_call_reason = _one_call_reason(dataset, config, tokenizer) if encoder else "no C encoder"
