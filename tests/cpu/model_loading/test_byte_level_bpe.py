@@ -163,11 +163,16 @@ def _left_for_nfc(monkeypatch) -> list[str]:
     return calls
 
 
-def test_a_row_the_nfc_quick_check_proves_nfc_stays_in_c(tokenizer, encoder, monkeypatch):
-    # Marks of a class other than 0, in canonical order, none of which NFC composes: the quick check proves these NFC.
+def test_a_row_the_nfc_check_proves_nfc_stays_in_c(tokenizer, encoder, monkeypatch):
+    # Marks in canonical order that NFC composes with nothing: the quick check proves the first six NFC; in the rest a
+    # Maybe code point (a nukta whose composite is excluded, U+0301 and U+0300 after "x", Tamil's AA after KA, a
+    # trailing jamo after an LVT syllable) composes with no starter before it.
     kept = ["नमस्ते दुनिया", "مَرْحَبًا بِكُمْ", "ש\u05b8\u05c1לוֹם", "a\u0334 b", "ಕನ್ನಡ", "தமிழ்"]
-    # A mark NFC may compose (a nukta, U+0300, U+0301, U+0F71) or two marks out of canonical order: Python's NFC decides.
-    left = ["मंज़िल", "ש\u05c1\u05b8לוֹם", "a\u0300\u0316", "x\u0316\u0300", "e\u0301", "\u0f40\u0f72\u0f71"]
+    kept += ["मंज़िल", "x\u0301", "x\u0316\u0300", "\u0b95\u0bbe", "\uac01\u11a8"]
+    # Two marks out of canonical order, or a Maybe code point NFC composes (e + U+0301, Tamil's E + AA, Hangul's L + V,
+    # U+0300 past a lower mark onto "a", U+0323 that reorders before the U+0301 inside é): Python's NFC decides.
+    left = ["ש\u05c1\u05b8לוֹם", "a\u0300\u0316", "\u0f40\u0f72\u0f71", "e\u0301", "\u0bc6\u0bbe", "\u1100\u1161"]
+    left += ["a\u0316\u0300", "\u00e9\u0323"]
     calls = _left_for_nfc(monkeypatch)
     assert _rows(encoder, kept + left, threads=2) == encode_texts(tokenizer, kept + left)
     assert sorted(calls) == sorted(left)
@@ -176,7 +181,10 @@ def test_a_row_the_nfc_quick_check_proves_nfc_stays_in_c(tokenizer, encoder, mon
 def test_rows_of_marks_in_any_order_encode_as_the_rust_backend(tokenizer, encoder, monkeypatch):
     rng = random.Random(15)
     marks = [chr(cp) for cp in range(0x300, 0x2000) if unicodedata.combining(chr(cp))] + ["\u093c", "\u0f71", "\u05c1"]
+    # Maybe code points of class 0 and the starters they compose with (Tamil, Kannada, Hangul jamo and syllables).
+    marks += ["\u0bbe", "\u0bd7", "\u0cd5", "\u1161", "\u1175", "\u11a8", "\u11c2"]
     letters = [*"aeiouxyz <>", "क", "ש", "ب", "ಕ", "த", "é", "ê", "Å", "\u212b", "\u0f40"]
+    letters += ["\u0bc6", "\u0bc7", "\u0cbf", "\u1100", "\u1112", "\uac00", "\uac01", "\u1ee5", "\u01d7"]
     texts = [
         "".join(rng.choice(marks if rng.random() < 0.4 else letters) for _ in range(rng.randint(1, 24)))
         for _ in range(3000)
@@ -197,13 +205,16 @@ def test_a_row_with_a_combining_mark_and_an_added_token_goes_to_rust(tokenizer, 
 
 
 def test_a_row_python_cannot_normalize_goes_through_the_tokenizers_normalizer(tokenizer, encoder, monkeypatch):
-    # U+16D63 + U+16D68 compose in Unicode 16.0; a Python whose database is older does not know them.
+    # U+16D63 + U+16D68 and U+113C2 + U+113B8 compose in Unicode 16.0; a Python whose database is older does not know
+    # them. The C side proves the second row NFC under 16.0 (U+0301 blocks U+113B8 from U+113C2), and so under every
+    # version: it never reaches Python.
     texts = ["\U00016d63\U00016d68 cafe\u0301", "x\U000113c2\u0301\U000113b8", "e\u0301 \u212b \u1e0b\u0323"]
+    texts += ["x\U000113c2\U000113b8"]
     calls = []
     normalize = byte_level_bpe._known_nfc
     monkeypatch.setattr(byte_level_bpe, "_known_nfc", lambda text: calls.append(text) or normalize(text))
     assert _rows(encoder, texts, threads=2) == encode_texts(tokenizer, texts)
-    assert sorted(calls) == sorted(texts)
+    assert sorted(calls) == sorted(texts[:1] + texts[2:])
 
 
 def test_a_range_the_c_side_wrote_whole_is_returned_as_its_own_buffers(tokenizer, encoder):

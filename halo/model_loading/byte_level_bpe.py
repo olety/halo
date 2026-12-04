@@ -113,7 +113,7 @@ _SIGNATURES = {
     "bpe_model_create_ex": (_P, [_P, _P, _P, _P, _I64, _P, _P, _P, _P, _I32, _P, _P, _U32, _I32, _I32, _I32]),
     "bpe_model_build_vocab": (_I64, [_P, _P, _P, _P, _I64, _I32]),
     "bpe_model_free": (None, [_P]),
-    "bpe_model_attach_nfc_check": (_I32, [_P, _P, _P, _U32]),
+    "bpe_model_attach_nfc_check": (_I32, [_P, _P, _P, _U32, _P, _U32, _P, _U32]),
     "bpe_encode_chunks": (_I32, [_P, _P, _I32, _P, _P, _P, _I32]),
 }
 # byte_level_bpe.h's status codes, the fallback reason of a code point NFC may change, and added-token flags.
@@ -403,13 +403,14 @@ class ByteLevelBpeEncoder:
         token_table = _addresses(tables["tokens"], tables["token_offsets"], token_ids)
         if library.bpe_model_build_vocab(model, *token_table, len(token_ids), available_cpu_count()) < 0:
             raise MemoryError("bpe_model_build_vocab could not allocate the encoder's token table")
-        # A row holding a code point NFC may change stays in C where Unicode's NFC quick check proves it NFC already.
+        # A row holding a code point NFC may change stays in C where Unicode's NFC check proves it NFC already: the quick
+        # check, and for a code point it calls Maybe, that nothing before it composes with it.
         if tables["has_nfc"] and fast_path_on(BYTE_LEVEL_BPE_NFC_CHECK):
             status = library.bpe_model_attach_nfc_check(model, *load_nfc_check_table())
             if status == _STATUS_NO_MEMORY:
-                raise MemoryError("bpe_model_attach_nfc_check could not allocate the NFC quick-check table")
+                raise MemoryError("bpe_model_attach_nfc_check could not allocate the NFC check table")
             if status != 0:
-                raise RuntimeError(f"bpe_model_attach_nfc_check refused the NFC quick-check table (status {status})")
+                raise RuntimeError(f"bpe_model_attach_nfc_check refused the NFC check table (status {status})")
         self._tokenizer, self._library, self._model = tokenizer, library, model
         self._added_tokens, self.identity, self.largest_id = tables["added_tokens"], identity, tables["largest_id"]
         # A row the C side leaves for a code point NFC may change (one the quick check does not prove NFC) is normalized

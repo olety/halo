@@ -176,6 +176,10 @@ struct bpe_model {
     uint8_t           *nfc_stage1;
     uint8_t           *nfc_stage2;
     uint32_t           nfc_n_blocks;
+    uint32_t           nfc_n_pairs;
+    uint64_t          *nfc_pairs;    /* first << 21 | second of the primary composites whose second is MAYBE, sorted */
+    uint32_t          *nfc_starters; /* cp << 8 | the highest rank of its decomposition's non-starters, sorted by cp */
+    uint32_t           nfc_n_starters;
 
     int32_t            byte_ids[256];
 
@@ -1828,16 +1832,47 @@ BPE_CROSS_UNIT int bpe_lex_tekken_unicode(const bpe_model_t *m, bpe_worker_t *w,
 #endif
 
 #if BPE_UNIT_HOLDS(1)
-/* ---- NFC quick check (UAX #15 section 9) over the model's table ----
- * 1 when no code point of the row has BPE_NFC_CHECK_FAIL and the combining classes of its non-starters never decrease
- * between two starters: the row is NFC under Unicode 16.0.0, and so under every version (the normalization stability
- * policy; a version that knows fewer code points reorders and composes less). 0 otherwise, or on invalid UTF-8. */
+/* Whether the MAYBE code point cp (class rank `rank`), not blocked from `starter`, may compose with it (UAX #15
+ * section 10): a primary composite's pair, Hangul's L + V or LV + T, or a starter whose decomposition holds a
+ * non-starter of a higher class, which canonical ordering would move behind cp. */
+static int bpe_nfc_composes(const bpe_model_t *m, uint32_t starter, uint32_t cp, uint8_t rank) {
+    if (starter >= 0x1100u && starter <= 0x1112u && cp >= 0x1161u && cp <= 0x1175u) return 1;
+    if (starter >= 0xAC00u && starter <= 0xD7A3u && (starter - 0xAC00u) % 28u == 0 && cp >= 0x11A8u && cp <= 0x11C2u)
+        return 1;
+    uint64_t key = ((uint64_t)starter << 21) | cp;
+    uint32_t lo = 0, hi = m->nfc_n_pairs;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        if (m->nfc_pairs[mid] < key) lo = mid + 1u;
+        else hi = mid;
+    }
+    if (lo < m->nfc_n_pairs && m->nfc_pairs[lo] == key) return 1;
+    lo = 0;
+    hi = m->nfc_n_starters;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        if ((m->nfc_starters[mid] >> 8) < starter) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo < m->nfc_n_starters && (m->nfc_starters[lo] >> 8) == starter && (m->nfc_starters[lo] & 0xFFu) > rank;
+}
+
+/* ---- NFC check (UAX #15 sections 9 and 10) over the model's table ----
+ * 1 when no code point of the row has BPE_NFC_CHECK_FAIL, the combining classes of its non-starters never decrease
+ * between two starters, and no BPE_NFC_CHECK_MAYBE code point composes with the last starter before it (it is blocked
+ * from it, or bpe_nfc_composes says no): the row is NFC under Unicode 16.0.0, and so under every version (the
+ * normalization stability policy; a version that knows fewer code points reorders and composes less). 0 otherwise, or
+ * on invalid UTF-8. */
 static int bpe_row_is_nfc(const bpe_model_t *m, const uint8_t *t, int64_t n) {
-    uint8_t last = 0;
+    uint8_t last = 0;              /* the class rank of the code point before */
+    uint32_t starter = UINT32_MAX; /* the last starter, none yet */
+    int32_t between = -1;          /* the highest rank among the non-starters since that starter, -1: none */
     for (int64_t i = 0; i < n;) {
         uint8_t b0 = t[i];
         if (b0 < 0x80u) {
             last = 0;
+            starter = b0;
+            between = -1;
             i++;
             continue;
         }
@@ -1864,7 +1899,17 @@ static int bpe_row_is_nfc(const bpe_model_t *m, const uint8_t *t, int64_t n) {
         if (entry & BPE_NFC_CHECK_FAIL) return 0;
         uint8_t rank = (uint8_t)(entry & BPE_NFC_CHECK_CLASS);
         if (rank != 0 && last > rank) return 0;
+        if ((entry & BPE_NFC_CHECK_MAYBE) && starter != UINT32_MAX) {
+            int blocked = rank != 0 ? between >= (int32_t)rank : between != -1;
+            if (!blocked && bpe_nfc_composes(m, starter, cp, rank)) return 0;
+        }
         last = rank;
+        if (rank == 0) {
+            starter = cp;
+            between = -1;
+        } else if ((int32_t)rank > between) {
+            between = rank;
+        }
         i += len;
     }
     return 1;
@@ -2786,6 +2831,8 @@ void bpe_model_free(bpe_model_t *m) {
     free(m->u16_stage2);
     free(m->nfc_stage1);
     free(m->nfc_stage2);
+    free(m->nfc_pairs);
+    free(m->nfc_starters);
     free(m->merges);
     free(m->vocab);
     free(m->vocab_arena);
@@ -2827,25 +2874,51 @@ void bpe_model_set_avx2(bpe_model_t *m, int32_t enable) {
 #endif
 }
 
-int32_t bpe_model_attach_nfc_check(bpe_model_t *m, const uint8_t *stage1, const uint8_t *stage2, uint32_t n_blocks) {
+int32_t bpe_model_attach_nfc_check(
+    bpe_model_t *m, const uint8_t *stage1, const uint8_t *stage2, uint32_t n_blocks, const uint64_t *pairs,
+    uint32_t n_pairs, const uint32_t *starters, uint32_t n_starters
+) {
     if (!m || !stage1 || !stage2 || n_blocks == 0 || n_blocks > 256u) return BPE_ERR_ARGS;
+    if ((n_pairs && !pairs) || (n_starters && !starters)) return BPE_ERR_ARGS;
     for (uint32_t b = 0; b < BPE_U16_STAGE1_SIZE; b++) {
         if (stage1[b] >= n_blocks) return BPE_ERR_ARGS;
     }
     uint8_t *s1 = (uint8_t *)malloc(BPE_U16_STAGE1_SIZE);
     uint8_t *s2 = (uint8_t *)malloc((size_t)n_blocks * 256u);
-    if (!s1 || !s2) {
+    uint64_t *p = n_pairs ? (uint64_t *)malloc((size_t)n_pairs * sizeof(uint64_t)) : NULL;
+    uint32_t *s = n_starters ? (uint32_t *)malloc((size_t)n_starters * sizeof(uint32_t)) : NULL;
+    if (!s1 || !s2 || (n_pairs && !p) || (n_starters && !s)) {
         free(s1);
         free(s2);
+        free(p);
+        free(s);
         return BPE_ERR_NOMEM;
     }
     memcpy(s1, stage1, BPE_U16_STAGE1_SIZE);
     memcpy(s2, stage2, (size_t)n_blocks * 256u);
+    if (n_pairs) memcpy(p, pairs, (size_t)n_pairs * sizeof(uint64_t));
+    if (n_starters) memcpy(s, starters, (size_t)n_starters * sizeof(uint32_t));
+    int sorted = 1;
+    for (uint32_t i = 1; i < n_pairs; i++) sorted &= p[i - 1] < p[i];
+    for (uint32_t i = 1; i < n_starters; i++) sorted &= (s[i - 1] >> 8) < (s[i] >> 8);
+    if (!sorted) {
+        free(s1);
+        free(s2);
+        free(p);
+        free(s);
+        return BPE_ERR_ARGS;
+    }
     free(m->nfc_stage1);
     free(m->nfc_stage2);
-    m->nfc_stage1   = s1;
-    m->nfc_stage2   = s2;
-    m->nfc_n_blocks = n_blocks;
+    free(m->nfc_pairs);
+    free(m->nfc_starters);
+    m->nfc_stage1     = s1;
+    m->nfc_stage2     = s2;
+    m->nfc_n_blocks   = n_blocks;
+    m->nfc_pairs      = p;
+    m->nfc_n_pairs    = n_pairs;
+    m->nfc_starters   = s;
+    m->nfc_n_starters = n_starters;
     return BPE_OK;
 }
 

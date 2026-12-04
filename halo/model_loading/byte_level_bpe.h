@@ -92,10 +92,12 @@ extern "C" {
 #define BPE_ERR_FALLBACK_CAP -4 /* caller's fallback_rows array smaller than n_fallback */
 
 /* ---- Whole-row fallback reasons ---- */
-/* NFC quick-check table entry (bpe_model_attach_nfc_check): the rank of the code point's canonical combining class
- * among the distinct classes in bits 0-6, and in bit 7 whether its NFC_Quick_Check is not Yes, its decomposition starts
- * with such a code point or a non-starter, or Unicode 16.0.0 leaves it unassigned. */
-#define BPE_NFC_CHECK_CLASS 0x7Fu
+/* NFC check table entry (bpe_model_attach_nfc_check): the rank of the code point's canonical combining class among the
+ * distinct classes in bits 0-5; in bit 6 whether its NFC_Quick_Check is Maybe (it may compose with the starter before
+ * it); in bit 7 whether its NFC_Quick_Check is No, its decomposition starts with a code point that is not Yes or with a
+ * non-starter, or Unicode 16.0.0 leaves it unassigned. */
+#define BPE_NFC_CHECK_CLASS 0x3Fu
+#define BPE_NFC_CHECK_MAYBE 0x40u
 #define BPE_NFC_CHECK_FAIL  0x80u
 
 #define BPE_FB_NONE          0u
@@ -211,9 +213,15 @@ int64_t bpe_model_build_vocab(
 
 void bpe_model_free(bpe_model_t *m);
 
-/* Copy the NFC quick-check table (two stages shaped as u16_stage1/2) into the model: a row left for an NFC_UNSAFE code
- * point that the check proves NFC is then lexed as it is. Returns BPE_OK, BPE_ERR_ARGS or BPE_ERR_NOMEM. */
-int32_t bpe_model_attach_nfc_check(bpe_model_t *m, const uint8_t *stage1, const uint8_t *stage2, uint32_t n_blocks);
+/* Copy the NFC check table (two stages shaped as u16_stage1/2), the primary composites' pairs whose second code
+ * point is MAYBE (first << 21 | second, strictly increasing) and, per starter whose canonical decomposition holds
+ * non-starters, the highest class rank among them (cp << 8 | rank, strictly increasing by cp) into the model: a row
+ * left for an NFC_UNSAFE code point that the check proves NFC is then lexed as it is. Returns BPE_OK, BPE_ERR_ARGS or
+ * BPE_ERR_NOMEM. */
+int32_t bpe_model_attach_nfc_check(
+    bpe_model_t *m, const uint8_t *stage1, const uint8_t *stage2, uint32_t n_blocks, const uint64_t *pairs,
+    uint32_t n_pairs, const uint32_t *starters, uint32_t n_starters
+);
 
 /* Model diagnostics / test controls. */
 int32_t  bpe_model_pattern(const bpe_model_t *m);
