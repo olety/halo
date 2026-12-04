@@ -115,7 +115,7 @@ def _copy(model: str, target: Path) -> Path:
     target.mkdir(parents=True)
     for name in _TOKENIZER_FILES:
         if (_snapshot(model) / name).is_file():
-            shutil.copy(_snapshot(model) / name, target / name)
+            shutil.copyfile(_snapshot(model) / name, target / name)
     return target
 
 
