@@ -7,6 +7,7 @@ probe at first use per scaling, rank and width checks the two agree bit for bit,
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 
 import torch
 import triton
@@ -34,6 +35,11 @@ _PROBE_ROWS = (1, 127, 1024, 4096)
 
 _probe_verdicts: dict[tuple[int, float, int, int], bool] = {}
 _warned_unmeasured: set[int] = set()
+# Per device, why the stream does not run there (None where it does) and its largest rank there: fixed for the run, and
+# read on every call of the up projection.
+_device_verdicts: dict[torch.device, tuple[str | None, int]] = {}
+# True while lora_up_accumulate calls the op on operands its refusal has just checked; a direct call checks them.
+_operands_checked = False
 
 
 # Not specialized on the row count, so a new token count compiles no new variant.
@@ -94,8 +100,10 @@ def _launch(
     rows, cols = base.shape
     rank = h.shape[1]
     grid = (triton.cdiv(rows, block_m) * triton.cdiv(cols, block_n),)
-    # Triton launches on the current device and its current stream: make them the operands'.
-    with torch.cuda.device(base.device):
+    # Triton launches on the current device and its current stream: make them the operands' where they differ (the
+    # context costs host time on every call, and the operands' device is nearly always the current one).
+    same = base.device.index == torch.cuda.current_device()
+    with nullcontext() if same else torch.cuda.device(base.device):
         _lora_up_accumulate_kernel[grid](
             base,
             h,
@@ -124,7 +132,8 @@ def lora_up_accumulate_op(base: torch.Tensor, h: torch.Tensor, lora_b: torch.Ten
     ``lora_b [N, r]`` on one device, ``r`` a power of two from 16; one op, so a checkpoint policy can keep or replay it
     whole. Operands outside that contract raise; which devices and ranks it runs on is :func:`lora_up_accumulate`'s
     rule."""
-    _raise_on_contract(base, h, lora_b)
+    if not _operands_checked:
+        _raise_on_contract(base, h, lora_b)
     return _launch(base, h, lora_b, scaling, torch.empty_like(base))
 
 
@@ -193,11 +202,15 @@ def _device_refusal(device: torch.device) -> str | None:
 
 def lora_up_accumulate_refusal(base: torch.Tensor, h: torch.Tensor, lora_b: torch.Tensor) -> str | None:
     """Why the stream does not run on these operands, or None."""
-    return (
-        _device_refusal(base.device)
-        or _autocast_refusal()
-        or _operand_refusal(base, h, lora_b, MEASURED_MAX_RANK[cuda_capability(base.device)])
-    )
+    if not _STREAM_ENABLED:
+        return "HALO_LORA_UP_STREAM=0"
+    device = base.device
+    verdict = _device_verdicts.get(device)
+    if verdict is None:
+        reason = _device_refusal(device)
+        verdict = _device_verdicts[device] = (reason, 0 if reason else MEASURED_MAX_RANK[cuda_capability(device)])
+    reason, max_rank = verdict
+    return reason or _autocast_refusal() or _operand_refusal(base, h, lora_b, max_rank)
 
 
 def _may_probe(tensor: torch.Tensor) -> bool:
@@ -225,6 +238,7 @@ def _probe(device: torch.device, scaling: float, rank: int, cols: int) -> bool:
 def lora_up_accumulate(base: torch.Tensor, h: torch.Tensor, lora_b: torch.Tensor, scaling: float) -> torch.Tensor:
     """``torch.addmm(base, h, lora_b.t(), alpha=scaling)``'s result: streamed where the operands qualify and the
     first-use probe for this scaling, rank and width found the stream bit-equal to it, else that ``addmm``."""
+    global _operands_checked
     if lora_up_accumulate_refusal(base, h, lora_b) is None:
         key = (base.device.index, float(scaling), h.shape[1], base.shape[1])
         verdict = _probe_verdicts.get(key)
@@ -239,5 +253,9 @@ def lora_up_accumulate(base: torch.Tensor, h: torch.Tensor, lora_b: torch.Tensor
                     f"differs from torch.addmm on the probe, so addmm runs there."
                 )
         if verdict:
-            return torch.ops.halo.lora_up_accumulate(base, h, lora_b, scaling)
+            _operands_checked = True
+            try:
+                return torch.ops.halo.lora_up_accumulate(base, h, lora_b, scaling)
+            finally:
+                _operands_checked = False
     return torch.addmm(base, h, lora_b.t(), alpha=scaling)

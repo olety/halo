@@ -22,6 +22,7 @@ def _capability(monkeypatch, capability: tuple[int, int], hip: str | None = None
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kwargs: capability)
     monkeypatch.setattr(torch.version, "hip", hip)
     monkeypatch.setattr(up, "_warned_unmeasured", set())
+    monkeypatch.setattr(up, "_device_verdicts", {})
 
 
 @pytest.mark.parametrize(
@@ -124,6 +125,28 @@ def test_a_refused_call_and_the_switch_keep_addmms_result(monkeypatch):
         )
     monkeypatch.setattr(up, "_STREAM_ENABLED", False)
     assert lora_up_accumulate_refusal(base, h, lora_b) == "HALO_LORA_UP_STREAM=0"
+
+
+def test_the_device_verdict_is_read_once_per_device(monkeypatch):
+    _capability(monkeypatch, (9, 0))
+    reads = []
+    monkeypatch.setattr(up, "_device_refusal", lambda device: reads.append(device) or "counted")
+    base, h, lora_b = _operands(rank=64)
+    for _ in range(3):
+        assert lora_up_accumulate_refusal(base, h, lora_b) == "counted"
+    assert reads == [base.device]
+
+
+def test_a_direct_call_of_the_op_checks_its_operands_and_the_wrappers_call_does_not(monkeypatch):
+    checked = []
+    monkeypatch.setattr(up, "_raise_on_contract", lambda *operands: checked.append(len(operands)))
+    monkeypatch.setattr(up, "_launch", lambda base, h, lora_b, scaling, y: y)
+    base, h, lora_b = _operands(rank=16)
+    torch.ops.halo.lora_up_accumulate(base, h, lora_b, 2.0)
+    assert checked == [3]
+    monkeypatch.setattr(up, "_operands_checked", True)
+    torch.ops.halo.lora_up_accumulate(base, h, lora_b, 2.0)
+    assert checked == [3]
 
 
 def test_the_op_gives_the_base_shape_and_dtype_on_meta_tensors():
