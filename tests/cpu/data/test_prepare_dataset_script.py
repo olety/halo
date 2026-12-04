@@ -3,6 +3,7 @@
 ``main()`` in a fresh subprocess so the accelerate singleton starts unset. A ``--num_shards N`` publish must be
 what the sharded loader hands ``N`` DP ranks, every row exactly once."""
 
+import gc
 import json
 import os
 import signal
@@ -352,6 +353,18 @@ def test_the_bake_leaves_no_map_cache_behind_and_stores_no_full_sequence_labels(
         assert left == [], f"the bake left map caches behind: {left}"
         features = load_preprocessed_dataset(out)["train"].features
         assert set(features) == {"input_ids", "seq_lengths"}, features
+
+
+def test_load_tokenizer_moves_what_it_leaves_alive_out_of_the_collectors_scans(tmp_path):
+    word_level_tokenizer(["a", "b"]).save_pretrained(tmp_path)
+    config = PreprocessingConfig(model_name_or_path=str(tmp_path), mode="text", text_field="text")
+    frozen = gc.get_freeze_count()
+    try:
+        tokenizer = prepare_dataset_tool.load_tokenizer(config)
+        assert gc.get_freeze_count() > frozen
+        assert not any(tracked is tokenizer for tracked in gc.get_objects()), "the tokenizer is in a generation"
+    finally:
+        gc.unfreeze()
 
 
 if __name__ == "__main__":

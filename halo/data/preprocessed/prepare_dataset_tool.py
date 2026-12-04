@@ -2,6 +2,7 @@
 arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
+import gc
 import hashlib
 import logging
 import os
@@ -86,7 +87,8 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     """The bake's tokenizer; for a raw-text bake, its C encoder starts building while the input loads. The input's
-    parquet string decoder and the C encoder compile while the tokenizer loads."""
+    parquet string decoder and the C encoder compile while the tokenizer loads. Every object alive once the tokenizer
+    is set up is moved out of the cyclic collector's scans (``gc.freeze``)."""
     start_parquet_strings_build()
     if config.mode == "text":
         start_byte_level_bpe_compile()
@@ -96,6 +98,9 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
             config.model_name_or_path, trust_remote_code=config.trust_remote_code
         )
     apply_tokenizer_overrides(tokenizer, config)
+    # The modules the run imported and the tokenizer live until the tool ends. Left in the collector's generations, the
+    # full collection the pause put off comes back to scan all of them inside the encode; frozen, it never does.
+    gc.freeze()
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
