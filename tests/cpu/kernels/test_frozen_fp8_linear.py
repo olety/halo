@@ -331,9 +331,10 @@ if not (torch.equal(got[0].view(torch.uint8), expected[0].view(torch.uint8)) and
 codes = fp8.quantize_weight_128x128(torch.randn(144, 272)).qdata
 if not torch.equal(fp8.fp8_transpose(codes).view(torch.uint8), codes.t().contiguous().view(torch.uint8)):
     findings.append("transpose")
-# Every byte value, both sides of the word kernel's condition (N and K multiples of 4) and tiles cut at both edges
-# (the interpreter's 16-row x 4-word tiles): 20 x 36 bytes and 52 x 4 take the word kernel, 6 x 10 the byte kernel.
-for shape in ((20, 36), (52, 4), (6, 10)):
+# Every byte value, both sides of the word kernel's condition (N and K multiples of 4) and of its tiles dividing the
+# matrix (the interpreter's 16-row x 4-word tiles): 32 x 16 and 16 x 32 bytes take the unmasked word kernel, 20 x 36
+# and 52 x 4 the masked one with tiles cut at both edges, 6 x 10 the byte kernel.
+for shape in ((32, 16), (16, 32), (20, 36), (52, 4), (6, 10)):
     raw = torch.randint(0, 256, shape, dtype=torch.uint8)
     got = fp8.fp8_transpose(raw.view(torch.float8_e4m3fn))
     if not (got.is_contiguous() and torch.equal(got.view(torch.uint8), raw.t().contiguous())):
