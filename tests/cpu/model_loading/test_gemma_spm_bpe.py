@@ -94,6 +94,14 @@ def test_category_edges_byte_fallback_and_added_tokens_encode_as_the_rust_backen
     assert _rows(encoder, texts, threads=4) == encode_texts(tokenizer, texts)
 
 
+@pytest.mark.parametrize("cap", [None, 5, 37])
+def test_repeated_long_pieces_and_digit_runs_from_the_piece_cache_encode_as_the_rust_backend(tokenizer, encoder, cap):
+    words = [" photosynthesis", " 12345678901", " " + "x" * 31, " " + "qz" * 16, "1234", " 00000000", " a1b2c3d4e5"]
+    texts = ["".join(random.Random(seed).choices(words, k=40)) for seed in range(200)]
+    eos = [tokenizer.eos_token_id]
+    assert _rows(encoder, texts, eos, cap, threads=1) == [ids[:cap] + eos for ids in encode_texts(tokenizer, texts)]
+
+
 @pytest.mark.parametrize("cap", [None, 0, 3, -2, 2**64, -(2**64)])
 def test_rows_are_cut_as_a_slice_cuts_them_and_end_with_eos(tokenizer, encoder, cap):
     texts = ["Hello there, world.", "naïve café", "x", "<start_of_turn>user\nhi", "▁▁ lead"]

@@ -48,6 +48,24 @@ typedef struct {
 _Static_assert(sizeof(gemma_l1_slot_t) == 16, "gemma_l1_slot_t must be 16 bytes");
 _Static_assert(sizeof(gemma_l1_slot_t) * GEMMA_L1_CACHE_SLOTS == 131072, "L1 cache must be 128 KiB");
 
+/* ---- Per-thread direct-mapped piece cache: an exact BPE result the L1 cannot hold (more than 3 ids, or a piece of 9
+ * to 32 bytes), keyed by the piece's own bytes. A piece is cut at merge barriers, so its ids depend on its bytes alone;
+ * a slot is filled only from the merge's uncut result and compared on every byte before it is used. ---- */
+#define GEMMA_PIECE_CACHE_BITS  14u
+#define GEMMA_PIECE_CACHE_SLOTS (1u << GEMMA_PIECE_CACHE_BITS)
+#define GEMMA_PIECE_KEY_MAX     32
+#define GEMMA_PIECE_TOK_MAX     14
+/* Ids a merge reports back to its caller for caching: as many as the piece cache holds. */
+#define GEMMA_CAPTURE_TOK_MAX   GEMMA_PIECE_TOK_MAX
+
+typedef struct {
+    uint64_t hash;
+    uint8_t  len;  /* 0: an empty slot */
+    uint8_t  ntok;
+    uint8_t  key[GEMMA_PIECE_KEY_MAX];
+    int32_t  toks[GEMMA_PIECE_TOK_MAX];
+} gemma_piece_slot_t;
+
 /* ---- Shared compact 16-byte ASCII VocabSlot table with verified is_self bit ---- */
 #define GEMMA_VOCAB_LEN_MASK     0xFFFFu
 #define GEMMA_VOCAB_META_IS_SELF (1u << 16)
@@ -170,6 +188,7 @@ struct gemma_model {
 /* ---- Per-thread worker scratch (64-byte aligned) ---- */
 struct gemma_worker {
     gemma_l1_slot_t       cache[GEMMA_L1_CACHE_SLOTS]; /* 128 KiB direct-mapped L1 inline cache */
+    gemma_piece_slot_t   *pieces;                      /* GEMMA_PIECE_CACHE_SLOTS slots, or NULL: no piece cache */
     gemma_symbol_t       *symbols;
     int64_t               symbols_cap;
     gemma_queued_merge_t *queue;
@@ -470,6 +489,42 @@ static inline int gemma_sink_push_small(gemma_row_sink_t *s, const int32_t *toks
     return 0;
 }
 
+static inline int gemma_sink_push_many(gemma_row_sink_t *s, const int32_t *toks, int32_t k) {
+    if (__builtin_expect(!s->has_cap || s->cap < 0 || s->uncut_len + k <= s->cap, 1)) {
+        if (__builtin_expect(s->write_pos + k > s->ids_cap, 0)) {
+            s->err = GEMMA_ERR_OVERFLOW;
+            return -1;
+        }
+        memcpy(s->ids + s->write_pos, toks, (size_t)k * sizeof(int32_t));
+        s->write_pos += k;
+        s->uncut_len += k;
+        return 0;
+    }
+    for (int32_t i = 0; i < k; i++) {
+        if (gemma_sink_push1(s, toks[i]) != 0) return -1;
+    }
+    return 0;
+}
+
+static inline gemma_piece_slot_t *gemma_piece_slot(gemma_worker_t *w, uint64_t h) {
+    return w->pieces ? &w->pieces[(h >> 24) & (GEMMA_PIECE_CACHE_SLOTS - 1u)] : NULL;
+}
+
+static inline int gemma_piece_hit(const gemma_piece_slot_t *slot, uint64_t h, const uint8_t *p, int64_t n) {
+    return slot && slot->len == (uint8_t)n && slot->hash == h && memcmp(slot->key, p, (size_t)n) == 0;
+}
+
+static inline void gemma_piece_store(
+    gemma_piece_slot_t *slot, uint64_t h, const uint8_t *p, int64_t n, const int32_t *toks, int32_t ntok
+) {
+    if (!slot || n < 2 || n > GEMMA_PIECE_KEY_MAX || ntok < 1 || ntok > GEMMA_PIECE_TOK_MAX) return;
+    slot->hash = h;
+    slot->len  = (uint8_t)n;
+    slot->ntok = (uint8_t)ntok;
+    memcpy(slot->key, p, (size_t)n);
+    memcpy(slot->toks, toks, (size_t)ntok * sizeof(int32_t));
+}
+
 static inline int gemma_l1_can_pack(int32_t ntok, const int32_t *toks) {
     if (ntok < 1 || ntok > GEMMA_L1_TOK_MAX) return 0;
     if ((uint32_t)toks[0] > GEMMA_L1_TOK20_MASK) return 0;
@@ -639,14 +694,15 @@ static int gemma_merge_syms(
 }
 
 /* Exact Word::merge_all on pure-ASCII raw bytes p[0..n) (mapping b -> m->ascii_init_id[b], where
- * ' ' -> sp_id), capturing up to 3 tokens for L1 inline caching. */
+ * ' ' -> sp_id), capturing up to GEMMA_CAPTURE_TOK_MAX tokens (and counting one more when there are more) for the
+ * L1 and piece caches. */
 static int gemma_merge_ascii_core(
     const gemma_model_t *m,
     gemma_worker_t      *w,
     gemma_row_sink_t    *sink,
     const uint8_t       *p,
     int64_t              n,
-    int32_t              cap_toks[GEMMA_L1_TOK_MAX],
+    int32_t              cap_toks[GEMMA_CAPTURE_TOK_MAX],
     int32_t             *cap_ntok
 ) {
     if (n == 2) {
@@ -742,8 +798,8 @@ static int gemma_merge_ascii_core(
     int32_t ntok = 0;
     for (int32_t idx = 0; idx != -1; idx = s[idx].next) {
         int32_t id = s[idx].id;
-        if (ntok < GEMMA_L1_TOK_MAX) cap_toks[ntok] = id;
-        if (ntok <= GEMMA_L1_TOK_MAX) ntok++;
+        if (ntok < GEMMA_CAPTURE_TOK_MAX) cap_toks[ntok] = id;
+        if (ntok <= GEMMA_CAPTURE_TOK_MAX) ntok++;
         if (gemma_sink_push1(sink, id) != 0) return -1;
     }
     *cap_ntok = ntok;
@@ -762,14 +818,14 @@ static int gemma_is_self_ascii_token(
         .row_start = 0, .write_pos = 0, .uncut_len = 0,
         .cap = 2, .has_cap = 1, .err = GEMMA_OK,
     };
-    int32_t cap_toks[GEMMA_L1_TOK_MAX];
+    int32_t cap_toks[GEMMA_CAPTURE_TOK_MAX];
     int32_t cap_ntok = 0;
     int rc = gemma_merge_ascii_core(m, w, &sink, p, n, cap_toks, &cap_ntok);
     if (rc != 0) return sink.err;
     return (sink.uncut_len == 1 && out_buf[0] == want_id) ? 1 : 0;
 }
 
-/* 3-tier hot path for pure-ASCII pieces (every byte < 0x80): L1 cache -> VocabSlot -> exact BPE. */
+/* Hot path for pure-ASCII pieces (every byte < 0x80): L1 cache -> VocabSlot -> piece cache -> exact BPE. */
 static inline int gemma_emit_ascii_piece(
     const gemma_model_t *m,
     gemma_worker_t      *w,
@@ -817,18 +873,22 @@ static inline int gemma_emit_ascii_piece(
             }
         }
 
-        int32_t cap_toks[GEMMA_L1_TOK_MAX];
+        gemma_piece_slot_t *slot = gemma_piece_slot(w, h);
+        if (gemma_piece_hit(slot, h, p, n)) return gemma_sink_push_many(sink, slot->toks, slot->ntok);
+        int32_t cap_toks[GEMMA_CAPTURE_TOK_MAX];
         int32_t cap_ntok = 0;
         if (gemma_merge_ascii_core(m, w, sink, p, n, cap_toks, &cap_ntok) != 0) return -1;
         if (gemma_l1_can_pack(cap_ntok, cap_toks)) {
             l1->packed_key = key;
             l1->payload    = gemma_l1_pack((uint32_t)n, cap_ntok, cap_toks);
+        } else {
+            gemma_piece_store(slot, h, p, n, cap_toks, cap_ntok);
         }
         return 0;
     }
 
+    uint64_t h = gemma_hash_bytes_long(p, n);
     if (n <= GEMMA_VOCAB_MAX_KEY_LEN && m->vocab != NULL) {
-        uint64_t h = gemma_hash_bytes_long(p, n);
         uint32_t h32 = (uint32_t)(h >> 32);
         uint64_t vmask = m->vocab_mask;
         const gemma_vocab_slot_t *vtbl = m->vocab;
@@ -845,9 +905,14 @@ static inline int gemma_emit_ascii_piece(
         }
     }
 
-    int32_t cap_toks[GEMMA_L1_TOK_MAX];
+    gemma_piece_slot_t *slot = n <= GEMMA_PIECE_KEY_MAX ? gemma_piece_slot(w, h) : NULL;
+    if (gemma_piece_hit(slot, h, p, n)) return gemma_sink_push_many(sink, slot->toks, slot->ntok);
+    int32_t cap_toks[GEMMA_CAPTURE_TOK_MAX];
     int32_t cap_ntok = 0;
-    return gemma_merge_ascii_core(m, w, sink, p, n, cap_toks, &cap_ntok);
+    int rc = gemma_merge_ascii_core(m, w, sink, p, n, cap_toks, &cap_ntok);
+    if (rc != 0) return rc;
+    gemma_piece_store(slot, h, p, n, cap_toks, cap_ntok);
+    return 0;
 }
 
 /* ---- Strict RFC 3629 UTF-8 decoder ---- */
@@ -1433,16 +1498,20 @@ gemma_worker_t *gemma_worker_create(void) {
     void *ptr = NULL;
     if (posix_memalign(&ptr, 64, sizeof(gemma_worker_t)) != 0 || !ptr) return NULL;
     memset(ptr, 0, sizeof(gemma_worker_t));
-    return (gemma_worker_t *)ptr;
+    gemma_worker_t *w = (gemma_worker_t *)ptr;
+    w->pieces = (gemma_piece_slot_t *)calloc(GEMMA_PIECE_CACHE_SLOTS, sizeof(gemma_piece_slot_t));  /* NULL: no cache */
+    return w;
 }
 
 void gemma_worker_reset_cache(gemma_worker_t *w) {
     if (!w) return;
     memset(w->cache, 0, sizeof(w->cache));
+    if (w->pieces) memset(w->pieces, 0, (size_t)GEMMA_PIECE_CACHE_SLOTS * sizeof(gemma_piece_slot_t));
 }
 
 void gemma_worker_free(gemma_worker_t *w) {
     if (!w) return;
+    free(w->pieces);
     free(w->symbols);
     free(w->queue);
     free(w->seg_syms);
