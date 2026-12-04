@@ -4,12 +4,15 @@ loads the tokenizer and encodes. Each worker packs contiguous groups of 1,000-ro
 batch function and writes each group to one Arrow stream file with pyarrow's writer; the split maps the files in order.
 Without the pool, or on any error in it, the split packs with coordinated_pack."""
 
+import concurrent.futures
 import contextlib
+import glob
 import json
 import logging
 import multiprocessing
 import os
 import pickle
+import signal
 import threading
 import traceback
 from collections.abc import Iterator
@@ -46,12 +49,15 @@ class _BakePackPool:
         context = multiprocessing.get_context("fork")
         self.workers = workers
         self._connection, server_end = context.Pipe()
-        self._server = context.Process(target=_serve, args=(server_end, workers), name="bake-pack-server", daemon=True)
+        self._server = context.Process(
+            target=_serve, args=(server_end, self._connection, workers), name="bake-pack-server", daemon=True
+        )
         self._server.start()
         server_end.close()
 
     def pack(self, documents: Dataset, seq_length: int, strategy: str, stem: str) -> list[tuple[str, int]]:
-        """Each group file written for ``documents``, in row order, with its packed row count."""
+        """Each group file written for ``documents``, in row order, with its packed row count. On any failure no
+        group file of this request is left behind."""
         payload = pickle.dumps(documents, protocol=pickle.HIGHEST_PROTOCOL)
         if len(payload) > _LARGEST_REQUEST_BYTES:
             raise ValueError(f"the split pickles to {len(payload):,} bytes: its rows are held in memory")
@@ -66,11 +72,23 @@ class _BakePackPool:
             )
             for index in range(groups)
         ]
-        self._connection.send(("pack", payload, seq_length, strategy, tasks))
-        kind, answer = self._connection.recv()
-        if kind != "packed":
-            raise RuntimeError(f"the pack server failed:\n{answer}")
-        return answer
+        try:
+            # A server that stopped before the request refuses it; the reason it left, if any, is the next message.
+            with contextlib.suppress(OSError):
+                self._connection.send(("pack", payload, seq_length, strategy, tasks))
+            try:
+                kind, answer = self._connection.recv()
+            except EOFError:
+                raise RuntimeError("the pack server stopped without an answer") from None
+            if kind != "packed":
+                raise RuntimeError(f"the pack server failed:\n{answer}")
+            return answer
+        except BaseException:
+            for _, path in tasks:
+                for leftover in [path, *glob.glob(f"{glob.escape(path)}.*.partial")]:
+                    with contextlib.suppress(OSError):
+                        os.unlink(leftover)
+            raise
 
     def close(self) -> None:
         with contextlib.suppress(OSError, ValueError):
@@ -80,19 +98,36 @@ class _BakePackPool:
         if self._server.is_alive():
             self._server.kill()
             self._server.join()
+        if self._server.exitcode != 0:
+            # The workers are in the server's process group: a server that did not stop by itself leaves none behind.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(self._server.pid, signal.SIGKILL)
 
 
-def _serve(connection, workers: int) -> None:
-    """The pack server: forks its workers at once, while it is single-threaded, then packs each request."""
+def _serve(connection, bake_end, workers: int) -> None:
+    """The pack server, in a process group of its own with its workers (a terminal's interrupt reaches the bake, which
+    stops it): forks every worker at once, while it is single-threaded, then packs each request. A worker that dies
+    fails the request (the executor breaks) instead of leaving it waiting."""
+    bake_end.close()  # so the bake's exit ends the request loop
+    os.setpgid(0, 0)
+    executor = None
     try:
-        if threading.active_count() != 1:
-            raise RuntimeError(f"{threading.active_count()} threads in the pack server before it forks its workers")
-        pool = multiprocessing.get_context("fork").Pool(workers)
-    except BaseException:
-        connection.send(("failed", traceback.format_exc()))
-        connection.close()
-        return
-    try:
+        try:
+            if threading.active_count() != 1:
+                raise RuntimeError(
+                    f"{threading.active_count()} threads in the pack server before it forks its workers"
+                )
+            # A daemonic process may start no children. The bake still ends this one as its daemon; the executor's
+            # shutdown ends the workers.
+            multiprocessing.current_process().daemon = False
+            executor = concurrent.futures.ProcessPoolExecutor(
+                workers, mp_context=multiprocessing.get_context("fork"), initializer=connection.close
+            )
+            # With fork the first submit forks every worker before the executor starts its manager thread.
+            executor.submit(os.getpid).result()
+        except BaseException:
+            connection.send(("failed", traceback.format_exc()))
+            return
         while True:
             try:
                 message = connection.recv()
@@ -103,12 +138,13 @@ def _serve(connection, workers: int) -> None:
             _, payload, seq_length, strategy, tasks = message
             try:
                 work = [(payload, seq_length, strategy, starts, path) for starts, path in tasks]
-                connection.send(("packed", pool.map(_pack_group, work, chunksize=1)))
-            except BaseException:
-                connection.send(("failed", traceback.format_exc()))
+                answer = ("packed", list(executor.map(_pack_group, work)))
+            except Exception:
+                answer = ("failed", traceback.format_exc())
+            connection.send(answer)
     finally:
-        pool.terminate()
-        pool.join()
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
         connection.close()
 
 

@@ -1,13 +1,15 @@
 """``pack_split`` on the bake's pack pool: the rows, features and format coordinated_pack gives, in its order, for every
-packer and for sizes under, at and over one batch and over the group count; the pool forks only while the process
-holds no thread but the main one (a fresh interpreter proves it, every fork recorded); a live helper thread means no
-pool; a failure in the pool and the switch off pack with coordinated_pack."""
+packer and for sizes under, at and over one batch and over the group count. In a fresh interpreter the pool forks once,
+beside the main thread alone, and a live helper thread means no fork and no pool; the switch decides whether a pool
+starts; a failure in the pool, or a dead server, packs with coordinated_pack and leaves no group file."""
 
 import json
 import os
 import subprocess
 import sys
 import textwrap
+import threading
+import types
 
 import numpy as np
 import pytest
@@ -17,7 +19,6 @@ from halo.data.pipeline import bake_pack_pool
 from halo.data.pipeline.bake_pack_pool import _BakePackPool, pack_split
 from halo.data.pipeline.bake_pack_pool import bake_pack_pool as pack_pool_scope
 from halo.data.pipeline.coordinated_map import coordinated_pack
-from halo.model_loading.persistent_threads import run_on_persistent_thread
 from tests.common.repo import REPO_ROOT
 
 _SEQ_LENGTH = 64
@@ -59,63 +60,71 @@ def test_the_pool_packs_the_rows_coordinated_pack_packs_in_its_order(pool, tmp_p
 _FRESH_PROCESS = textwrap.dedent(
     """
     import json, os, sys, threading
+    folder, helper = sys.argv[1], sys.argv[2] == "helper"
     forks = []
     os.register_at_fork(before=lambda: forks.append(sorted(t.name for t in threading.enumerate())))
     from datasets import Dataset
     from halo.data.pipeline.bake_pack_pool import bake_pack_pool, pack_split
     from halo.data.pipeline.coordinated_map import coordinated_pack
-    ids = [[1 + (i * 7 + j) % 900 for j in range(i % 37)] for i in range(2_500)]
-    Dataset.from_dict({"input_ids": ids}).save_to_disk(sys.argv[1] + "/documents")
-    documents = Dataset.load_from_disk(sys.argv[1] + "/documents")
-    os.environ["HF_DATASETS_CACHE"] = sys.argv[1] + "/cache-pool"
-    with bake_pack_pool(2):
-        before = len(forks)
+    from halo.model_loading.persistent_threads import run_on_persistent_thread
+    if helper:
+        run_on_persistent_thread("a-helper", lambda: None).result(timeout=10)  # a persistent thread stays alive
+    alive = sorted(t.name for t in threading.enumerate())
+    os.environ["HF_DATASETS_CACHE"] = folder + "/cache-pool"
+    before = len(forks)
+    with bake_pack_pool(2):  # where the bake opens it: before the input loads
+        scope_forks = forks[before:]
+        ids = [[1 + (i * 7 + j) % 900 for j in range(i % 37)] for i in range(2_500)]
+        Dataset.from_dict({"input_ids": ids}).save_to_disk(folder + "/documents")
+        documents = Dataset.load_from_disk(folder + "/documents")
         pooled = pack_split(documents, 64, "bfd", "train", 2)
         pooled_rows = pooled.with_format("arrow")[:]
-    os.environ["HF_DATASETS_CACHE"] = sys.argv[1] + "/cache-map"
+        used_pool = all("-pool-" in entry["filename"] for entry in pooled.cache_files)
+    os.environ["HF_DATASETS_CACHE"] = folder + "/cache-map"
     mapped = coordinated_pack(documents, 64, "bfd", "train", 2).with_format("arrow")[:]
-    print(json.dumps({
-        "pool_forks": forks[:before],
-        "pooled": all("-pool-" in entry["filename"] for entry in pooled.cache_files),
-        "equal": pooled_rows == mapped,
-    }))
+    print(json.dumps({"alive": alive, "scope_forks": scope_forks, "pooled": used_pool, "equal": pooled_rows == mapped}))
     """
 )
 
 
-def test_in_a_fresh_process_the_pool_forks_with_only_the_main_thread_alive(tmp_path):
-    """Every fork the pool makes in the bake's process sees MainThread alone; the server forks its own workers."""
+@pytest.mark.parametrize("helper", [False, True], ids=["main thread alone", "a helper thread alive"])
+def test_in_a_fresh_process_the_pool_forks_only_beside_the_main_thread(tmp_path, helper):
+    """The bake's process forks the server once, with MainThread alone alive (the server forks its own workers); with a
+    helper thread alive it forks nothing and the split packs in datasets' map. Rows equal either way."""
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")}
     env.pop("HALO_PACK_POOL", None)
     done = subprocess.run(
-        [sys.executable, "-c", _FRESH_PROCESS, str(tmp_path)], capture_output=True, text=True, env=env, cwd=REPO_ROOT
+        [sys.executable, "-c", _FRESH_PROCESS, str(tmp_path), "helper" if helper else "alone"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=REPO_ROOT,
     )
     assert done.returncode == 0, done.stdout + done.stderr
     report = json.loads(done.stdout.strip().splitlines()[-1])
-    assert report["pool_forks"] == [["MainThread"]], f"the pool forked beside another thread: {report['pool_forks']}"
-    assert report["pooled"] and report["equal"], report
+    if helper:
+        assert report["scope_forks"] == [] and not report["pooled"], report
+    else:
+        assert report["alive"] == ["MainThread"], report
+        assert report["scope_forks"] == [["MainThread"]], (
+            f"the pool forked other than once beside MainThread: {report}"
+        )
+        assert report["pooled"], report
+    assert report["equal"], report
 
 
-def test_a_live_helper_thread_keeps_the_pool_from_starting(tmp_path, monkeypatch):
-    run_on_persistent_thread("a-helper", lambda: None).result(timeout=10)  # a persistent thread stays alive
-
-    def never(*_args, **_kwargs):
-        raise AssertionError("the pool forked beside a live thread")
-
-    monkeypatch.setattr(bake_pack_pool, "_BakePackPool", never)
-    documents = _documents(tmp_path / "documents", 1_500)
-    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
-    with pack_pool_scope(2):
-        assert bake_pack_pool._pool is None
-        packed = pack_split(documents, _SEQ_LENGTH, "bfd", "train", 2)
-    assert not any("-pool-" in entry["filename"] for entry in packed.cache_files)
-
-
-def test_the_switch_off_starts_no_pool(monkeypatch):
-    monkeypatch.setenv("HALO_PACK_POOL", "0")
-    monkeypatch.setattr(bake_pack_pool.threading, "enumerate", lambda: [object()])
+@pytest.mark.parametrize("switch", ["0", "1"])
+def test_the_switch_decides_whether_the_pool_starts(monkeypatch, switch):
+    started = []
+    monkeypatch.setenv("HALO_PACK_POOL", switch)
+    monkeypatch.setattr(bake_pack_pool.threading, "enumerate", lambda: [threading.main_thread()])
+    monkeypatch.setattr(
+        bake_pack_pool, "_BakePackPool", lambda workers: started.append(workers) or types.SimpleNamespace(close=dict)
+    )
     with pack_pool_scope(4):
-        assert bake_pack_pool._pool is None
+        pass
+    assert started == ([4] if switch == "1" else [])
+    assert bake_pack_pool._pool is None
 
 
 @pytest.mark.parametrize("failure", ["raises", "server killed"])
@@ -132,6 +141,25 @@ def test_a_failure_in_the_pool_packs_with_coordinated_pack(pool, tmp_path, monke
     assert not any("-pool-" in entry["filename"] for entry in packed.cache_files)
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache-map"))
     assert _packed(packed) == _packed(coordinated_pack(documents, _SEQ_LENGTH, "bfd", "train", 2))
+    assert not [name for name in os.listdir(tmp_path / "cache-fallback") if "-pool-" in name]
+
+
+def _exit_at_once(_task):
+    os._exit(1)
+
+
+def test_a_worker_that_dies_fails_the_request_and_the_split_packs_in_the_map(tmp_path, monkeypatch):
+    """A worker killed mid-request (as by the kernel's out-of-memory killer) breaks the request at once: no wait for a
+    result that never comes, no group file left, and the split packs with coordinated_pack."""
+    monkeypatch.setattr(bake_pack_pool, "_pack_group", _exit_at_once)  # the server and its workers fork after this
+    bake_pack_pool._pool = _BakePackPool(2)
+    try:
+        documents = _documents(tmp_path / "documents", 2_100)
+        monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache-fallback"))
+        packed = pack_split(documents, _SEQ_LENGTH, "bfd", "train", 2)
+    finally:
+        bake_pack_pool._close_pool()
+    assert not any("-pool-" in entry["filename"] for entry in packed.cache_files)
     assert not [name for name in os.listdir(tmp_path / "cache-fallback") if "-pool-" in name]
 
 
