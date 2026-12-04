@@ -543,6 +543,24 @@ def test_texts_past_2_31_bytes_together_bake_in_one_call_while_memory_holds_thei
     )
 
 
+def test_a_bake_on_a_box_too_small_for_its_ids_takes_the_map_and_writes_the_same_rows(
+    tokenizer, encoder, monkeypatch, caplog
+):
+    source = Dataset.from_dict({"text": _fuzz(1200, seed=29)})
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=2)
+    reserved = 4 * (sum(len(text.encode()) for text in source["text"]) + len(source))
+    bakes = _bakes_in_one_call(monkeypatch)
+    monkeypatch.setattr(tokenization, "available_memory_bytes", lambda: 2 * reserved)
+    baked = tokenize_dataset(source, tokenizer, config).with_format("arrow")[:]
+    assert bakes == [2]
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(Path(os.environ["HF_DATASETS_CACHE"]) / "small"))
+    monkeypatch.setattr(tokenization, "available_memory_bytes", lambda: 2 * reserved - 1)
+    with caplog.at_level(logging.WARNING, logger=tokenization.__name__):
+        assert tokenize_dataset(source, tokenizer, config).with_format("arrow")[:] == baked
+    assert bakes == [2], "the second bake took the map"
+    assert f"not in one call: its id buffers would reserve {reserved} bytes, more than 50%" in caplog.text
+
+
 @pytest.mark.parametrize("threads", [1, 3])
 def test_a_bake_past_many_row_range_bounds_writes_the_rust_backend_rows_a_chunk_per_range(
     tokenizer, encoder, monkeypatch, threads
