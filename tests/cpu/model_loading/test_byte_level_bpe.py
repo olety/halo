@@ -30,6 +30,7 @@ from halo.data.preprocessed import tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.model_loading import byte_level_bpe, gemma_spm_bpe, native_build, tokenizer_backend
+from halo.model_loading.bpe_model_json import bpe_model_from_spec, parse_bpe_model
 from halo.model_loading.byte_level_bpe import resolve_byte_level_bpe_encoder
 from halo.model_loading.gemma_spm_bpe import GemmaSpmEncoder
 from halo.model_loading.tokenizer_backend import encode_texts
@@ -517,12 +518,30 @@ def test_the_token_table_takes_only_tokens_whose_own_bpe_gives_them(tokenizer):
     assert _rows(encoder, texts, threads=2) == encode_texts(tokenizer, texts)
 
 
-def test_the_token_table_holds_only_entries_of_byte_characters_as_their_bytes():
+@pytest.mark.parametrize("reader", ["dicts", "c"])
+def test_the_token_table_holds_only_entries_of_byte_characters_as_their_bytes(reader):
     space, newline = byte_level_bpe._byte_characters()[32], byte_level_bpe._byte_characters()[10]
     vocab = {"a": 0, f"{space}the": 1, "日本": 2, "": 3, f"x{newline}": 4, "ab\ud800": 5, "\u0100\u0101": 6}
-    tokens, offsets, ids = byte_level_bpe._token_table(vocab)
+    spec = {"model": {"vocab": vocab, "merges": []}}
+    model = bpe_model_from_spec(spec) if reader == "dicts" else parse_bpe_model(json.dumps(spec), 2)
+    tokens, offsets, ids = byte_level_bpe._token_table(model)
     assert [tokens[a:b].tobytes() for a, b in itertools.pairwise(offsets)] == [b" the", b"x\n", b"\x00\x01"]
     assert ids.tolist() == [1, 4, 6]
+
+
+@pytest.mark.parametrize("kind", ["qwen", "o200k", "tekken"])
+def test_the_tables_from_the_c_reader_are_the_tables_from_the_parsed_dicts(tokenizer, kind):
+    patterns = {"o200k": byte_level_bpe.O200K_SPLIT_PATTERN, "tekken": byte_level_bpe.TEKKEN_SPLIT_PATTERN}
+    serialized = (tokenizer if kind == "qwen" else _trained_tokenizer(patterns[kind])).backend_tokenizer.to_str()
+    model = parse_bpe_model(serialized, 4)
+    assert byte_level_bpe._gate(model.spec, model) is None
+    from_c, from_dicts = (
+        byte_level_bpe._encoder_tables(model.spec, model),
+        byte_level_bpe._encoder_tables(json.loads(serialized)),
+    )
+    assert from_c.keys() == from_dicts.keys()
+    for key, value in from_dicts.items():
+        assert np.array_equal(from_c[key], value) if isinstance(value, np.ndarray) else from_c[key] == value, key
 
 
 # Texts the cased regexes split apart: case changes inside a word, title-case and modifier letters, marks, contractions

@@ -23,6 +23,12 @@ import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
 from halo.hardware import available_cpu_count
+from halo.model_loading.bpe_model_json import (
+    ParsedBpeModel,
+    bpe_model_from_spec,
+    parse_bpe_model,
+    start_bpe_model_json_compile,
+)
 from halo.model_loading.bpe_unicode_tables import load_unicode_tables
 from halo.model_loading.gc_pause import cyclic_gc_paused
 from halo.model_loading.gemma_spm_bpe import GemmaSpmEncoder, build_gemma_spm_encoder, gemma_spm_unsupported_reason
@@ -153,18 +159,6 @@ def _byte_of_code_point() -> np.ndarray:
 _BYTE_OF_CODE_POINT = _byte_of_code_point()
 
 
-def _merge_pairs(model: dict) -> list[list[str]]:
-    return [pair.split(" ", 1) if isinstance(pair, str) else pair for pair in model["merges"]]
-
-
-def _merge_ids(model: dict) -> np.ndarray | None:
-    """Each merge's left, right and merged ids as three rows, or None where a merge names a token outside the
-    vocabulary."""
-    vocab = model["vocab"]
-    ids = [vocab.get(name) for a, b in _merge_pairs(model) for name in (a, b, a + b)]
-    return None if None in ids else np.array(ids, np.int64).reshape(-1, 3).T.copy()
-
-
 def _adds_ids_without_specials(processor: dict | None) -> bool:
     """Whether ``processor`` changes a single sequence's ids with special tokens off: ByteLevel, a template holding the
     sequence once, and a chain of them do not."""
@@ -180,7 +174,7 @@ def _adds_ids_without_specials(processor: dict | None) -> bool:
 
 def _unsupported_reason(spec: dict) -> str | None:
     """Why the tokenizer serialized as ``spec`` is not one the C encoder reproduces id for id, or None."""
-    return _gate(spec)[0]
+    return _gate(spec, bpe_model_from_spec(spec))
 
 
 def _split_pattern(spec: dict) -> str | None:
@@ -197,41 +191,36 @@ def _split_pattern(spec: dict) -> str | None:
     return pattern if pattern in _SPLIT_PATTERNS else None
 
 
-def _gate(spec: dict) -> tuple[str | None, np.ndarray | None]:
-    """:func:`_unsupported_reason`, and the merge ids it read on the way (None until it reads them), so a build reads
-    them once."""
+def _gate(spec: dict, model: ParsedBpeModel) -> str | None:
+    """:func:`_unsupported_reason` of the serialization parsed as ``spec``, its model's vocabulary and merges read from
+    ``model``."""
     # Truncation and padding set on the backend need no refusal: encode_texts clears both before every encode.
-    model = spec["model"]
-    vocab = model["vocab"]
+    settings = spec["model"]
     if spec.get("normalizer") not in (None, {"type": "NFC"}):
-        return f"its normalizer {spec['normalizer'].get('type')} is neither NFC nor absent", None
+        return f"its normalizer {spec['normalizer'].get('type')} is neither NFC nor absent"
     if _split_pattern(spec) is None:
-        return (
-            "its pre-tokenizer is not a regex Split the C encoder lexes, then a ByteLevel without its own regex",
-            None,
-        )
+        return "its pre-tokenizer is not a regex Split the C encoder lexes, then a ByteLevel without its own regex"
     if (
-        any(model.get(k) != v for k, v in _BPE_SETTINGS.items())
-        or model.get("continuing_subword_prefix")
-        or not isinstance(model.get("ignore_merges", False), bool)
+        any(settings.get(k) != v for k, v in _BPE_SETTINGS.items())
+        or settings.get("continuing_subword_prefix")
+        or not isinstance(settings.get("ignore_merges", False), bool)
     ):
-        return "its model is not a plain BPE (dropout, byte fallback or a subword prefix)", None
-    if model.get("ignore_merges") and max(map(len, vocab), default=0) > _LONGEST_TOKEN:
-        return f"it ignores merges and holds a vocabulary entry past {_LONGEST_TOKEN} bytes", None
-    if model.get("end_of_word_suffix") or not set(_byte_characters()) <= vocab.keys():
-        return "its BPE appends an end-of-word suffix or lacks a byte", None
-    merges = _merge_ids(model)
-    if merges is None:
-        return "a merge names a token outside its vocabulary", None
+        return "its model is not a plain BPE (dropout, byte fallback or a subword prefix)"
+    if settings.get("ignore_merges") and np.diff(model.code_point_offsets).max(initial=0) > _LONGEST_TOKEN:
+        return f"it ignores merges and holds a vocabulary entry past {_LONGEST_TOKEN} bytes"
+    if settings.get("end_of_word_suffix") or any(model.find(character) is None for character in _byte_characters()):
+        return "its BPE appends an end-of-word suffix or lacks a byte"
+    if model.merges is None:
+        return "a merge names a token outside its vocabulary"
     if any(added["normalized"] for added in spec["added_tokens"]):
-        return "it matches an added token after normalization", merges
-    if not 0 <= min(vocab.values()) <= max(vocab.values()) <= np.iinfo(np.int32).max:
-        return "its vocabulary holds ids outside int32", merges
+        return "it matches an added token after normalization"
+    if not 0 <= model.ids.min() <= model.ids.max() <= np.iinfo(np.int32).max:
+        return "its vocabulary holds ids outside int32"
     if not all(0 <= added["id"] <= np.iinfo(np.int32).max for added in spec["added_tokens"]):
-        return "an added token's id is outside int32", merges
+        return "an added token's id is outside int32"
     if _adds_ids_without_specials(spec.get("post_processor")):
-        return "its post-processor changes a sequence's ids with special tokens off", merges
-    return None, merges
+        return "its post-processor changes a sequence's ids with special tokens off"
+    return None
 
 
 def start_byte_level_bpe_compile(classes: str) -> concurrent.futures.Future:
@@ -256,6 +245,7 @@ def start_byte_level_bpe_compile_for(directory: str) -> None:
     classes = _served_classes(Path(directory) / "tokenizer.json")
     if classes is not None:
         start_byte_level_bpe_compile(classes)
+        start_bpe_model_json_compile()
 
 
 def _served_classes(path: Path) -> str | None:
@@ -291,34 +281,34 @@ def _addresses(*arrays: np.ndarray) -> list[int]:
     return [array.ctypes.data for array in arrays]
 
 
-def _token_table(vocab: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _token_table(model: ParsedBpeModel) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The vocabulary entries of two or more byte characters as their bytes back to back, their int64 offsets and their
     ids. An entry holding another character never comes out of the byte-level BPE, and is left out."""
-    code_points = np.frombuffer("".join(vocab).encode("utf-32-le", "surrogatepass"), np.uint32)
-    sizes = np.fromiter(map(len, vocab), np.int64, len(vocab))
+    code_points, sizes = model.code_points, np.diff(model.code_point_offsets)
     known = code_points < len(_BYTE_OF_CODE_POINT)
     as_bytes = np.full(len(code_points), -1, np.int16)
     as_bytes[known] = _BYTE_OF_CODE_POINT[code_points[known]]
-    starts = np.concatenate(([0], np.cumsum(sizes)[:-1]))
-    clean = np.ones(len(vocab), bool)
+    clean = np.ones(len(sizes), bool)
     filled = sizes > 0
-    clean[filled] = np.logical_and.reduceat(as_bytes >= 0, starts[filled])
+    clean[filled] = np.logical_and.reduceat(as_bytes >= 0, model.code_point_offsets[:-1][filled])
     keep = clean & (sizes > 1)
     tokens = as_bytes[np.repeat(keep, sizes)].astype(np.uint8)
     offsets = np.concatenate(([0], np.cumsum(sizes[keep])))
-    return tokens, offsets, np.fromiter(vocab.values(), np.int32, len(vocab))[keep]
+    return tokens, offsets, model.ids[keep].astype(np.int32)
 
 
-def _encoder_tables(spec: dict, merges: np.ndarray | None = None) -> dict:
-    """The arrays and settings the C model is built from, of a tokenizer serialization the gate passed."""
-    vocab, added, model = spec["model"]["vocab"], spec["added_tokens"], spec["model"]
+def _encoder_tables(spec: dict, model: ParsedBpeModel | None = None) -> dict:
+    """The arrays and settings the C model is built from, of a tokenizer serialization the gate passed: ``spec``, its
+    model's vocabulary and merges read from ``model`` (from ``spec`` itself where none is given)."""
+    model = bpe_model_from_spec(spec) if model is None else model
+    added, settings = spec["added_tokens"], spec["model"]
     contents = [token["content"].encode() for token in added]
     flags = [sum(bit for flag, bit in _ADDED_FLAGS if token[flag]) for token in added]
-    tokens, token_offsets, token_ids = _token_table(vocab)
+    tokens, token_offsets, token_ids = _token_table(model)
     pattern, classes = _SPLIT_PATTERNS[_split_pattern(spec)]
     return {
-        "byte_ids": np.array([vocab[character] for character in _byte_characters()], np.int32),
-        "merges": (_merge_ids(spec["model"]) if merges is None else merges).astype(np.int32),
+        "byte_ids": np.array([model.find(character) for character in _byte_characters()], np.int32),
+        "merges": model.merges.astype(np.int32),
         "added": np.frombuffer(b"".join(contents) + b"\0", np.uint8),
         "added_offsets": np.array([0, *itertools.accumulate(map(len, contents))], np.int32),
         "added_ids": np.array([token["id"] for token in added] or [0], np.int32),
@@ -326,11 +316,11 @@ def _encoder_tables(spec: dict, merges: np.ndarray | None = None) -> dict:
         "has_nfc": spec.get("normalizer") == {"type": "NFC"},
         "pattern": pattern,
         "classes": classes,
-        "ignore_merges": bool(model.get("ignore_merges", False)),
+        "ignore_merges": bool(settings.get("ignore_merges", False)),
         "tokens": np.concatenate((tokens, np.zeros(1, np.uint8))),
         "token_offsets": token_offsets,
         "token_ids": token_ids,
-        "largest_id": max(max(vocab.values(), default=0), *(token["id"] for token in added), 0),
+        "largest_id": max(int(model.ids.max(initial=0)), *(token["id"] for token in added), 0),
         "added_tokens": sorted(
             (token["id"], token["content"], *(token[flag] for flag, _ in _ADDED_FLAGS)) for token in added
         ),
@@ -586,19 +576,24 @@ def _build_encoder(
     runs on its thread. A tokenizer the gate refuses and :func:`gemma_spm_unsupported_reason` accepts gets
     :func:`build_gemma_spm_encoder`'s encoder, or its reason."""
     with cyclic_gc_paused():
-        return _build_encoder_from(tokenizer, serialized, json.loads(serialized) if serialized is not None else None)
+        model = parse_bpe_model(serialized, available_cpu_count()) if serialized is not None else None
+        return _build_encoder_from(tokenizer, serialized, model)
 
 
 def _build_encoder_from(
-    tokenizer: PreTrainedTokenizer, serialized: str | None, spec: dict | None
+    tokenizer: PreTrainedTokenizer, serialized: str | None, model: ParsedBpeModel | None
 ) -> tuple[ByteLevelBpeEncoder | GemmaSpmEncoder | None, str]:
-    reason, merges = _gate(spec) if spec else (f"{type(tokenizer).__name__} is not a stock fast tokenizer", None)
-    if reason is not None and spec and gemma_spm_unsupported_reason(spec) is None:
-        return build_gemma_spm_encoder(tokenizer, serialized, spec)
+    """The encoder of ``tokenizer`` serialized as ``serialized``, its model read as ``model``, or why none."""
+    reason = _gate(model.spec, model) if model else f"{type(tokenizer).__name__} is not a stock fast tokenizer"
+    if reason is not None and model:
+        # The Gemma encoder's gate and tables read the whole serialization parsed.
+        spec = json.loads(serialized)
+        if gemma_spm_unsupported_reason(spec) is None:
+            return build_gemma_spm_encoder(tokenizer, serialized, spec)
     if reason is not None:
         return None, reason
-    library = start_byte_level_bpe_compile(_SPLIT_PATTERNS[_split_pattern(spec)][1])
-    tables, identity = _encoder_tables(spec, merges), hashlib.md5(serialized.encode()).hexdigest()
+    library = start_byte_level_bpe_compile(_SPLIT_PATTERNS[_split_pattern(model.spec)][1])
+    tables, identity = _encoder_tables(model.spec, model), hashlib.md5(serialized.encode()).hexdigest()
     try:
         return ByteLevelBpeEncoder(tokenizer, tables, _bound(library.result()), identity), ""
     except (OSError, AttributeError, subprocess.CalledProcessError) as exc:
@@ -627,20 +622,20 @@ class _Prebuild(threading.Thread):
             self.signed = expect_backend_signature(tokenizer, serialized)
 
     def run(self) -> None:
-        spec, request = None, request_content_signature(self.serialized) if self.signed is not None else None
+        request = request_content_signature(self.serialized) if self.signed is not None else None
         try:
             with cyclic_gc_paused(), contextlib.suppress(Exception):
-                spec = json.loads(self.serialized)
-                self.built = _build_encoder_from(self.tokenizer, self.serialized, spec)
+                model = parse_bpe_model(self.serialized, available_cpu_count())
+                self.built = _build_encoder_from(self.tokenizer, self.serialized, model)
         finally:
             self.ready.set()
         try:
             signature = request.result() if request is not None else None
             if signature is not None:
                 sign_backend_ahead(self.tokenizer, self.serialized, signature=signature)
-            elif self.signed is not None and spec is not None:
+            elif self.signed is not None:
                 with cyclic_gc_paused():
-                    sign_backend_ahead(self.tokenizer, self.serialized, spec)
+                    sign_backend_ahead(self.tokenizer, self.serialized)
         finally:
             if self.signed is not None:
                 self.signed.set()
@@ -674,6 +669,7 @@ def prebuild_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> None:
     next :func:`resolve_byte_level_bpe_encoder` or :func:`join_byte_level_bpe_prebuilds` joins it."""
     join_byte_level_bpe_prebuilds()
     if is_stock_fast_tokenizer(tokenizer):
+        start_bpe_model_json_compile()
         prebuild = _Prebuild(tokenizer, tokenizer.backend_tokenizer.to_str())
         try:
             prebuild.start()
