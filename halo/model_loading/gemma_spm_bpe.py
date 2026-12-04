@@ -100,7 +100,9 @@ def _leaves_text_whole(pre_tokenizer: dict | None) -> bool:
 
 
 def gemma_spm_unsupported_reason(spec: dict) -> str | None:
-    """Why the C encoder does not take the tokenizer serialized as ``spec`` (its ``to_str()`` parsed), or None."""
+    """Why the C encoder does not take the tokenizer serialized as ``spec`` (its ``to_str()`` parsed), or None. It
+    reads no merge: :func:`build_gemma_spm_encoder` reads them once, for its tables, and refuses a merge naming a token
+    outside the vocabulary there."""
     model = spec.get("model") or {}
     if model.get("type") != "BPE":
         return f"its model is {model.get('type')!r}, not BPE"
@@ -130,8 +132,6 @@ def gemma_spm_unsupported_reason(spec: dict) -> str | None:
         return "it has an added token matched after normalization"
     if _adds_ids_without_specials(spec.get("post_processor")):
         return "its post-processor adds ids even without special tokens"
-    if _merge_ids(model) is None:
-        return "a merge names a token outside the vocabulary"
     return None
 
 
@@ -144,8 +144,9 @@ def _added_tokens(tokenizer: PreTrainedTokenizer) -> list[tuple]:
     )
 
 
-def _encoder_tables(spec: dict) -> dict:
-    """The C encoder's tables from ``spec``, which :func:`gemma_spm_unsupported_reason` accepted."""
+def _encoder_tables(spec: dict, merges: np.ndarray) -> dict:
+    """The C encoder's tables from ``spec``, which :func:`gemma_spm_unsupported_reason` accepted, and its merge ids
+    (:func:`_merge_ids`)."""
     model, added = spec["model"], spec.get("added_tokens") or []
     vocab = model["vocab"]
     contents = [token["content"].encode() for token in added]
@@ -174,7 +175,7 @@ def _encoder_tables(spec: dict) -> dict:
         "newline_id": int(vocab.get("\n", byte_ids[ord("\n")])),
         "char_codes": np.array(char_codes, np.uint32),
         "char_ids": np.array(char_ids, np.int32),
-        "merges": _merge_ids(model).astype(np.int32),
+        "merges": merges.astype(np.int32),
         "added": np.frombuffer(b"".join(contents) + b"\0", np.uint8),
         "added_offsets": np.array([0, *itertools.accumulate(map(len, contents))], np.int32),
         "added_ids": np.array([token["id"] for token in added], np.int32),
@@ -385,12 +386,16 @@ def build_gemma_spm_encoder(
     tokenizer: PreTrainedTokenizer, serialized: str, spec: dict
 ) -> tuple[GemmaSpmEncoder | None, str]:
     """The C encoder of ``tokenizer``, serialized as ``serialized`` and parsed as ``spec``, or None and why not: the
-    shape :func:`gemma_spm_unsupported_reason` names, or a host where gemma_spm_bpe.c does not build."""
+    shape :func:`gemma_spm_unsupported_reason` names, a merge naming a token outside the vocabulary, or a host where
+    gemma_spm_bpe.c does not build. Every merge is read once, here."""
     reason = gemma_spm_unsupported_reason(spec)
     if reason is not None:
         return None, reason
     compiled = start_gemma_spm_compile()
-    tables, identity = _encoder_tables(spec), hashlib.md5(serialized.encode()).hexdigest()
+    merges = _merge_ids(spec["model"])
+    if merges is None:
+        return None, "a merge names a token outside the vocabulary"
+    tables, identity = _encoder_tables(spec, merges), hashlib.md5(serialized.encode()).hexdigest()
     try:
         return GemmaSpmEncoder(tokenizer, tables, _bound(compiled.result()), identity), ""
     except (OSError, AttributeError, subprocess.CalledProcessError) as exc:

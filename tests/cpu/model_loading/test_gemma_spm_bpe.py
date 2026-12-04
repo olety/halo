@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The Gemma SentencePiece-style C encoder against the Rust backend it stands in for, on Gemma 4's tokenizer: every
 ASCII string of up to two characters, edge triples, "▁" and byte-fallback characters, every Unicode category boundary,
-added tokens split or not, cut rows with EOS, columns of slices, chunks and nulls, the gate's refusals, pickling, and a
-host where the encoder does not build."""
+added tokens split or not, cut rows with EOS, columns of slices, chunks and nulls, the gate's and the build's refusals,
+pickling, and a host where the encoder does not build."""
 
 import copy
 import itertools
@@ -131,6 +131,14 @@ def test_a_tokenizer_out_of_the_encoders_shape_is_refused(spec, change, reason):
     changed = copy.deepcopy(spec)
     change(changed)
     assert reason in gemma_spm_unsupported_reason(changed)
+
+
+def test_a_merge_naming_a_token_outside_the_vocabulary_is_refused_by_the_build(tokenizer, spec):
+    changed = copy.deepcopy(spec)
+    changed["model"]["merges"][7] = ["<not a token>", "x"]
+    assert gemma_spm_unsupported_reason(changed) is None
+    built, reason = build_gemma_spm_encoder(tokenizer, json.dumps(changed), changed)
+    assert built is None and reason == "a merge names a token outside the vocabulary"
 
 
 def test_an_unpickled_encoder_is_rebuilt_and_encodes_alike(tokenizer, encoder):
