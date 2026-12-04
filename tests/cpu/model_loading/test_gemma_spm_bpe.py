@@ -16,6 +16,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
+from halo import env
 from halo.model_loading import gemma_spm_bpe
 from halo.model_loading.bpe_model_json import bpe_model_from_spec, parse_bpe_model
 from halo.model_loading.gemma_spm_bpe import build_gemma_spm_encoder, gemma_spm_unsupported_reason
@@ -191,6 +192,24 @@ def test_an_unpickled_encoder_is_rebuilt_and_encodes_alike(tokenizer, encoder):
     again = pickle.loads(pickle.dumps(encoder))
     assert again is not encoder and _rows(again, texts) == _rows(encoder, texts) == encode_texts(tokenizer, texts)
     assert again.identity == encoder.identity and again.largest_id == encoder.largest_id
+
+
+def test_the_encoder_compiled_at_o1_encodes_as_the_one_at_o3(tokenizer, model, monkeypatch):
+    texts = [*_EDGE, "one ▁ two", "\U00030ede rare", "<start_of_turn>model", "Hello world, it's 12 o'clock " * 40]
+    serialized = tokenizer.backend_tokenizer.to_str()
+    levels, rows = [], []
+    compile_ = gemma_spm_bpe.start_c_library_compile
+    monkeypatch.setattr(
+        gemma_spm_bpe, "start_c_library_compile", lambda *args: levels.append(args[2][0]) or compile_(*args)
+    )
+    for on in (True, False):
+        if not on:
+            monkeypatch.setenv(env.NATIVE_COMPILE_UNITS, "0")
+        built, reason = build_gemma_spm_encoder(tokenizer, serialized, model)
+        assert built is not None, reason
+        rows.append(_rows(built, texts))
+    assert levels == ["-O1", "-O3"]
+    assert rows[0] == rows[1] == encode_texts(tokenizer, texts)
 
 
 def test_an_encoder_refuses_a_tokenizer_whose_added_tokens_changed():

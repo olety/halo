@@ -17,7 +17,7 @@ import numpy as np
 import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
-from halo.env import BPE_MODEL_JSON, GEMMA_PIECE_CACHE, GEMMA_SPM_BPE, fast_path_on
+from halo.env import BPE_MODEL_JSON, GEMMA_PIECE_CACHE, GEMMA_SPM_BPE, NATIVE_COMPILE_UNITS, fast_path_on
 from halo.hardware import available_cpu_count
 from halo.model_loading.bpe_model_json import (
     ParsedBpeModel,
@@ -219,9 +219,11 @@ def _bound(library: ctypes.CDLL) -> ctypes.CDLL:
 
 
 def start_gemma_spm_compile() -> concurrent.futures.Future:
-    """Starts compiling the C encoder on a thread, once per process; the future holds the library, or the compile's
-    OSError or CalledProcessError."""
-    return start_c_library_compile("gemma_spm_bpe", [_SOURCE])
+    """Starts compiling the C encoder on a thread, once per process, at -O1 where ``HALO_NATIVE_COMPILE_UNITS`` is on
+    (the encoder's build waits for this compile once the tokenizer loads lazily), else at -O3; the future holds the
+    library, or the compile's OSError or CalledProcessError."""
+    flags = ("-O1", "-pipe") if fast_path_on(NATIVE_COMPILE_UNITS) else ("-O3",)
+    return start_c_library_compile("gemma_spm_bpe", [_SOURCE], flags)
 
 
 def start_gemma_spm_compile_for(tokenizer_json: Path) -> bool:
