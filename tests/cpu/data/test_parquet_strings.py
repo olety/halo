@@ -80,6 +80,34 @@ def test_a_dictionary_that_falls_back_to_plain_pages_decodes_both(tmp_path, monk
     assert calls == [["number"]]
 
 
+@pytest.mark.parametrize("nulls", [False, True])
+def test_a_row_group_past_a_narrow_arrays_bytes_decodes_as_narrow_chunks_that_share_its_data(
+    tmp_path, monkeypatch, nulls
+):
+    path = str(tmp_path / "large.parquet")
+    pq.write_table(_table(3000, seed=5, nulls=nulls), path, data_page_size=2048, row_group_size=2000)
+    expected = pq.read_table(path, memory_map=True)
+    monkeypatch.setattr(parquet_strings, "_NARROW_BYTES", 1000)
+    calls = _read_columns(monkeypatch)
+    table = read_parquet_table(path, 3)
+    assert table.equals(expected, check_metadata=True)
+    assert calls == [["number"]], "the decoder, not pyarrow, reads every string column"
+    for name in ("text", "id", "blob"):
+        chunks = table.column(name).chunks
+        assert len(chunks) > 2 and all(chunk.buffers()[2].size <= 1000 for chunk in chunks), name
+    assert table.column("wide").num_chunks == 2, "a wide type keeps a chunk per row group"
+
+
+def test_a_row_past_a_narrow_arrays_bytes_leaves_its_column_to_pyarrow(tmp_path, monkeypatch):
+    path = str(tmp_path / "long-row.parquet")
+    pq.write_table(_table(600, seed=6, nulls=True), path)
+    expected = pq.read_table(path, memory_map=True)
+    monkeypatch.setattr(parquet_strings, "_NARROW_BYTES", 30)
+    calls = _read_columns(monkeypatch)
+    assert read_parquet_table(path, 2).equals(expected, check_metadata=True)
+    assert calls == [["text", "number"]], "a text of over 30 bytes cannot sit in a narrow chunk of 30"
+
+
 def test_empty_and_one_row_files_decode(tmp_path):
     for count in (0, 1):
         path = str(tmp_path / f"rows-{count}.parquet")

@@ -106,8 +106,9 @@ rank bakes the whole text column in one call over its Arrow buffers on the map's
 cache file per thread, which every rank then reads; otherwise the batch map calls the encoder per batch. The call takes
 a column of any total size, since each row range of the encode is a chunk of its own with int32 offsets and only one
 text's ids meet that bound; the batch map takes over where the call's id buffers (4 bytes per text byte) would pass half
-the memory available, the cgroup's limit included. Another tokenizer keeps the Rust backend alone and logs the reason
-at INFO; a host where `byte_level_bpe.c` does not build logs it as a warning.
+the memory available, the cgroup's limit included. A local Parquet input is read into memory up to a quarter of that
+memory, and a row group whose strings pass 2 GiB decodes into several chunks. Another tokenizer keeps the Rust backend
+alone and logs the reason at INFO; a host where `byte_level_bpe.c` does not build logs it as a warning.
 
 Gemma 4's tokenizer (SentencePiece-style BPE: every space replaced by `▁`, the text kept whole, byte fallback, merges
 applied) encodes the same way, in one call or per batch, through a second C encoder

@@ -51,14 +51,21 @@ def test_a_parquet_file_read_in_memory_holds_the_rows_and_features_the_builder_g
     assert load_parquet_in_memory(path)["train"]._fingerprint != direct._fingerprint
 
 
-def test_what_the_in_memory_read_does_not_cover_takes_the_builder(tmp_path, monkeypatch):
+def test_what_the_in_memory_read_does_not_cover_takes_the_builder(tmp_path):
     nested = str(tmp_path / "nested.parquet")
     pq.write_table(pa.table({"text": ["a"], "tags": [["x"]]}), nested)
     assert load_parquet_in_memory(nested) is None
     assert load_parquet_in_memory(str(tmp_path / "absent.parquet")) is None
     assert load_parquet_in_memory("org/dataset") is None
-    monkeypatch.setattr(loading, "_IN_MEMORY_PARQUET_BYTES", 10)
-    assert load_parquet_in_memory(_write_source(tmp_path)) is None
+
+
+def test_the_in_memory_read_takes_a_file_up_to_a_quarter_of_the_memory_available(tmp_path, monkeypatch):
+    path = _write_source(tmp_path)
+    metadata = pq.read_metadata(path)
+    uncompressed = sum(metadata.row_group(group).total_byte_size for group in range(metadata.num_row_groups))
+    for available, taken in [(4 * uncompressed, True), (4 * uncompressed - 1, False), (None, True)]:
+        monkeypatch.setattr(loading, "available_memory_bytes", lambda available=available: available)
+        assert (load_parquet_in_memory(path) is not None) == taken, available
 
 
 def test_a_multi_process_map_reads_a_large_in_memory_table_from_a_file_with_its_stamp(monkeypatch):

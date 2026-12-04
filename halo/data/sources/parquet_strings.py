@@ -25,6 +25,8 @@ _SOURCE = Path(__file__).with_suffix(".c")
 _CODECS = {"UNCOMPRESSED": 0, "SNAPPY": 1}
 _NARROW_TYPES = (pa.string(), pa.binary())
 _WIDE_TYPES = (pa.large_string(), pa.large_binary())
+# The most data bytes one array of a narrow type addresses with its int32 offsets.
+_NARROW_BYTES = (1 << 31) - 1
 _P, _I64, _I32 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32
 _SIGNATURES = {
     "pq_scan": (_P, [_P, _I64, _I64, _I32, _I32, _I32, _P, _P]),
@@ -115,7 +117,8 @@ def _decodable(field: pa.Field, metadata: pq.FileMetaData, index: int) -> bool:
 def _decode_column(
     library: ctypes.CDLL, whole: pa.Buffer, metadata: pq.FileMetaData, index: int, kind: pa.DataType, threads: int
 ) -> pa.ChunkedArray | None:
-    """One column, a chunk per row group, or None where the decoder refuses a chunk's pages."""
+    """One column, a chunk per row group (several where a narrow type's row group passes :data:`_NARROW_BYTES`), or
+    None where the decoder refuses a chunk's pages."""
     leaf = metadata.schema.column(index)
     chunks = []
     for group in range(metadata.num_row_groups):
@@ -143,9 +146,7 @@ def _decode_column(
             return None
         try:
             rows, nulls, size = (int(value) for value in totals)
-            wide = kind in _WIDE_TYPES
-            if not wide and size >= 1 << 31:
-                return None
+            wide = kind in _WIDE_TYPES or size > _NARROW_BYTES
             offsets = pa.allocate_buffer((rows + 1) * (8 if wide else 4))
             data = pa.allocate_buffer(size)
             validity = pa.py_buffer(np.zeros((rows + 7) // 8, np.uint8)) if nulls else None
@@ -154,5 +155,36 @@ def _decode_column(
             )
         finally:
             library.pq_free(handle)
-        chunks.append(pa.Array.from_buffers(kind, rows, [validity, offsets, data], null_count=nulls))
+        if not wide or kind in _WIDE_TYPES:
+            chunks.append(pa.Array.from_buffers(kind, rows, [validity, offsets, data], null_count=nulls))
+            continue
+        narrow = _narrow_chunks(kind, rows, validity, offsets, data)
+        if narrow is None:
+            return None
+        chunks += narrow
     return pa.chunked_array(chunks, kind)
+
+
+def _narrow_chunks(
+    kind: pa.DataType, rows: int, validity: pa.Buffer | None, offsets: pa.Buffer, data: pa.Buffer
+) -> list[pa.Array] | None:
+    """A row group decoded with int64 ``offsets`` as consecutive arrays of narrow ``kind``, each of at most
+    :data:`_NARROW_BYTES` of ``data``, which they share uncopied; None where one row alone holds more."""
+    starts = np.frombuffer(offsets, np.int64)[: rows + 1]
+    valid = None
+    if validity is not None:
+        valid = np.unpackbits(np.frombuffer(validity, np.uint8), count=rows, bitorder="little").astype(bool)
+    arrays, first = [], 0
+    while first < rows:
+        last = int(np.searchsorted(starts, starts[first] + _NARROW_BYTES, side="right")) - 1
+        if last == first:
+            return None
+        base, end = int(starts[first]), int(starts[last])
+        bits, nulls = None, 0
+        if valid is not None:
+            kept = valid[first:last]
+            bits, nulls = pa.py_buffer(np.packbits(kept, bitorder="little")), int(kept.size - kept.sum())
+        narrow = pa.py_buffer((starts[first : last + 1] - base).astype(np.int32))
+        arrays.append(pa.Array.from_buffers(kind, last - first, [bits, narrow, data.slice(base, end - base)], nulls))
+        first = last
+    return arrays

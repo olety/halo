@@ -38,7 +38,7 @@ from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
 from halo.env import PARQUET_IN_MEMORY, fast_path_on
-from halo.hardware import available_cpu_count
+from halo.hardware import available_cpu_count, available_memory_bytes
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.consensus import (
@@ -62,9 +62,9 @@ _DEFAULT_DATA_SEED = 42
 # Separates the ``conversation`` fallback from a declared column, the only one worth failing on.
 _UNDECLARED = object()
 
-# A local parquet file up to this size uncompressed, of plain columns, is read straight into memory: no builder, no
-# Arrow copy.
-_IN_MEMORY_PARQUET_BYTES = 2**30
+# A local parquet file of plain columns whose uncompressed size is at most this share of the memory available is read
+# straight into memory (no builder, no Arrow copy); the rest holds what its readers build from it.
+_IN_MEMORY_PARQUET_SHARE = 0.25
 _PLAIN_TYPES = (
     pa.types.is_string,
     pa.types.is_large_string,
@@ -121,11 +121,12 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
 
 
 def load_parquet_in_memory(path: str) -> DatasetDict | None:
-    """COLLECTIVE: a local parquet file of at most 1 GiB uncompressed whose columns all hold strings, numbers or
-    booleans, read into memory as its ``train`` split, where every rank can read it so; else None. Fingerprinted and
-    cache-stamped by rank 0's real path, size and times, so every rank and run keys it alike. A multi-process map reads
-    it through :func:`file_backed`, written to a file. Its string columns are decoded on every CPU the process may use
-    (:func:`available_cpu_count`), as the native steps before a bake are: nothing else runs then."""
+    """COLLECTIVE: a local parquet file whose columns all hold strings, numbers or booleans, and whose uncompressed
+    size fits :data:`_IN_MEMORY_PARQUET_SHARE` of the memory available, read into memory as its ``train`` split, where
+    every rank can read it so; else None. Fingerprinted and cache-stamped by rank 0's real path, size and times, so
+    every rank and run keys it alike. A multi-process map reads it through :func:`file_backed`, written to a file.
+    Its string columns are decoded on every CPU the process may use (:func:`available_cpu_count`), as the native steps
+    before a bake are: nothing else runs then."""
     source_type, _bucket, key = parse_dataset_source(path)
     local = ""
     on = fast_path_on(PARQUET_IN_MEMORY)
@@ -133,7 +134,9 @@ def load_parquet_in_memory(path: str) -> DatasetDict | None:
         metadata, stat = pq.read_metadata(key), os.stat(key)
         uncompressed = sum(metadata.row_group(group).total_byte_size for group in range(metadata.num_row_groups))
         types = metadata.schema.to_arrow_schema().types
-        if uncompressed <= _IN_MEMORY_PARQUET_BYTES and all(any(plain(t) for plain in _PLAIN_TYPES) for t in types):
+        available = available_memory_bytes()
+        fits = available is None or uncompressed <= _IN_MEMORY_PARQUET_SHARE * available
+        if fits and all(any(plain(t) for plain in _PLAIN_TYPES) for t in types):
             identity = f"{os.path.realpath(key)}|{stat.st_size}|{stat.st_mtime_ns}|{stat.st_ctime_ns}"
             local = hashlib.md5(identity.encode()).hexdigest()
     agreed = combine_across_ranks(local, lambda keys: keys[0] if all(keys) else "", what="the in-memory parquet read")
