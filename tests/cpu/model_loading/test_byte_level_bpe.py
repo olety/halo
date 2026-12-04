@@ -547,7 +547,11 @@ def _trained_tokenizer(pattern: str) -> PreTrainedTokenizerFast:
     return PreTrainedTokenizerFast(tokenizer_object=Tokenizer.from_str(json.dumps(spec)), eos_token=_CASED_ADDED[0])
 
 
-@pytest.mark.parametrize("pattern", [byte_level_bpe.O200K_SPLIT_PATTERN], ids=["o200k"])
+@pytest.mark.parametrize(
+    "pattern",
+    [byte_level_bpe.O200K_SPLIT_PATTERN, byte_level_bpe.TEKKEN_SPLIT_PATTERN],
+    ids=["o200k", "tekken"],
+)
 def test_a_tokenizer_of_a_cased_split_regex_that_ignores_merges_encodes_as_the_rust_backend(pattern, monkeypatch):
     tokenizer = _trained_tokenizer(pattern)
     encoder = resolve_byte_level_bpe_encoder(tokenizer)

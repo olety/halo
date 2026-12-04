@@ -45,8 +45,17 @@ O200K_SPLIT_PATTERN = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
     r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+TEKKEN_SPLIT_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|"
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|"
+    r"\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 # Each Split regex the C encoder lexes: byte_level_bpe.h's pattern number and the Unicode class set it reads.
-_SPLIT_PATTERNS = {QWEN2_SPLIT_PATTERN: (0, "qwen2"), O200K_SPLIT_PATTERN: (1, "cased")}
+_SPLIT_PATTERNS = {
+    QWEN2_SPLIT_PATTERN: (0, "qwen2"),
+    O200K_SPLIT_PATTERN: (1, "cased"),
+    TEKKEN_SPLIT_PATTERN: (2, "cased"),
+}
 # The two pre-tokenizer steps and the BPE settings the C encoder reproduces, key by key.
 _SPLIT_STEP = {"type": "Split", "behavior": "Isolated", "invert": False}
 _BYTE_LEVEL_STEP = {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False}
