@@ -154,6 +154,12 @@ struct bpe_model {
     uint8_t           *u16_stage2;
     uint32_t           u16_n_blocks;
 
+    /* NFC quick-check table (bpe_model_attach_nfc_check), or NULL: a row with an NFC_UNSAFE code point it proves NFC is
+     * lexed as it is instead of being left to the caller. */
+    uint8_t           *nfc_stage1;
+    uint8_t           *nfc_stage2;
+    uint32_t           nfc_n_blocks;
+
     int32_t            byte_ids[256];
 
     bpe_merge_entry_t *merges;
@@ -1805,6 +1811,72 @@ BPE_CROSS_UNIT int bpe_lex_tekken_unicode(const bpe_model_t *m, bpe_worker_t *w,
 #endif
 
 #if BPE_UNIT_HOLDS(1)
+/* ---- NFC quick check (UAX #15 section 9) over the model's table ----
+ * 1 when no code point of the row has BPE_NFC_CHECK_FAIL and the combining classes of its non-starters never decrease
+ * between two starters: the row is NFC under Unicode 16.0.0, and so under every version (the normalization stability
+ * policy; a version that knows fewer code points reorders and composes less). 0 otherwise, or on invalid UTF-8. */
+static int bpe_row_is_nfc(const bpe_model_t *m, const uint8_t *t, int64_t n) {
+    uint8_t last = 0;
+    for (int64_t i = 0; i < n;) {
+        uint8_t b0 = t[i];
+        if (b0 < 0x80u) {
+            last = 0;
+            i++;
+            continue;
+        }
+        uint32_t cp;
+        int64_t len;
+        if (b0 >= 0xC2u && b0 <= 0xDFu && i + 2 <= n && (t[i + 1] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(t[i + 1] & 0x3Fu);
+            len = 2;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu && i + 3 <= n && (t[i + 1] & 0xC0u) == 0x80u &&
+                   (t[i + 2] & 0xC0u) == 0x80u && !(b0 == 0xE0u && t[i + 1] < 0xA0u) &&
+                   !(b0 == 0xEDu && t[i + 1] >= 0xA0u)) {
+            cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(t[i + 1] & 0x3Fu) << 6) | (uint32_t)(t[i + 2] & 0x3Fu);
+            len = 3;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u && i + 4 <= n && (t[i + 1] & 0xC0u) == 0x80u &&
+                   (t[i + 2] & 0xC0u) == 0x80u && (t[i + 3] & 0xC0u) == 0x80u && !(b0 == 0xF0u && t[i + 1] < 0x90u) &&
+                   !(b0 == 0xF4u && t[i + 1] >= 0x90u)) {
+            cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(t[i + 1] & 0x3Fu) << 12) |
+                 ((uint32_t)(t[i + 2] & 0x3Fu) << 6) | (uint32_t)(t[i + 3] & 0x3Fu);
+            len = 4;
+        } else {
+            return 0;
+        }
+        uint8_t entry = m->nfc_stage2[(size_t)m->nfc_stage1[cp >> 8] * 256u + (cp & 0xFFu)];
+        if (entry & BPE_NFC_CHECK_FAIL) return 0;
+        uint8_t rank = (uint8_t)(entry & BPE_NFC_CHECK_CLASS);
+        if (rank != 0 && last > rank) return 0;
+        last = rank;
+        i += len;
+    }
+    return 1;
+}
+
+/* One row through the lexer of the model's pattern; rc as the lexers return it. */
+static int bpe_lex_row(
+    const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *ptr, int64_t len,
+    const bpe_encode_opts_t *opts, int plain_ascii, int check_added, uint8_t *fb_reason
+) {
+    int rc = -1; /* unreachable: bpe_model_create_ex refuses a pattern this build left out */
+#if BPE_FAMILY_QWEN2
+    if (m->pattern == BPE_PATTERN_QWEN2) {
+        rc = plain_ascii ? bpe_lex_qwen2_ascii_plain(m, w, sink, ptr, len, fb_reason)
+                         : bpe_lex_qwen2_unicode(m, w, sink, ptr, len, opts, check_added, fb_reason);
+    }
+#endif
+#if BPE_FAMILY_CASED
+    if (m->pattern == BPE_PATTERN_O200K) {
+        rc = plain_ascii ? bpe_lex_o200k_ascii_plain(m, w, sink, ptr, len, fb_reason)
+                         : bpe_lex_o200k_unicode(m, w, sink, ptr, len, opts, check_added, fb_reason);
+    } else if (m->pattern == BPE_PATTERN_TEKKEN) {
+        rc = plain_ascii ? bpe_lex_tekken_ascii_plain(m, w, sink, ptr, len, fb_reason)
+                         : bpe_lex_tekken_unicode(m, w, sink, ptr, len, opts, check_added, fb_reason);
+    }
+#endif
+    return rc;
+}
+
 /* ---- Single-thread range encoder ---- */
 
 int32_t bpe_encode_range(
@@ -1850,12 +1922,9 @@ int32_t bpe_encode_range(
 
     /* Rows NFC-normalized already need no NFC_UNSAFE check: they are lexed with a copy of the model whose mask is off
      * (the copy shares every table). */
-    bpe_model_t nfc_free;
-    if (opts->text_is_nfc && m->nfc_mask) {
-        nfc_free          = *m;
-        nfc_free.nfc_mask = 0u;
-        m                 = &nfc_free;
-    }
+    bpe_model_t nfc_free = *m;
+    nfc_free.nfc_mask    = 0u;
+    if (opts->text_is_nfc && m->nfc_mask) m = &nfc_free;
 
     for (int64_t k = 0; k < n_rows; k++) {
         int64_t r = out->row_begin + k;
@@ -1901,24 +1970,18 @@ int32_t bpe_encode_range(
         };
 
         uint8_t fb_reason = BPE_FB_NONE;
-        int rc;
         int plain_ascii = ((scan_flags & BPE_SCAN_NON_ASCII) == 0) && !check_added;
-        rc = -1; /* unreachable: bpe_model_create_ex refuses a pattern this build left out */
-#if BPE_FAMILY_QWEN2
-        if (m->pattern == BPE_PATTERN_QWEN2) {
-            rc = plain_ascii ? bpe_lex_qwen2_ascii_plain(m, w, &sink, ptr, len, &fb_reason)
-                             : bpe_lex_qwen2_unicode(m, w, &sink, ptr, len, opts, check_added, &fb_reason);
+        int rc = bpe_lex_row(m, w, &sink, ptr, len, opts, plain_ascii, check_added, &fb_reason);
+        /* A row left for a code point NFC may change, which the quick check proves NFC: NFC leaves it as it is, so it is
+         * lexed again as it is, from its first id. */
+        if (__builtin_expect(rc > 0 && fb_reason == BPE_FB_NFC_UNSAFE && m->nfc_stage1 != NULL, 0) &&
+            bpe_row_is_nfc(m, ptr, len)) {
+            sink.write_pos = sink.row_start;
+            sink.uncut_len = 0;
+            sink.err       = BPE_OK;
+            fb_reason      = BPE_FB_NONE;
+            rc = bpe_lex_row(&nfc_free, w, &sink, ptr, len, opts, plain_ascii, check_added, &fb_reason);
         }
-#endif
-#if BPE_FAMILY_CASED
-        if (m->pattern == BPE_PATTERN_O200K) {
-            rc = plain_ascii ? bpe_lex_o200k_ascii_plain(m, w, &sink, ptr, len, &fb_reason)
-                             : bpe_lex_o200k_unicode(m, w, &sink, ptr, len, opts, check_added, &fb_reason);
-        } else if (m->pattern == BPE_PATTERN_TEKKEN) {
-            rc = plain_ascii ? bpe_lex_tekken_ascii_plain(m, w, &sink, ptr, len, &fb_reason)
-                             : bpe_lex_tekken_unicode(m, w, &sink, ptr, len, opts, check_added, &fb_reason);
-        }
-#endif
 
         if (__builtin_expect(rc < 0, 0)) {
             out->status = sink.err ? sink.err : BPE_ERR_NOMEM;
@@ -2704,6 +2767,8 @@ void bpe_model_free(bpe_model_t *m) {
     if (!m) return;
     free(m->u16_stage1);
     free(m->u16_stage2);
+    free(m->nfc_stage1);
+    free(m->nfc_stage2);
     free(m->merges);
     free(m->vocab);
     free(m->vocab_arena);
@@ -2743,6 +2808,28 @@ void bpe_model_set_avx2(bpe_model_t *m, int32_t enable) {
     (void)enable;
     m->use_avx2 = 0;
 #endif
+}
+
+int32_t bpe_model_attach_nfc_check(bpe_model_t *m, const uint8_t *stage1, const uint8_t *stage2, uint32_t n_blocks) {
+    if (!m || !stage1 || !stage2 || n_blocks == 0 || n_blocks > 256u) return BPE_ERR_ARGS;
+    for (uint32_t b = 0; b < BPE_U16_STAGE1_SIZE; b++) {
+        if (stage1[b] >= n_blocks) return BPE_ERR_ARGS;
+    }
+    uint8_t *s1 = (uint8_t *)malloc(BPE_U16_STAGE1_SIZE);
+    uint8_t *s2 = (uint8_t *)malloc((size_t)n_blocks * 256u);
+    if (!s1 || !s2) {
+        free(s1);
+        free(s2);
+        return BPE_ERR_NOMEM;
+    }
+    memcpy(s1, stage1, BPE_U16_STAGE1_SIZE);
+    memcpy(s2, stage2, (size_t)n_blocks * 256u);
+    free(m->nfc_stage1);
+    free(m->nfc_stage2);
+    m->nfc_stage1   = s1;
+    m->nfc_stage2   = s2;
+    m->nfc_n_blocks = n_blocks;
+    return BPE_OK;
 }
 
 uint64_t bpe_model_vocab_table_bytes(const bpe_model_t *m) {

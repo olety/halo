@@ -1,7 +1,7 @@
-"""The two-stage Unicode 16.0.0 character-class tables byte_level_bpe.c lexes with, one per class set its Split regexes
-use: "qwen2" (letters, numbers, whitespace) and "cased" (o200k's and Tekken's: letters split by case, marks). stage1
-holds a block index per 256 code points (4,352 B), stage2 its blocks of 256 B, each byte a class in its low bits and
-NFC_UNSAFE in bit 7. Generated from the Unicode Character Database 16.0.0, zlib-compressed; checked on load."""
+"""The two-stage Unicode 16.0.0 tables byte_level_bpe.c reads: per class set its Split regexes use ("qwen2"; "cased",
+o200k's and Tekken's), a class per code point in the low bits and NFC_UNSAFE in bit 7; and the NFC quick check's
+(byte_level_bpe.h, BPE_NFC_CHECK_*). stage1 holds a block index per 256 code points (4,352 B), stage2 its blocks of
+256 B. Generated from the Unicode Character Database 16.0.0, zlib-compressed; checked on load."""
 
 import base64
 import functools
@@ -93,6 +93,45 @@ _BLOBS_B64 = {
 }
 
 
+# The NFC quick check's table: per code point the rank of its canonical combining class (bits 0-6) and whether it
+# fails the check (bit 7: NFC_Quick_Check not Yes, a decomposition starting with such a code point or a non-starter,
+# unassigned); its stage2 blocks and the SHA-256 of stage1 + stage2.
+_NFC_CHECK_SHAPE = (148, "4e05d1dbe7bf31268efda54f2f58844a2f64f0439addaf152b3ebb7bc3805b68")
+_NFC_CHECK_B64 = (
+    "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"
+)
+
+
 @functools.cache
 def load_unicode_tables(classes: str) -> tuple[bytes, bytes, int]:
     """``(stage1, stage2, blocks)`` of the class set ``classes``; raises ValueError where the decompressed tables are
@@ -101,4 +140,15 @@ def load_unicode_tables(classes: str) -> tuple[bytes, bytes, int]:
     raw = zlib.decompress(base64.b64decode(_BLOBS_B64[classes]))
     if len(raw) != STAGE1_LEN + 256 * blocks or hashlib.sha256(raw).hexdigest() != sha256:
         raise ValueError(f"the {classes} Unicode class tables do not match their checksum")
+    return raw[:STAGE1_LEN], raw[STAGE1_LEN:], blocks
+
+
+@functools.cache
+def load_nfc_check_table() -> tuple[bytes, bytes, int]:
+    """``(stage1, stage2, blocks)`` of the NFC quick check; raises ValueError where the decompressed table is not the one
+    generated."""
+    blocks, sha256 = _NFC_CHECK_SHAPE
+    raw = zlib.decompress(base64.b64decode(_NFC_CHECK_B64))
+    if len(raw) != STAGE1_LEN + 256 * blocks or hashlib.sha256(raw).hexdigest() != sha256:
+        raise ValueError("the NFC quick-check table does not match its checksum")
     return raw[:STAGE1_LEN], raw[STAGE1_LEN:], blocks

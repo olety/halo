@@ -22,6 +22,7 @@ from halo.model_loading.bpe_model_json import parse_bpe_model
 from halo.model_loading.byte_level_bpe import resolve_byte_level_bpe_encoder
 from halo.model_loading.gc_pause import cyclic_gc_paused
 from halo.model_loading.lazy_tokenizer import is_lazy_byte_level_bpe_tokenizer
+from halo.model_loading.tokenizer_backend import encode_texts
 from tests.common.models import GEMMA4_26B_A4B, QWEN3_0_6B
 from tests.common.tokenizers import load_cached_tokenizer
 from tests.cpu.word_level_tokenizer import build_word_level_tokenizer
@@ -237,6 +238,20 @@ def test_byte_level_bpe_word_cache_off_encodes_the_same_ids(monkeypatch, threads
     _off(monkeypatch, env.BYTE_LEVEL_BPE_WORD_CACHE)
     uncached = encoded()
     assert all(np.array_equal(a, b) for a, b in zip(cached, uncached, strict=True))
+
+
+def test_byte_level_bpe_nfc_check_off_leaves_a_flagged_row_to_python(monkeypatch):
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    _off(monkeypatch, env.BYTE_LEVEL_BPE_NFC_CHECK)
+    encoder = resolve_byte_level_bpe_encoder(tokenizer)
+    calls = []
+    normalize = byte_level_bpe._known_nfc
+    monkeypatch.setattr(byte_level_bpe, "_known_nfc", lambda text: calls.append(text) or normalize(text))
+    pieces = encoder.encode_column(pa.array(["नमस्ते दुनिया", "plain"], pa.large_string()), [], None, 1)
+    assert np.concatenate([ids for ids, _ in pieces]).tolist() == sum(
+        encode_texts(tokenizer, ["नमस्ते दुनिया", "plain"]), []
+    )
+    assert calls == ["नमस्ते दुनिया"]
 
 
 def test_bpe_model_json_off_reads_the_model_with_json_loads(monkeypatch):

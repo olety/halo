@@ -26,6 +26,7 @@ from transformers import PreTrainedTokenizer
 from halo.env import (
     BPE_MODEL_JSON,
     BYTE_LEVEL_BPE,
+    BYTE_LEVEL_BPE_NFC_CHECK,
     BYTE_LEVEL_BPE_WORD_CACHE,
     ENCODER_PREBUILD,
     GEMMA_SPM_BPE,
@@ -40,7 +41,7 @@ from halo.model_loading.bpe_model_json import (
     parse_bpe_model_bytes,
     start_bpe_model_json_compile,
 )
-from halo.model_loading.bpe_unicode_tables import load_unicode_tables
+from halo.model_loading.bpe_unicode_tables import load_nfc_check_table, load_unicode_tables
 from halo.model_loading.gc_pause import cyclic_gc_paused
 from halo.model_loading.gemma_spm_bpe import GemmaSpmEncoder, build_gemma_spm_encoder, gemma_spm_unsupported_reason
 from halo.model_loading.lazy_tokenizer import is_unmaterialized_lazy_tokenizer
@@ -110,6 +111,7 @@ _SIGNATURES = {
     "bpe_model_create_ex": (_P, [_P, _P, _P, _P, _I64, _P, _P, _P, _P, _I32, _P, _P, _U32, _I32, _I32, _I32]),
     "bpe_model_build_vocab": (_I64, [_P, _P, _P, _P, _I64, _I32]),
     "bpe_model_free": (None, [_P]),
+    "bpe_model_attach_nfc_check": (_I32, [_P, _P, _P, _U32]),
     "bpe_encode_chunks": (_I32, [_P, _P, _I32, _P, _P, _P, _I32]),
 }
 # byte_level_bpe.h's status codes, the fallback reason of a code point NFC may change, and added-token flags.
@@ -397,11 +399,18 @@ class ByteLevelBpeEncoder:
         token_table = _addresses(tables["tokens"], tables["token_offsets"], token_ids)
         if library.bpe_model_build_vocab(model, *token_table, len(token_ids), available_cpu_count()) < 0:
             raise MemoryError("bpe_model_build_vocab could not allocate the encoder's token table")
+        # A row holding a code point NFC may change stays in C where Unicode's NFC quick check proves it NFC already.
+        if tables["has_nfc"] and fast_path_on(BYTE_LEVEL_BPE_NFC_CHECK):
+            status = library.bpe_model_attach_nfc_check(model, *load_nfc_check_table())
+            if status == _STATUS_NO_MEMORY:
+                raise MemoryError("bpe_model_attach_nfc_check could not allocate the NFC quick-check table")
+            if status != 0:
+                raise RuntimeError(f"bpe_model_attach_nfc_check refused the NFC quick-check table (status {status})")
         self._tokenizer, self._library, self._model = tokenizer, library, model
         self._added_tokens, self.identity, self.largest_id = tables["added_tokens"], identity, tables["largest_id"]
-        # A row the C side leaves for a code point NFC may change is normalized here and encoded in C again, unless an
-        # added token occurs in it (the backend matches added tokens before it normalizes, and NFC may join a token's
-        # last character to the one after it).
+        # A row the C side leaves for a code point NFC may change (one the quick check does not prove NFC) is normalized
+        # here and encoded in C again, unless an added token occurs in it (the backend matches added tokens before it
+        # normalizes, and NFC may join a token's last character to the one after it).
         if tables["has_nfc"]:
             if is_unmaterialized_lazy_tokenizer(tokenizer):
                 self._normalizer = normalizers.NFC()

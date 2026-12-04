@@ -70,6 +70,12 @@ extern "C" {
 #define BPE_ERR_FALLBACK_CAP -4 /* caller's fallback_rows array smaller than n_fallback */
 
 /* ---- Whole-row fallback reasons ---- */
+/* NFC quick-check table entry (bpe_model_attach_nfc_check): the rank of the code point's canonical combining class
+ * among the distinct classes in bits 0-6, and in bit 7 whether its NFC_Quick_Check is not Yes, its decomposition starts
+ * with such a code point or a non-starter, or Unicode 16.0.0 leaves it unassigned. */
+#define BPE_NFC_CHECK_CLASS 0x7Fu
+#define BPE_NFC_CHECK_FAIL  0x80u
+
 #define BPE_FB_NONE          0u
 #define BPE_FB_NFC_UNSAFE    1u /* row contains an NFC_UNSAFE code point (when has_nfc != 0) */
 #define BPE_FB_INVALID_UTF8  2u /* invalid RFC 3629 UTF-8; caller must decode/raise */
@@ -182,6 +188,10 @@ int64_t bpe_model_build_vocab(
 );
 
 void bpe_model_free(bpe_model_t *m);
+
+/* Copy the NFC quick-check table (two stages shaped as u16_stage1/2) into the model: a row left for an NFC_UNSAFE code
+ * point that the check proves NFC is then lexed as it is. Returns BPE_OK, BPE_ERR_ARGS or BPE_ERR_NOMEM. */
+int32_t bpe_model_attach_nfc_check(bpe_model_t *m, const uint8_t *stage1, const uint8_t *stage2, uint32_t n_blocks);
 
 /* Model diagnostics / test controls. */
 int32_t  bpe_model_pattern(const bpe_model_t *m);

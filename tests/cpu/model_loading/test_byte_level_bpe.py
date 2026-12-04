@@ -15,6 +15,7 @@ import string
 import subprocess
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 import numpy as np
@@ -150,6 +151,37 @@ def test_a_row_with_a_combining_mark_is_normalized_and_encoded_in_c(tokenizer, e
     sent = _sent_to_rust(monkeypatch)
     assert _rows(encoder, texts, threads=3) == encode_texts(tokenizer, texts)
     assert sent == []
+
+
+def _left_for_nfc(monkeypatch) -> list[str]:
+    """The rows the C side leaves for a code point NFC may change, as Python checks them from here on."""
+    calls = []
+    normalize = byte_level_bpe._known_nfc
+    monkeypatch.setattr(byte_level_bpe, "_known_nfc", lambda text: calls.append(text) or normalize(text))
+    return calls
+
+
+def test_a_row_the_nfc_quick_check_proves_nfc_stays_in_c(tokenizer, encoder, monkeypatch):
+    # Marks of a class other than 0, in canonical order, none of which NFC composes: the quick check proves these NFC.
+    kept = ["नमस्ते दुनिया", "مَرْحَبًا بِكُمْ", "ש\u05b8\u05c1לוֹם", "a\u0334 b", "ಕನ್ನಡ", "தமிழ்"]
+    # A mark NFC may compose (a nukta, U+0300, U+0301, U+0F71) or two marks out of canonical order: Python's NFC decides.
+    left = ["मंज़िल", "ש\u05c1\u05b8לוֹם", "a\u0300\u0316", "x\u0316\u0300", "e\u0301", "\u0f40\u0f72\u0f71"]
+    calls = _left_for_nfc(monkeypatch)
+    assert _rows(encoder, kept + left, threads=2) == encode_texts(tokenizer, kept + left)
+    assert sorted(calls) == sorted(left)
+
+
+def test_rows_of_marks_in_any_order_encode_as_the_rust_backend(tokenizer, encoder, monkeypatch):
+    rng = random.Random(15)
+    marks = [chr(cp) for cp in range(0x300, 0x2000) if unicodedata.combining(chr(cp))] + ["\u093c", "\u0f71", "\u05c1"]
+    letters = [*"aeiouxyz <>", "क", "ש", "ب", "ಕ", "த", "é", "ê", "Å", "\u212b", "\u0f40"]
+    texts = [
+        "".join(rng.choice(marks if rng.random() < 0.4 else letters) for _ in range(rng.randint(1, 24)))
+        for _ in range(3000)
+    ]
+    calls = _left_for_nfc(monkeypatch)
+    assert _rows(encoder, texts, threads=3) == encode_texts(tokenizer, texts)
+    assert 0 < len(calls) < len(texts)
 
 
 def test_a_row_with_a_combining_mark_and_an_added_token_goes_to_rust(tokenizer, encoder, monkeypatch):
