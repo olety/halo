@@ -7,14 +7,14 @@ follow the fused LoRA block's switch (``HALO_FUSED_LORA_BLOCK_KERNELS``) and run
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from halo.env import env_flag
+from halo.env import env_flag, env_non_negative_int
 from halo.kernels.fused_glu import fused_glu_enabled
 
 FP8_DTYPE = torch.float8_e4m3fn
@@ -29,6 +29,12 @@ _ROUND_TO_INTEGER = tl.constexpr(12582912.0)
 # The fused LoRA block's kernel switch: ``0`` runs these quantizations as torch ops on CUDA too.
 _KERNELS_ENABLED = env_flag("HALO_FUSED_LORA_BLOCK_KERNELS", True)
 _INTERPRETED = os.environ.get("TRITON_INTERPRET") == "1"
+# On a run of at most this many tokens per forward a weight keeps the transposed codes of its first input gradient:
+# the transposes cost the same at every token count (the whole frozen base, 25 GB of codes on Glimmer, each step), so
+# they weigh most where the step is short and the activations leave memory free; 0 transposes at every backward.
+TRANSPOSE_CACHE_SWITCH = "HALO_FUSED_LORA_BLOCK_FP8_TRANSPOSE_CACHE_TOKENS"
+TRANSPOSE_CACHE_TOKENS_DEFAULT = 4096
+_TRANSPOSE_CACHE_TOKENS = env_non_negative_int(TRANSPOSE_CACHE_SWITCH, TRANSPOSE_CACHE_TOKENS_DEFAULT)
 
 
 def _kernels_apply(t: torch.Tensor) -> bool:
@@ -65,7 +71,9 @@ def _scaled_mm_block_scales(decode: torch.Tensor) -> torch.Tensor:
 class FrozenFP8Weight:
     """A frozen ``[out_features, in_features]`` weight held once as E4M3 ``qdata`` (contiguous ``[N, K]``) with its
     128x128 decoding scales laid out for both GEMMs: ``scale_fwd`` ``[round_up(KB, 4), NB]`` for ``x @ W.T`` and
-    ``scale_bwd`` ``[round_up(NB, 4), KB]`` for ``dy @ W`` (``KB``, ``NB``: the 128-blocks along K and N)."""
+    ``scale_bwd`` ``[round_up(NB, 4), KB]`` for ``dy @ W`` (``KB``, ``NB``: the 128-blocks along K and N).
+    ``kept_transpose`` holds the contiguous ``[K, N]`` codes once an input gradient kept them
+    (:func:`input_gradient_codes`)."""
 
     qdata: torch.Tensor
     scale_fwd: torch.Tensor
@@ -73,6 +81,7 @@ class FrozenFP8Weight:
     out_features: int
     in_features: int
     out_dtype: torch.dtype
+    kept_transpose: list[torch.Tensor] = field(default_factory=list, compare=False, repr=False)
 
     @property
     def nbytes(self) -> int:
@@ -393,6 +402,20 @@ def fp8_transpose(qdata: torch.Tensor) -> torch.Tensor:
     return out.view(qdata.dtype)
 
 
+def input_gradient_codes(weight: FrozenFP8Weight, rows: int) -> torch.Tensor:
+    """The column-major ``[N, K]`` operand of ``dy @ W`` for an input gradient of ``rows`` tokens: the weight's codes
+    transposed by :func:`fp8_transpose`, at every call, or once, kept on the weight, when ``rows`` is at most
+    ``HALO_FUSED_LORA_BLOCK_FP8_TRANSPOSE_CACHE_TOKENS`` (the run's tokens per forward fix ``rows``, so a run keeps all
+    of its weights' or none; the kept codes are made in the first step's backward, before the checkpointing plan
+    measures the step it prices). The same bytes either way."""
+    if weight.kept_transpose:
+        return weight.kept_transpose[0].t()
+    transposed = fp8_transpose(weight.qdata)
+    if rows <= _TRANSPOSE_CACHE_TOKENS:
+        weight.kept_transpose.append(transposed)
+    return transposed.t()
+
+
 # --- the GEMM and its autograd -------------------------------------------------------------------------------------
 
 
@@ -457,7 +480,7 @@ class _FrozenFP8Linear(torch.autograd.Function):
         dy_fp8, dy_scale = quantize_activation_1x128(grad_out)
         rows = grad_out.numel() // weight.out_features
         dx = scaled_mm_blockwise(
-            dy_fp8, dy_scale, fp8_transpose(weight.qdata).t(), weight.scale_bwd, ctx.x_dtype, rows
+            dy_fp8, dy_scale, input_gradient_codes(weight, rows), weight.scale_bwd, ctx.x_dtype, rows
         )
         return dx.view(ctx.shape), None, None, None
 
@@ -487,7 +510,7 @@ class _PackedFrozenFP8Linears(torch.autograd.Function):
     def backward(ctx, *grads):
         rows = ctx.shape[:-1].numel()
         dy_fp8, dy_scale = quantize_concat_1x128(grads, ctx.widths, rows, ctx.x_dtype)
-        w_col = fp8_transpose(ctx.packed.qdata).t()
+        w_col = input_gradient_codes(ctx.packed, rows)
         dx = scaled_mm_blockwise(dy_fp8, dy_scale, w_col, ctx.packed.scale_bwd, ctx.x_dtype, rows)
         return dx.view(ctx.shape), None, None, None, None
 

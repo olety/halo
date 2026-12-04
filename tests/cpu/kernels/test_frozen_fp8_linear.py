@@ -188,6 +188,34 @@ def test_packed_fp8_linears_equal_the_single_ones_and_take_one_input_gradient():
     torch.testing.assert_close(x.grad, single_x.grad, rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize(("cache_tokens", "kept"), [(14, True), (13, False), (0, False)])
+def test_a_run_of_few_enough_tokens_keeps_each_weights_transposed_codes(monkeypatch, packed, cache_tokens, kept):
+    """A backward of 14 rows keeps the transposed codes of its first input gradient when the switch's value is at
+    least 14, and transposes at every backward under it; the input gradients are the same bytes either way."""
+    monkeypatch.setattr(fp8, "_TRANSPOSE_CACHE_TOKENS", cache_tokens)
+    transposes = _spied(monkeypatch, "fp8_transpose")
+    torch.manual_seed(6)
+    widths = (256, 128, 128, 256)
+    weight = quantize_weight_128x128(torch.cat([torch.randn(w, 256) * 0.05 for w in widths]))
+    slices = tuple(weight.slice_rows(s, w) for s, w in zip((0, 256, 384, 512), widths, strict=True))
+    x = torch.randn(2, 7, 256)
+    grads, uncached = [], None
+    for _ in range(3):
+        leaf = x.clone().requires_grad_()
+        outs = packed_frozen_fp8_linears(leaf, weight, slices) if packed else (frozen_fp8_linear(leaf, weight),)
+        sum(o.sum() for o in outs).backward()
+        grads.append(leaf.grad)
+        if uncached is None:
+            uncached = fp8.fp8_transpose(weight.qdata)
+            transposes.pop()
+    assert len(transposes) == (1 if kept else 3) and bool(weight.kept_transpose) == kept
+    assert not any(s.kept_transpose for s in slices)
+    if kept:
+        assert torch.equal(weight.kept_transpose[0].view(torch.uint8), uncached.view(torch.uint8))
+    assert all(torch.equal(g, grads[0]) for g in grads)
+
+
 def _spied(monkeypatch, name: str) -> list[int]:
     """Calls of the real path's quantizer ``name`` made through the module, as every caller in it reaches it."""
     calls = []
