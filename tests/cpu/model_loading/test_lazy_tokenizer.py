@@ -30,12 +30,14 @@ from halo.model_loading.byte_level_bpe import (
     resolve_byte_level_bpe_encoder,
 )
 from halo.model_loading.lazy_tokenizer import (
+    _find_added_in_vocab_bytes,
+    _strip_tokenizer_json_header,
     is_lazy_byte_level_bpe_tokenizer,
     is_unmaterialized_lazy_tokenizer,
     try_load_lazy_tokenizer_from_dir,
 )
 from halo.model_loading.tokenizer_backend import is_stock_fast_tokenizer
-from tests.common.models import GEMMA4_26B_A4B, GPT_OSS_20B_OPENAI, QWEN3_0_6B
+from tests.common.models import GEMMA4_26B_A4B, GPT_OSS_20B_OPENAI, NEMOTRON_3_5_LIGHTNING, QWEN3_0_6B
 
 # The checkpoint of the Inkling CPU rows, whose tokenizer_config.json names 15 special tokens in a mapping.
 INKLING_2_SMALL = "thinkingmachines/Inkling-2-Small"
@@ -388,6 +390,69 @@ def test_a_checkpoint_the_lazy_tokenizer_cannot_prove_loads_stock(change, tmp_pa
     (copy / "tokenizer.json").write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
     (copy / "tokenizer_config.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
     assert try_load_lazy_tokenizer_from_dir(str(copy)) is None
+
+
+_KEYS = [f"<SPECIAL_{i}>" for i in range(1000)] + [
+    "<SPECIAL_1>x",
+    "a<SPECIAL_2>",
+    'q"uote',
+    "back\\slash",
+    "naïve",
+    " lead",
+    ":colon",
+    "]bracket",
+    "-dash",
+    "^caret",
+    "",
+    ":a key after one that ends the vocab's line",
+    " spaced",
+    "\u00e9t\u00e9",
+]
+
+
+@pytest.mark.parametrize("separators", [(",", ":"), (", ", ": "), (" , ", " : ")])
+def test_many_added_tokens_are_found_as_whole_keys_of_the_vocab(separators):
+    vocab = {key: index for index, key in enumerate(_KEYS)}
+    raw = json.dumps({"model": {"vocab": vocab, "merges": []}}, ensure_ascii=False, separators=separators).encode()
+    _, vocab_raw, vocab_cleaned, count = _strip_tokenizer_json_header(raw)
+    assert count == len(vocab)
+    contents = [key for key in _KEYS[::7] if key] + [
+        "<SPECIAL_1000>",
+        "SPECIAL_1",
+        "<SPECIAL_1",
+        " lead ",
+        "]bracket",
+        "^caret",
+        "-dash",
+        ":colon",
+        'q"uote',
+        "naïve",
+        "back\\slash",
+        ":a key after one that ends the vocab's line",
+        " spaced",
+        "été",
+    ]
+    assert _find_added_in_vocab_bytes(vocab_raw, vocab_cleaned, contents) == {c for c in contents if c in vocab}
+
+
+def test_a_token_beginning_with_a_colon_is_found_after_any_key():
+    """A key's closing quote is followed by ':' too: the search must not start a key there and skip the next one."""
+    vocab = {"x": 0, ":colon": 1, "y:": 2, "::": 3}
+    for separators in ((",", ":"), (", ", ": ")):
+        raw = json.dumps({"model": {"vocab": vocab, "merges": []}}, separators=separators).encode()
+        _, vocab_raw, vocab_cleaned, _ = _strip_tokenizer_json_header(raw)
+        contents = [":colon", "::", ":", "y:"]
+        assert _find_added_in_vocab_bytes(vocab_raw, vocab_cleaned, contents) == {":colon", "::", "y:"}
+
+
+@pytest.mark.parametrize("model", [QWEN3_0_6B, GPT_OSS_20B_OPENAI, NEMOTRON_3_5_LIGHTNING, INKLING_2_SMALL])
+def test_the_added_tokens_found_in_a_vocab_are_its_keys(model):
+    spec, vocab_raw, vocab_cleaned, _ = _strip_tokenizer_json_header(
+        (_snapshot(model) / "tokenizer.json").read_bytes()
+    )
+    vocab = json.loads(vocab_raw)
+    contents = [entry["content"] for entry in spec["added_tokens"]]
+    assert _find_added_in_vocab_bytes(vocab_raw, vocab_cleaned, contents) == {c for c in contents if c in vocab}
 
 
 def test_a_gemma_checkpoint_loads_stock():

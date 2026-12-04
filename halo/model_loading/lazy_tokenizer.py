@@ -235,9 +235,12 @@ def _find_added_in_vocab_bytes(vocab_raw: bytes, vocab_cleaned: bytes, contents:
                 needle_to_content[ascii_needle] = content
 
     if needle_to_content:
-        pattern = re.compile(b"(" + b"|".join(re.escape(n) for n in needle_to_content) + rb")\s*:")
-        for match in pattern.finditer(vocab_cleaned):
-            found.add(needle_to_content[match.group(1)])
+        # The vocab's keys in one split, then a set lookup: linear in the vocab however many tokens are added (an
+        # alternation of 1,000 needles took 0.76 s, holding the GIL the compile threads wait on). vocab_cleaned starts
+        # at the vocab's '{', every '"' left in it is a delimiter and every value is an integer, so the quotes alternate
+        # open and close: the odd pieces of the split are exactly the keys, whatever bytes they begin with.
+        keys = set(vocab_cleaned.split(b'"')[1::2])
+        found.update(content for needle, content in needle_to_content.items() if needle[1:-1] in keys)
 
     ws = b" \t\r\n"
     hlen = len(vocab_raw)
