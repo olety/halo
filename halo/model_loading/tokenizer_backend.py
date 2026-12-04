@@ -5,19 +5,25 @@ tokenizer's backend by."""
 
 from __future__ import annotations
 
+import atexit
 import concurrent.futures
+import contextlib
 import functools
-import hashlib
 import io
-import json
 import logging
 import os
+import select
+import struct
+import subprocess
+import sys
 import threading
 import weakref
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from multiprocess.reduction import ForkingPickler
 from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
+
+from halo.model_loading import content_signature
 
 if TYPE_CHECKING:
     from tokenizers import Tokenizer
@@ -57,24 +63,29 @@ _FAST_ENCODE_STEPS = (
 # The hooks pickle reads before an object's defaults: an override may rebuild a tokenizer other than the one pickled,
 # which a worker handed the mapping process's tokenizer would not see.
 _FAST_PICKLE_HOOKS = (PreTrainedTokenizerFast, ("__reduce__", "__reduce_ex__", "__getstate__", "__setstate__"))
-# Per-call state a fast tokenizer's serialized backend carries (any call with ``truncation=``/``padding=`` rewrites
-# it): hashed, it would key on the last call and split the writer rank from its peers.
-_PER_CALL_BACKEND_STATE = ("padding", "truncation")
-
 # Content signatures computed ahead, by tokenizer object: the serialization signed and its signature. Weak keys, so a
 # signature keeps no tokenizer alive.
 _signed_ahead: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 # Signatures being computed ahead, by tokenizer object: the serialization and an event set once it is signed (or not).
 _signing: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _signed_ahead_lock = threading.Lock()
+# The signing process (content_signature.py run as a script) its requests use in turn under the lock; started by the
+# first request, never in a forked child, and not again once it failed.
+_signer: subprocess.Popen | None = None
+_signer_usable = True
+_signer_lock = threading.Lock()
+# How long a request waits for the signing process's answer before signing in this process.
+_SIGNER_TIMEOUT_S = 60.0
+_SIGNER_SCRIPT = content_signature.__file__
 
 
 def _renew_signed_ahead_lock() -> None:
     """In a forked child: a fresh lock, since a parent thread the child does not have may have held the one copied."""
-    global _signed_ahead_lock, _signing
+    global _signed_ahead_lock, _signing, _signer, _signer_usable, _signer_lock
     _signed_ahead_lock = threading.Lock()
-    # The threads that would set these events are not in the child.
+    # The threads that would set these events are not in the child, and the signing process's pipes are the parent's.
     _signing = weakref.WeakKeyDictionary()
+    _signer, _signer_usable, _signer_lock = None, False, threading.Lock()
 
 
 os.register_at_fork(after_in_child=_renew_signed_ahead_lock)
@@ -284,21 +295,77 @@ def expect_backend_signature(tokenizer: PreTrainedTokenizerFast, serialized: str
     return done
 
 
-def sign_backend_ahead(tokenizer: PreTrainedTokenizerFast, serialized: str, state: dict | None = None) -> None:
+def sign_backend_ahead(
+    tokenizer: PreTrainedTokenizerFast, serialized: str, state: dict | None = None, signature: str | None = None
+) -> None:
     """Computes :func:`backend_content_signature` of ``serialized`` for ``tokenizer`` now, on a thread with time to
     spare, for a map cache name to read back while the tokenizer still serializes as ``serialized``; ``state``, that
-    string already parsed, is read (and its per-call keys dropped) instead of parsing it again. Raises TypeError for a
-    tokenizer that cannot be a weak dictionary key."""
-    signature = _content_signature(serialized) if state is None else _parsed_content_signature(state)
+    string already parsed, is read (and its per-call keys dropped) instead of parsing it again, and ``signature``, one
+    :func:`request_content_signature` returned, is kept as it is. Raises TypeError for a tokenizer that cannot be a
+    weak dictionary key."""
+    if signature is None:
+        signature = _content_signature(serialized) if state is None else _parsed_content_signature(state)
     with _signed_ahead_lock:
         _signed_ahead[tokenizer] = (serialized, signature)
 
 
+def request_content_signature(serialized: str) -> concurrent.futures.Future:
+    """The content signature of ``serialized`` from the signing process, waited for on a thread of its own that holds no
+    GIL while the process works: the json.loads and sorted json.dumps of a tokenizer's serialization (0.2-0.3 s) leave
+    this process's GIL to its other threads. The future holds None where that process cannot start, fails or does not
+    answer in time; the caller then signs in this process."""
+    future: concurrent.futures.Future = concurrent.futures.Future()
+    request = threading.Thread(
+        target=_run_signature_request, args=(serialized, future), name="content-signature-request", daemon=True
+    )
+    request.start()
+    return future
+
+
+def _run_signature_request(serialized: str, future: concurrent.futures.Future) -> None:
+    global _signer, _signer_usable
+    data = serialized.encode()
+    answer = b""
+    with _signer_lock:
+        try:
+            if _signer is None and _signer_usable:
+                command = [sys.executable, "-I", "-S", _SIGNER_SCRIPT]
+                _signer = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            if _signer is not None:
+                _signer.stdin.write(struct.pack("<Q", len(data)))
+                _signer.stdin.write(data)
+                _signer.stdin.flush()
+                if select.select([_signer.stdout], [], [], _SIGNER_TIMEOUT_S)[0]:
+                    answer = _signer.stdout.readline()
+        except OSError as exc:
+            logger.warning(f"Signing tokenizer serializations in this process: the signing process failed ({exc}).")
+        signed = len(answer) == 17 and answer.endswith(b"\n") and all(c in b"0123456789abcdef" for c in answer[:16])
+        if not signed and _signer is not None:
+            _stop_signer()
+            _signer, _signer_usable = None, False
+    future.set_result(answer[:16].decode() if signed else None)
+
+
+def _stop_signer() -> None:
+    """Ends the signing process: its stdin closed, then killed if it does not exit."""
+    signer = _signer
+    if signer is None:
+        return
+    with contextlib.suppress(OSError):
+        signer.stdin.close()
+    try:
+        signer.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        signer.kill()
+        signer.wait()
+
+
+atexit.register(_stop_signer)
+
+
 def _content_signature(serialized: str) -> str:
-    return _parsed_content_signature(json.loads(serialized))
+    return content_signature.content_signature(serialized)
 
 
 def _parsed_content_signature(state: dict) -> str:
-    for key in _PER_CALL_BACKEND_STATE:
-        state.pop(key, None)
-    return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
+    return content_signature.parsed_content_signature(state)

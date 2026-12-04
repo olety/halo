@@ -30,6 +30,7 @@ from halo.model_loading.tokenizer_backend import (
     encode_text_batches,
     expect_backend_signature,
     is_stock_fast_tokenizer,
+    request_content_signature,
     sign_backend_ahead,
 )
 
@@ -591,8 +592,10 @@ def _serialized(tokenizer: PreTrainedTokenizer) -> str | None:
 class _Prebuild(threading.Thread):
     """An encoder build on its own thread, from a serialization read before it started; it reads nothing else of the
     tokenizer. A build that raises leaves ``built`` None, and the caller builds again. ``ready`` is set once the build
-    ends; the thread then signs that serialization for the map cache name (:func:`sign_backend_ahead`) from the JSON the
-    build parsed, and a cache name asked for meanwhile waits for it (:func:`expect_backend_signature`)."""
+    ends. The serialization's signature for the map cache name is asked of the signing process as the build starts
+    (:func:`request_content_signature`, off this process's GIL) and kept once the build is ready; without that process
+    the thread signs from the JSON the build parsed. A cache name asked for meanwhile waits for it
+    (:func:`expect_backend_signature`)."""
 
     def __init__(self, tokenizer: PreTrainedTokenizer, serialized: str):
         super().__init__(name="byte-level-bpe-prebuild")
@@ -603,7 +606,7 @@ class _Prebuild(threading.Thread):
             self.signed = expect_backend_signature(tokenizer, serialized)
 
     def run(self) -> None:
-        spec = None
+        spec, request = None, request_content_signature(self.serialized) if self.signed is not None else None
         try:
             with cyclic_gc_paused(), contextlib.suppress(Exception):
                 spec = json.loads(self.serialized)
@@ -611,7 +614,10 @@ class _Prebuild(threading.Thread):
         finally:
             self.ready.set()
         try:
-            if self.signed is not None and spec is not None:
+            signature = request.result() if request is not None else None
+            if signature is not None:
+                sign_backend_ahead(self.tokenizer, self.serialized, signature=signature)
+            elif self.signed is not None and spec is not None:
                 with cyclic_gc_paused():
                     sign_backend_ahead(self.tokenizer, self.serialized, spec)
         finally:
