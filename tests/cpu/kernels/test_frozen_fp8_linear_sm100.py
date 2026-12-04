@@ -180,6 +180,16 @@ def test_the_mxfp8_gemm_runs_only_where_it_was_measured(monkeypatch, capability,
     assert mxfp8_refusal(torch.device("cpu")) is None
 
 
+def test_the_mxfp8_gemm_refuses_rocm_as_unmeasured(monkeypatch):
+    """A ROCm device's capability pair is gfx-derived, not an SM number: it is refused whatever pair it reads."""
+    monkeypatch.setattr(torch.version, "hip", "6.4")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(mx, "_startup_gemm_refusal", lambda device: None)
+    refusal = mxfp8_refusal(torch.device("cuda"))
+    assert refusal is not None and "unmeasured on this device" in refusal
+
+
 _MARKER = "FROZEN_MX_KERNEL_MISMATCHES:"
 _PROBE = """
 import os

@@ -15,6 +15,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from halo.hardware import unmeasured_refusal
 from halo.kernels.frozen_fp8_linear import FP8_DTYPE, FP8_E4M3_MAX, linear_output_dtype, on_e4m3_grid
 from halo.kernels.lowp.deepgemm_cast_triton import ue8m0_scale
 
@@ -292,10 +293,10 @@ def mxfp8_refusal(device: torch.device) -> str | None:
         return None
     if device.type != "cuda":
         return f"device {device.type} is neither CUDA nor CPU"
+    unmeasured = unmeasured_refusal(device, MEASURED_CAPABILITIES, "MXFP8")
+    if unmeasured is not None:
+        return unmeasured
     index = device.index if device.index is not None else torch.cuda.current_device()
-    major, minor = torch.cuda.get_device_capability(index)
-    if (major, minor) not in MEASURED_CAPABILITIES:
-        return f"SM{major}{minor}: MXFP8 is unmeasured on this device (measured on SM100 and SM103, the B200 and the B300, only)"
     scaling, swizzle = getattr(F, "ScalingType", None), getattr(F, "SwizzleType", None)
     if E8M0_DTYPE is None or not hasattr(scaling, "BlockWise1x32") or not hasattr(swizzle, "SWIZZLE_32_4_4"):
         return f"torch {torch.__version__} has no E8M0 dtype or 1x32 block scaling (32_4_4 swizzle) for F.scaled_mm"
