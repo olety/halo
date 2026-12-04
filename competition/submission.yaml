@@ -149,7 +149,18 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on:          # anyone else's published work you reused. You only get credit for what you add on top.
+  - "huggingface/tokenizers 0.23.1 (Halo's pin): the Rust batch encode (encode_batch_fast) for rows holding an added token, rows the C encoder leaves, and every bake where the C encoder does not build; its NFC normalizer for the rows NFC may change; the C encoder merges in the order of its BPE (word.rs)"
+  - "Apache Arrow (pyarrow 24.0.0): the bake reads the text column's Arrow buffers and returns its rows as Arrow arrays built from the C encoder's id and offset arrays"
+  - "huggingface/datasets 5.0.1: save_to_disk and load_from_disk carry the one-call rows to the cache file; datasets.map, which the bake already ran per row, for every other bake: in batches for an eligible raw-text bake, per row for the rest"
+  - "huggingface/transformers 5.24.1: the stock fast tokenizer whose call steps and pickle hooks the batched path checks; the lazy tokenizer resolves its class as AutoTokenizer does and loads it through AutoTokenizer on any access it does not serve"
+  - "GPT-2's byte-to-character table (openai/gpt-2, encoder.py), which byte-level BPE uses to name the 256 bytes in its vocabulary"
+  - "The Apache Parquet format specification, from which the C Parquet string decoder (halo/data/sources/parquet_strings.c) is written"
+  - "Unicode 16.0.0 character data (the Unicode Character Database), from which the encoder's two-stage class table and its NFC marks are generated (halo/model_loading/bpe_unicode_tables.py)"
+  - "Droptops' opt-mistral submission (https://github.com/Droptops/halo, track opt-mistral), its submission of Fri 4 Dec 2026 (T1-T3 at 11:29 JST, T4-T5 at 12:33 JST), T3: a parallel Parquet page decoder for flat string columns. Our C decoder (halo/data/sources/parquet_strings.c) is written from the Parquet specification and our own page reader; its two call sites follow choices seen in their Python diff."
+  - "Droptops' opt-mistral submission, T4: the C encoder's compile started at the top of the tokenizer load (the call site in halo/data/preprocessed/prepare_dataset_tool.py). Building the encoder during the load is ours from Thu 3 Dec 2026."
+  - "Droptops' opt-mistral submission, T1: the o200k, Tekken and Qwen2 split patterns in one C byte-level BPE lexer, and a two-stage Unicode class table, a technique theirs also uses. Our core (halo/model_loading/byte_level_bpe.c) is written for this entry and lexes them with its own code."
+  - "Droptops' opt-mistral submission, T5: a copy-free handoff of the encoder's output buffers to Arrow, whose effect our uncopied range buffers reach (halo/model_loading/byte_level_bpe.py)."
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
