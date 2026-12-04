@@ -20,6 +20,7 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
+from tokenizers import normalizers
 from transformers import PreTrainedTokenizer
 
 from halo.env import (
@@ -35,11 +36,13 @@ from halo.model_loading.bpe_model_json import (
     ParsedBpeModel,
     bpe_model_from_spec,
     parse_bpe_model,
+    parse_bpe_model_bytes,
     start_bpe_model_json_compile,
 )
 from halo.model_loading.bpe_unicode_tables import load_unicode_tables
 from halo.model_loading.gc_pause import cyclic_gc_paused
 from halo.model_loading.gemma_spm_bpe import GemmaSpmEncoder, build_gemma_spm_encoder, gemma_spm_unsupported_reason
+from halo.model_loading.lazy_tokenizer import is_unmaterialized_lazy_tokenizer
 from halo.model_loading.native_build import start_c_library_compile
 from halo.model_loading.persistent_threads import run_on_persistent_thread
 from halo.model_loading.tokenizer_backend import (
@@ -282,6 +285,8 @@ def _served_classes(path: Path) -> str | None:
 
 def _added_tokens(tokenizer: PreTrainedTokenizer) -> list[tuple]:
     """The tokenizer's added tokens as the encoder reads them: id, content and every matching flag."""
+    if is_unmaterialized_lazy_tokenizer(tokenizer):
+        return tokenizer.halo_lazy_added_tokens_tuple()
     decoder = tokenizer.backend_tokenizer.get_added_tokens_decoder()
     return sorted(
         (index, token.content, *(getattr(token, flag) for flag, _ in _ADDED_FLAGS)) for index, token in decoder.items()
@@ -389,7 +394,13 @@ class ByteLevelBpeEncoder:
         # A row the C side leaves for a code point NFC may change is normalized here and encoded in C again, unless an
         # added token occurs in it (the backend matches added tokens before it normalizes, and NFC may join a token's
         # last character to the one after it).
-        self._normalizer = tokenizer.backend_tokenizer.normalizer if tables["has_nfc"] else None
+        if tables["has_nfc"]:
+            if is_unmaterialized_lazy_tokenizer(tokenizer):
+                self._normalizer = normalizers.NFC()
+            else:
+                self._normalizer = tokenizer.backend_tokenizer.normalizer
+        else:
+            self._normalizer = None
         self._added_contents = tuple(token[1] for token in self._added_tokens if token[1])
         self._added_first = frozenset(content[0] for content in self._added_contents)
 
@@ -597,11 +608,21 @@ def _build_encoder(
 
 
 def _build_encoder_from(
-    tokenizer: PreTrainedTokenizer, serialized: str | None, model: ParsedBpeModel | None
+    tokenizer: PreTrainedTokenizer,
+    serialized: str | None,
+    model: ParsedBpeModel | None,
+    *,
+    raw_bytes: bytes | None = None,
 ) -> tuple[ByteLevelBpeEncoder | GemmaSpmEncoder | None, str]:
-    """The encoder of ``tokenizer`` serialized as ``serialized``, its model read as ``model``, or why none."""
+    """The encoder of ``tokenizer`` serialized as ``serialized`` (or raw UTF-8 ``raw_bytes``), its model read as
+    ``model``, or why none."""
     reason = _gate(model.spec, model) if model else f"{type(tokenizer).__name__} is not a stock fast tokenizer"
-    if reason is not None and model and gemma_spm_unsupported_reason(model.spec, model) is None:
+    if (
+        reason is not None
+        and model
+        and serialized is not None
+        and gemma_spm_unsupported_reason(model.spec, model) is None
+    ):
         if not fast_path_on(GEMMA_SPM_BPE):
             return None, f"{GEMMA_SPM_BPE} is off"
         return build_gemma_spm_encoder(tokenizer, serialized, model)
@@ -610,7 +631,8 @@ def _build_encoder_from(
     if reason is not None:
         return None, reason
     library = start_byte_level_bpe_compile(_SPLIT_PATTERNS[_split_pattern(model.spec)][1])
-    tables, identity = _encoder_tables(model.spec, model), hashlib.md5(serialized.encode()).hexdigest()
+    digest_bytes = raw_bytes if raw_bytes is not None else serialized.encode()
+    tables, identity = _encoder_tables(model.spec, model), hashlib.md5(digest_bytes).hexdigest()
     try:
         return ByteLevelBpeEncoder(tokenizer, tables, _bound(library.result()), identity), ""
     except (OSError, AttributeError, subprocess.CalledProcessError) as exc:
@@ -624,19 +646,23 @@ def _serialized(tokenizer: PreTrainedTokenizer) -> str | None:
 
 class _Prebuild:
     """An encoder build on a persistent helper thread (:func:`run_on_persistent_thread`: none ends while a CPU pin walks
-    the process's threads), from a serialization read before it started; it reads nothing else of the tokenizer. A build that raises leaves ``built`` None, and the caller builds again. ``ready`` is set once the build
-    ends. The serialization's signature for the map cache name is asked of the signing process as the build starts
-    (:func:`request_content_signature`, off this process's GIL) and kept once the build is ready; without that process
-    the thread signs from the JSON the build parsed. A cache name asked for meanwhile waits for it
-    (:func:`expect_backend_signature`)."""
+    the process's threads), from a serialization read before it started, or from the raw ``tokenizer.json`` bytes of an
+    unmaterialized lazy tokenizer; it reads nothing else of the tokenizer. A build that raises leaves ``built`` None, and
+    the caller builds again. ``ready`` is set once the build ends. For a serialization, its signature for the map cache
+    name is asked of the signing process as the build starts (:func:`request_content_signature`, off this process's
+    GIL) and kept once the build is ready; without that process the thread signs from the JSON the build parsed. A cache
+    name asked for meanwhile waits for it (:func:`expect_backend_signature`). For raw bytes, the thread records their
+    SHA-256 instead, the lazy tokenizer's term in the map cache name."""
 
-    def __init__(self, tokenizer: PreTrainedTokenizer, serialized: str):
+    def __init__(self, tokenizer: PreTrainedTokenizer, serialized: str | None, *, raw_bytes: bytes | None = None):
         self.tokenizer, self.serialized, self.built, self.ready = tokenizer, serialized, None, threading.Event()
+        self.raw_bytes, self.from_lazy = raw_bytes, raw_bytes is not None
         self._task: concurrent.futures.Future | None = None
         # A tokenizer class that is no weak dictionary key is signed when the cache name is computed.
         self.signed = None
-        with contextlib.suppress(TypeError):
-            self.signed = expect_backend_signature(tokenizer, serialized)
+        if serialized is not None:
+            with contextlib.suppress(TypeError):
+                self.signed = expect_backend_signature(tokenizer, serialized)
 
     def start(self) -> None:
         self._task = run_on_persistent_thread("byte-level-bpe-prebuild", self.run)
@@ -648,6 +674,20 @@ class _Prebuild:
             logger.warning("The C encoder's prebuild failed", exc_info=error)
 
     def run(self) -> None:
+        if self.from_lazy:
+            raw = self.raw_bytes
+            try:
+                with cyclic_gc_paused(), contextlib.suppress(Exception):
+                    self.tokenizer.halo_lazy_set_file_sha256(hashlib.sha256(raw).hexdigest())
+                    model = parse_bpe_model_bytes(raw, available_cpu_count())
+                    self.built = _build_encoder_from(self.tokenizer, None, model, raw_bytes=raw)
+            finally:
+                self.raw_bytes = None
+                with contextlib.suppress(Exception):
+                    self.tokenizer.halo_lazy_release_raw_json_bytes()
+                self.ready.set()
+            return
+
         request = request_content_signature(self.serialized) if self.signed is not None else None
         try:
             with cyclic_gc_paused(), contextlib.suppress(Exception):
@@ -691,14 +731,18 @@ def _take_built_prebuilds() -> list[_Prebuild]:
 
 
 def prebuild_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> None:
-    """Starts building the C encoder of a stock fast ``tokenizer`` on a thread, from its serialization read here; the
-    next :func:`resolve_byte_level_bpe_encoder` or :func:`join_byte_level_bpe_prebuilds` joins it. Where
-    ``HALO_ENCODER_PREBUILD`` is off, nothing starts: the resolve builds the encoder when the bake asks for it."""
+    """Starts building the C encoder of a stock fast ``tokenizer`` on a thread, from its serialization read here (or the
+    raw ``tokenizer.json`` bytes of an unmaterialized lazy tokenizer); the next :func:`resolve_byte_level_bpe_encoder` or
+    :func:`join_byte_level_bpe_prebuilds` joins it. Where ``HALO_ENCODER_PREBUILD`` is off, nothing starts: the resolve
+    builds the encoder when the bake asks for it."""
     join_byte_level_bpe_prebuilds()
     if is_stock_fast_tokenizer(tokenizer) and fast_path_on(ENCODER_PREBUILD):
         if fast_path_on(BPE_MODEL_JSON):
             start_bpe_model_json_compile()
-        prebuild = _Prebuild(tokenizer, tokenizer.backend_tokenizer.to_str())
+        if is_unmaterialized_lazy_tokenizer(tokenizer):
+            prebuild = _Prebuild(tokenizer, None, raw_bytes=tokenizer.halo_lazy_raw_json_bytes())
+        else:
+            prebuild = _Prebuild(tokenizer, tokenizer.backend_tokenizer.to_str())
         try:
             prebuild.start()
         except BaseException:
@@ -713,10 +757,22 @@ def resolve_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> ByteLevelB
     backend's ids: a tokenizer neither encoder serves (logged at INFO), or no C compiler (a warning). Joins any
     prebuild first, and takes its encoder only where it built for this very tokenizer object, still serialized as it
     was when the build began."""
-    serialized = _serialized(tokenizer)
-    joined = _take_built_prebuilds()
-    built = [p.built for p in joined if p.tokenizer is tokenizer and p.serialized == serialized and p.built]
-    encoder, reason = built[0] if built else _build_encoder(tokenizer, serialized)
+    if is_unmaterialized_lazy_tokenizer(tokenizer):
+        joined = _take_built_prebuilds()
+        built = [p.built for p in joined if p.tokenizer is tokenizer and p.from_lazy and p.built]
+        if built:
+            encoder, reason = built[0]
+        else:
+            raw_bytes = tokenizer.halo_lazy_raw_json_bytes()
+            with cyclic_gc_paused():
+                model = parse_bpe_model_bytes(raw_bytes, available_cpu_count())
+                encoder, reason = _build_encoder_from(tokenizer, None, model, raw_bytes=raw_bytes)
+            tokenizer.halo_lazy_release_raw_json_bytes()
+    else:
+        serialized = _serialized(tokenizer)
+        joined = _take_built_prebuilds()
+        built = [p.built for p in joined if p.tokenizer is tokenizer and p.serialized == serialized and p.built]
+        encoder, reason = built[0] if built else _build_encoder(tokenizer, serialized)
     if encoder is None:
         log = logger.warning if _A_BUILD_FAILED.match(reason) else logger.info
         log(f"Tokenizing raw text with the Rust backend alone: {reason}.")

@@ -35,6 +35,7 @@ from halo.hardware import available_cpu_count
 from halo.model_loading.byte_level_bpe import prebuild_byte_level_bpe_encoder, start_byte_level_bpe_compile_for
 from halo.model_loading.gc_pause import cyclic_gc_paused
 from halo.model_loading.gemma_spm_bpe import start_gemma_spm_compile_for
+from halo.model_loading.lazy_tokenizer import maybe_load_lazy_tokenizer
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
 logger = logging.getLogger(__name__)
@@ -102,9 +103,11 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
         start_gemma_spm_compile_for(Path(config.model_name_or_path) / "tokenizer.json")
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     with cyclic_gc_paused():
-        tokenizer = AutoTokenizer.from_pretrained(
-            config.model_name_or_path, trust_remote_code=config.trust_remote_code
-        )
+        tokenizer = maybe_load_lazy_tokenizer(config)
+        if tokenizer is None:
+            tokenizer = AutoTokenizer.from_pretrained(
+                config.model_name_or_path, trust_remote_code=config.trust_remote_code
+            )
     apply_tokenizer_overrides(tokenizer, config)
     # The modules the run imported and the tokenizer live until the tool ends. Left in the collector's generations, the
     # full collection the pause put off comes back to scan all of them inside the encode; frozen, it never does.

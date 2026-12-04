@@ -16,6 +16,7 @@ from datasets import Dataset, DatasetDict
 from transformers import ProcessorMixin
 
 from halo.log import warn_once
+from halo.model_loading.lazy_tokenizer import is_unmaterialized_lazy_tokenizer
 from halo.model_loading.tokenizer_backend import backend_content_signature
 
 logger = logging.getLogger(__name__)
@@ -82,8 +83,11 @@ def _template_sig(chat_template: Any) -> str | None:
 def _tokenizer_content_sig(val: Any) -> str | None:
     """Content hash of what a tokenizer does to text: its fast backend's state minus the per-call keys, else its
     vocab. ``None`` when neither is readable, warned once per type when reading raised: the ``name_or_path``
-    fallback then misses the cache on every resume leg and reuses it across a same-path content change."""
+    fallback then misses the cache on every resume leg and reuses it across a same-path content change. A lazy
+    tokenizer not yet loaded keys on its ``tokenizer.json`` instead, so the key never loads it."""
     try:
+        if is_unmaterialized_lazy_tokenizer(val):
+            return val.halo_lazy_content_signature()
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
             return backend_content_signature(val, backend.to_str())

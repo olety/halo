@@ -16,10 +16,11 @@ from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.data.sources import parquet_strings
 from halo.data.sources.loading import load_dataset_from_source, load_parquet_in_memory
 from halo.env import FAST_PATH_SWITCHES, fast_path_on
-from halo.model_loading import bpe_model_json, byte_level_bpe, gemma_spm_bpe, tokenizer_backend
+from halo.model_loading import bpe_model_json, byte_level_bpe, gemma_spm_bpe, lazy_tokenizer, tokenizer_backend
 from halo.model_loading.bpe_model_json import parse_bpe_model
 from halo.model_loading.byte_level_bpe import resolve_byte_level_bpe_encoder
 from halo.model_loading.gc_pause import cyclic_gc_paused
+from halo.model_loading.lazy_tokenizer import is_lazy_byte_level_bpe_tokenizer
 from tests.common.models import GEMMA4_26B_A4B, QWEN3_0_6B
 from tests.common.tokenizers import load_cached_tokenizer
 from tests.cpu.word_level_tokenizer import build_word_level_tokenizer
@@ -109,6 +110,18 @@ def test_load_tokenizer_with_early_compile_and_freeze_off_starts_no_compile_and_
         tokenizer = prepare_dataset_tool.load_tokenizer(config)
         assert gc.get_freeze_count() == frozen
         assert tokenizer("a b", add_special_tokens=False)["input_ids"] == [2, 3]
+    finally:
+        byte_level_bpe.join_byte_level_bpe_prebuilds()
+        gc.unfreeze()
+
+
+def test_lazy_tokenizer_off_loads_the_stock_tokenizer(tmp_path, monkeypatch):
+    load_cached_tokenizer(QWEN3_0_6B).save_pretrained(tmp_path)
+    config = PreprocessingConfig(model_name_or_path=str(tmp_path), mode="text", text_field="text")
+    _off(monkeypatch, env.LAZY_TOKENIZER)
+    monkeypatch.setattr(lazy_tokenizer, "LazyByteLevelBpeTokenizer", _never)
+    try:
+        assert not is_lazy_byte_level_bpe_tokenizer(prepare_dataset_tool.load_tokenizer(config))
     finally:
         byte_level_bpe.join_byte_level_bpe_prebuilds()
         gc.unfreeze()

@@ -21,6 +21,7 @@ import weakref
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from multiprocess.reduction import ForkingPickler
+from tokenizers import Tokenizer
 from transformers import PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
 from halo.env import TOKENIZER_SIGNER_PROCESS, fast_path_on
@@ -28,7 +29,6 @@ from halo.model_loading import content_signature
 from halo.model_loading.persistent_threads import run_on_persistent_thread
 
 if TYPE_CHECKING:
-    from tokenizers import Tokenizer
     from transformers import PreTrainedTokenizer
 
 try:
@@ -213,12 +213,25 @@ def _has_registered_reducer(kind: type) -> bool:
     return kind in pool_pickler.dispatch_table or kind in pool_pickler.dispatch
 
 
+def is_stock_fast_tokenizer_class(kind: type) -> bool:
+    """What :func:`is_stock_fast_tokenizer` asks of a tokenizer's class (and of the Rust backend's), for a tokenizer
+    that has no instance yet: the lazy tokenizer's stock class."""
+    if not issubclass(kind, PreTrainedTokenizerFast) or hasattr(kind, "_switch_to_input_mode"):
+        return False
+    hooks = [(owner, name) for owner, names in (*_FAST_ENCODE_STEPS, _FAST_PICKLE_HOOKS) for name in names]
+    if not all(getattr(kind, name, None) is getattr(owner, name, None) for owner, name in hooks):
+        return False
+    return not (_has_registered_reducer(kind) or _has_registered_reducer(Tokenizer))
+
+
 def is_stock_fast_tokenizer(tokenizer: PreTrainedTokenizer) -> bool:
     """A fast tokenizer whose call takes transformers' own steps to its Rust backend and that pickles as transformers
     pickles it; not a subclass or an instance that overrides a step, switches an input mode or changes how it pickles, a
     tokenizer or backend type with a registered reducer, a slow or custom tokenizer, or the gigatoken proxy."""
     # type(), not isinstance(): the proxy spoofs __class__ to the wrapped type.
     kind = type(tokenizer)
+    if getattr(kind, "halo_lazy_bpe_proxy", False):
+        return tokenizer.halo_lazy_is_stock_fast_tokenizer()
     if not issubclass(kind, PreTrainedTokenizerFast) or hasattr(tokenizer, "_switch_to_input_mode"):
         return False
     hooks = [(owner, name) for owner, names in (*_FAST_ENCODE_STEPS, _FAST_PICKLE_HOOKS) for name in names]
@@ -232,6 +245,8 @@ def is_stock_fast_tokenizer(tokenizer: PreTrainedTokenizer) -> bool:
 
 def _untruncated_backend(tokenizer: PreTrainedTokenizerFast) -> Tokenizer:
     """The Rust backend, set up as the tokenizer's call sets it up for untruncated, unpadded text."""
+    if getattr(type(tokenizer), "halo_lazy_bpe_proxy", False) and tokenizer.halo_lazy_is_unmaterialized():
+        return tokenizer.halo_lazy_untruncated_rust_backend()
     backend = tokenizer.backend_tokenizer
     if backend.truncation is not None:
         backend.no_truncation()

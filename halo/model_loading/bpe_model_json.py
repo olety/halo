@@ -80,14 +80,20 @@ def parse_bpe_model(serialized: str, threads: int) -> ParsedBpeModel:
     """The model of the tokenizer serialized as ``serialized`` (a ``to_str()``), read by the C reader on ``threads``
     threads; where that reader does not build, or does not take this JSON, from ``json.loads`` of it
     (:func:`bpe_model_from_spec`), as also where ``HALO_BPE_MODEL_JSON`` is off."""
+    return parse_bpe_model_bytes(serialized.encode("utf-8", "surrogatepass"), threads)
+
+
+def parse_bpe_model_bytes(data: bytes, threads: int) -> ParsedBpeModel:
+    """As :func:`parse_bpe_model`, from the serialization's UTF-8 bytes as a file holds them (``tokenizer.json``,
+    white space and all), never decoded to a ``str`` first."""
     if not fast_path_on(BPE_MODEL_JSON):
-        return bpe_model_from_spec(json.loads(serialized))
+        return bpe_model_from_spec(json.loads(data))
     try:
         library = _bound(start_bpe_model_json_compile().result())
     except (OSError, subprocess.CalledProcessError):
         library = None
-    parsed = _read(library, serialized.encode("utf-8", "surrogatepass"), threads) if library is not None else None
-    return parsed if parsed is not None else bpe_model_from_spec(json.loads(serialized))
+    parsed = _read(library, data, threads) if library is not None else None
+    return parsed if parsed is not None else bpe_model_from_spec(json.loads(data))
 
 
 def bpe_model_from_spec(spec: dict) -> ParsedBpeModel:
