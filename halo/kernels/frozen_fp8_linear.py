@@ -29,6 +29,9 @@ _ROUND_TO_INTEGER = tl.constexpr(12582912.0)
 # The fused LoRA block's kernel switch: ``0`` runs these quantizations as torch ops on CUDA too.
 _KERNELS_ENABLED = env_flag("HALO_FUSED_LORA_BLOCK_KERNELS", True)
 _INTERPRETED = os.environ.get("TRITON_INTERPRET") == "1"
+# Round to the E4M3 grid in fp32 before the cast only under the interpreter, whose cast drops the carry across a power
+# of two; the GPU's cast (cvt.rn.satfinite) gives the same code for every fp32 within 448, -0 included (on an H200).
+_EXACT_GRID = tl.constexpr(_INTERPRETED)
 # On a run of at most this many tokens per forward a weight keeps the transposed codes of its first input gradient:
 # the transposes cost the same at every token count (the whole frozen base, 25 GB of codes on Glimmer, each step), so
 # they weigh most where the step is short and the activations leave memory free; 0 transposes at every backward.
@@ -113,7 +116,8 @@ class FrozenFP8Weight:
 @triton.jit
 def on_e4m3_grid(v):
     """``v`` (fp32, within 448) rounded to the nearest even E4M3 value in exact fp32 steps, so the cast that follows
-    is exact: Triton's interpreter casts with the carry of a rounding across a power of two dropped (125 to 64)."""
+    is exact: Triton's interpreter casts with the carry of a rounding across a power of two dropped (125 to 64).
+    Applied under the interpreter only (``_EXACT_GRID``)."""
     bits = v.to(tl.int32, bitcast=True)
     exponent = tl.maximum(((bits >> 23) & 0xFF) - 127, -6)  # subnormals: 2^-6's spacing
     up = ((130 - exponent) << 23).to(tl.float32, bitcast=True)  # 2^(3 - exponent): three mantissa bits
@@ -132,7 +136,8 @@ def quantize_row_groups(vals):
     safe = tl.maximum(amax, _MIN_AMAX)
     decode = tl.where(amax == 0.0, 1.0, tl.math.div_rn(safe, _FP8_MAX))
     encode = tl.where(amax == 0.0, 0.0, tl.math.div_rn(tl.zeros_like(safe) + _FP8_MAX, safe))
-    codes = tl.clamp(on_e4m3_grid(vals * encode[:, None]), -_FP8_MAX, _FP8_MAX).to(tl.float8e4nv)
+    scaled = vals * encode[:, None]
+    codes = tl.clamp(on_e4m3_grid(scaled) if _EXACT_GRID else scaled, -_FP8_MAX, _FP8_MAX).to(tl.float8e4nv)
     return codes, decode
 
 
@@ -172,7 +177,8 @@ def _quantize_weight_kernel(
         rows = nb * 128 + chunk * ROW_CHUNK + tl.arange(0, ROW_CHUNK)
         mask = (rows[:, None] < n_rows) & (cols[None, :] < k)
         tile = tl.load(w_ptr + rows[:, None] * stride_n + cols[None, :] * stride_k, mask=mask, other=0.0)
-        codes = tl.clamp(on_e4m3_grid(tile.to(tl.float32) * encode), -_FP8_MAX, _FP8_MAX).to(tl.float8e4nv)
+        scaled = tile.to(tl.float32) * encode
+        codes = tl.clamp(on_e4m3_grid(scaled) if _EXACT_GRID else scaled, -_FP8_MAX, _FP8_MAX).to(tl.float8e4nv)
         tl.store(q_ptr + rows[:, None] * k + cols[None, :], codes, mask=mask)
 
 
@@ -233,7 +239,9 @@ def empty_fp8_rows(n_rows: int, width: int, device: torch.device) -> tuple[torch
     return codes, scale_t
 
 
-@triton.jit(do_not_specialize=["n_rows", "m_pad", "stride_x"])
+# The row strides of the per-step kernels stay specialized: their divisibility by 16 lets Triton prove that each row
+# starts on 16 bytes and move 8 bf16 values at once; unspecialized, every value moved alone.
+@triton.jit(do_not_specialize=["n_rows", "m_pad"])
 def _quantize_rows_kernel(
     x_ptr, q_ptr, scale_t_ptr, n_rows, m_pad, width, stride_x, k_blocks,
     BLOCK_K: tl.constexpr, ROWS: tl.constexpr,
@@ -304,7 +312,7 @@ def _quantize_concat_part(src_ptr, stride, col0, q_ptr, scale_t_ptr, row0, block
         tl.store(scale_t_ptr + block * m_pad + row + tl.arange(0, 1), decode, mask=row < n_rows)
 
 
-@triton.jit(do_not_specialize=["n_rows", "m_pad", "s0", "s1", "s2", "s3"])
+@triton.jit(do_not_specialize=["n_rows", "m_pad"])
 def _quantize_concat_kernel(
     p0, p1, p2, p3, q_ptr, scale_t_ptr, n_rows, m_pad, w0, w1, w2, width, s0, s1, s2, s3,
     HAS_0: tl.constexpr, HAS_1: tl.constexpr, HAS_2: tl.constexpr, HAS_3: tl.constexpr, ROWS: tl.constexpr,
@@ -614,7 +622,7 @@ def packed_emulated_fp8_linears(x: torch.Tensor, packed: torch.Tensor, widths: t
 # --- SwiGLU with the down projection's 1x128 groups ----------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["n_rows", "m_pad", "stride_g", "stride_u"])
+@triton.jit(do_not_specialize=["n_rows", "m_pad"])
 def _swiglu_fp8_fwd_kernel(
     gate_ptr, up_ptr, out_ptr, q_ptr, scale_t_ptr, n_rows, m_pad, width, stride_g, stride_u, k_blocks,
     BLOCK_K: tl.constexpr, ROWS: tl.constexpr,
@@ -636,7 +644,7 @@ def _swiglu_fp8_fwd_kernel(
         tl.store(scale_t_ptr + groups * m_pad + row, decode, mask=(groups < k_blocks) & (row < n_rows))
 
 
-@triton.jit(do_not_specialize=["n_rows", "stride_g", "stride_u", "stride_dout"])
+@triton.jit(do_not_specialize=["n_rows"])
 def _swiglu_bwd_kernel(
     gate_ptr, up_ptr, dout_ptr, dgate_ptr, dup_ptr, n_rows, width, stride_g, stride_u, stride_dout,
     BLOCK_K: tl.constexpr, ROWS: tl.constexpr,
