@@ -45,7 +45,7 @@ from halo.model_loading.bpe_unicode_tables import load_nfc_check_table, load_uni
 from halo.model_loading.gc_pause import cyclic_gc_paused
 from halo.model_loading.gemma_spm_bpe import GemmaSpmEncoder, build_gemma_spm_encoder, gemma_spm_unsupported_reason
 from halo.model_loading.lazy_tokenizer import is_unmaterialized_lazy_tokenizer
-from halo.model_loading.native_build import start_c_library_compile
+from halo.model_loading.native_build import column_rows, row_texts, start_c_library_compile
 from halo.model_loading.persistent_threads import run_on_persistent_thread
 from halo.model_loading.tokenizer_backend import (
     encode_text_batches,
@@ -431,25 +431,12 @@ class ByteLevelBpeEncoder:
         since the encoder was built, and UnicodeDecodeError where a row is not UTF-8."""
         if _added_tokens(self._tokenizer) != self._added_tokens:
             raise RuntimeError("the tokenizer's added tokens changed after its C encoder was built; build it again")
-        chunks = (
-            (pa.chunked_array([column]) if isinstance(column, pa.Array) else column).cast(pa.large_string()).chunks
-        )
-        array = chunks[0] if len(chunks) == 1 else pa.concat_arrays([pa.array([], pa.large_string()), *chunks])
-        offsets = np.frombuffer(array.buffers()[1] or np.zeros(1, np.int64), np.int64)[array.offset :][
-            : len(array) + 1
-        ]
-        data = np.frombuffer(array.buffers()[2] or b"\0", np.uint8)
-        keep = offsets[1:] > offsets[:-1]
-        if array.null_count:
-            keep &= array.is_valid().to_numpy(zero_copy_only=False)
-        starts, ends = offsets[:-1][keep], offsets[1:][keep]
-        if not len(starts):
+        # byte_level_bpe.h's bpe_str_t per row, into the chunks held until the encode returns.
+        rows, _chunks = column_rows(column)
+        if not len(rows):
             return []
-        # byte_level_bpe.h's bpe_str_t per row: its first byte's address and its length.
-        rows = np.empty((len(starts), 2), np.int64)
-        rows[:, 0], rows[:, 1] = data.ctypes.data + starts, ends - starts
         bounds, outputs, buffers = self._encode_rows(rows, eos, cap, threads, text_is_nfc=False)
-        return self._assemble(data, starts, ends, eos, cap, threads, bounds, outputs, buffers)
+        return self._assemble(rows, eos, cap, threads, bounds, outputs, buffers)
 
     def _encode_rows(
         self, rows: np.ndarray, eos: list[int], cap: int | None, threads: int, text_is_nfc: bool
@@ -503,9 +490,7 @@ class ByteLevelBpeEncoder:
 
     def _assemble(
         self,
-        data: np.ndarray,
-        starts: np.ndarray,
-        ends: np.ndarray,
+        rows: np.ndarray,
         eos: list[int],
         cap: int | None,
         threads: int,
@@ -522,9 +507,7 @@ class ByteLevelBpeEncoder:
         )
         spliced = {}
         if len(fallback_rows):
-            texts = [
-                data[a:b].tobytes().decode() for a, b in zip(starts[fallback_rows], ends[fallback_rows], strict=True)
-            ]
+            texts = row_texts(rows[fallback_rows])
             encoded, longest_left = self._encode_fallbacks(texts, reasons, eos, cap, threads)
             longest = max(longest, longest_left)
             spliced = dict(zip(fallback_rows.tolist(), encoded, strict=True))

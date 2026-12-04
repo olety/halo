@@ -1,5 +1,6 @@
 """The native C libraries Halo's encoders build on the host at run time: each library compiled once per process on a
-thread of its own, and rows split into contiguous ranges of about equal bytes for the encoders' threads."""
+thread of its own, a string column's rows read in place for them, and rows split into contiguous ranges of about equal
+bytes for the encoders' threads."""
 
 import concurrent.futures
 import ctypes
@@ -12,6 +13,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 
 # One compile per (library name, sources, flags, units) in this process, started by start_c_library_compile.
 _compiles: dict[
@@ -121,3 +123,28 @@ def row_ranges(sizes: np.ndarray, threads: int, per_thread: int = 4, max_bytes: 
     parts = max(1, min(max(1, threads), len(sizes)) * per_thread, -(-total // max_bytes))
     cuts = np.searchsorted(np.cumsum(sizes), np.arange(1, parts) * (total / parts), side="right")
     return sorted({0, *cuts.tolist(), len(sizes)})
+
+
+def column_rows(column: pa.Array | pa.ChunkedArray) -> tuple[np.ndarray, list[pa.Array]]:
+    """The non-null, non-empty strings of ``column`` as the encoders' row records, int64 pairs of a string's first
+    byte's address and its byte count, read in place from each chunk's buffers (a multi-chunk column is never joined
+    into one copy); and the chunks those addresses point into, which must stay alive while the rows are read."""
+    chunks = (pa.chunked_array([column]) if isinstance(column, pa.Array) else column).cast(pa.large_string()).chunks
+    parts = []
+    for chunk in chunks:
+        _, offsets_buffer, data = chunk.buffers()
+        if not len(chunk) or data is None:
+            continue
+        offsets = np.frombuffer(offsets_buffer, np.int64)[chunk.offset : chunk.offset + len(chunk) + 1]
+        keep = offsets[1:] > offsets[:-1]
+        if chunk.null_count:
+            keep &= chunk.is_valid().to_numpy(zero_copy_only=False)
+        part = np.empty((int(keep.sum()), 2), np.int64)
+        part[:, 0], part[:, 1] = data.address + offsets[:-1][keep], (offsets[1:] - offsets[:-1])[keep]
+        parts.append(part)
+    return (np.concatenate(parts) if parts else np.empty((0, 2), np.int64)), chunks
+
+
+def row_texts(rows: np.ndarray) -> list[str]:
+    """The UTF-8 strings :func:`column_rows` records point at; raises UnicodeDecodeError where one is not UTF-8."""
+    return [ctypes.string_at(address, size).decode() for address, size in rows.tolist()]

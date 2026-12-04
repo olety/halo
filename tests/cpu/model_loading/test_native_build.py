@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""The shared build of native C libraries: one compile per library and process, its errors through the future, and
-rows split into ranges of about equal bytes."""
+"""The shared build of native C libraries: one compile per library and process, its errors through the future, a
+string column's rows read in place from its chunks, and rows split into ranges of about equal bytes."""
 
 import concurrent.futures
 import ctypes
 import subprocess
 
 import numpy as np
+import pyarrow as pa
 import pytest
 
 from halo.model_loading import native_build
-from halo.model_loading.native_build import row_ranges, start_c_library_compile
+from halo.model_loading.native_build import column_rows, row_ranges, row_texts, start_c_library_compile
 
 _SOURCE = "#include <stdint.h>\nint64_t twice(int64_t x) { return 2 * x; }\n"
 
@@ -108,6 +109,26 @@ def test_row_ranges_never_split_a_row_and_hold_no_empty_range():
     sizes = np.array([10, 10, 5000, 10, 10])
     assert row_ranges(sizes, threads=1, per_thread=1, max_bytes=1000) == [0, 2, 5]
     assert row_ranges(np.zeros(0, np.int64), threads=4) == [0]
+
+
+@pytest.mark.parametrize("kind", [pa.string(), pa.large_string()])
+def test_a_columns_rows_point_into_its_own_chunks_not_a_joined_copy(kind):
+    values = [None if n % 7 == 0 else "" if n % 5 == 0 else f"text {n} é 中" * (n % 4) for n in range(300)]
+    whole = pa.array(values, kind)
+    column = pa.chunked_array([whole.slice(0, 120), whole.slice(120, 0), whole.slice(120, 1), whole.slice(121)], kind)
+    rows, _chunks = column_rows(column)
+    kept = [value for value in values if value]
+    assert rows.dtype == np.int64 and rows.shape == (len(kept), 2)
+    assert row_texts(rows) == kept
+    start, size = whole.buffers()[2].address, whole.buffers()[2].size
+    assert ((rows[:, 0] >= start) & (rows[:, 0] + rows[:, 1] <= start + size)).all(), (
+        "every row reads the input's bytes"
+    )
+    assert column_rows(pa.array([None, ""], kind))[0].shape == (0, 2)
+    offsets = np.array([0, 2, 3], np.int32 if kind == pa.string() else np.int64)
+    invalid = pa.Array.from_buffers(kind, 2, [None, pa.py_buffer(offsets), pa.py_buffer(b"ok\xff")])
+    with pytest.raises(UnicodeDecodeError):
+        row_texts(column_rows(invalid)[0])
 
 
 if __name__ == "__main__":

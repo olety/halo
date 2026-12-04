@@ -25,7 +25,7 @@ from halo.model_loading.bpe_model_json import (
     parse_bpe_model,
     start_bpe_model_json_compile,
 )
-from halo.model_loading.native_build import row_ranges, start_c_library_compile
+from halo.model_loading.native_build import column_rows, row_ranges, row_texts, start_c_library_compile
 from halo.model_loading.tokenizer_backend import encode_text_batches
 
 _SOURCE = Path(__file__).with_suffix(".c")
@@ -303,23 +303,10 @@ class GemmaSpmEncoder:
         the encoder was built, and UnicodeDecodeError where a row is not UTF-8."""
         if _added_tokens(self._tokenizer) != self._added_tokens:
             raise RuntimeError("the tokenizer's added tokens changed after its C encoder was built; build it again")
-        chunks = (
-            (pa.chunked_array([column]) if isinstance(column, pa.Array) else column).cast(pa.large_string()).chunks
-        )
-        array = chunks[0] if len(chunks) == 1 else pa.concat_arrays([pa.array([], pa.large_string()), *chunks])
-        offsets = np.frombuffer(array.buffers()[1] or np.zeros(1, np.int64), np.int64)[array.offset :][
-            : len(array) + 1
-        ]
-        data = np.frombuffer(array.buffers()[2] or b"\0", np.uint8)
-        keep = offsets[1:] > offsets[:-1]
-        if array.null_count:
-            keep &= array.is_valid().to_numpy(zero_copy_only=False)
-        starts, ends = offsets[:-1][keep], offsets[1:][keep]
-        if not len(starts):
+        # gemma_spm_bpe.h's gemma_str_t per row, into the chunks held until the encode returns.
+        rows, _chunks = column_rows(column)
+        if not len(rows):
             return []
-        # gemma_spm_bpe.h's gemma_str_t per row: its first byte's address and its length.
-        rows = np.empty((len(starts), 2), np.int64)
-        rows[:, 0], rows[:, 1] = data.ctypes.data + starts, ends - starts
         bounds = row_ranges(rows[:, 1], threads)
         outputs, buffers = (_RangeOutput * (len(bounds) - 1))(), []
         for index, (first, last) in enumerate(itertools.pairwise(bounds)):
@@ -357,13 +344,11 @@ class GemmaSpmEncoder:
             raise MemoryError("the C encoder could not allocate its workers")
         if status < 0 or any(output.status < 0 for output in outputs):
             raise RuntimeError(f"the C encoder refused a row range (status {status})")
-        return self._pieces(data, starts, ends, eos, cap, threads, outputs, buffers)
+        return self._pieces(rows, eos, cap, threads, outputs, buffers)
 
     def _pieces(
         self,
-        data: np.ndarray,
-        starts: np.ndarray,
-        ends: np.ndarray,
+        rows: np.ndarray,
         eos: list[int],
         cap: int | None,
         threads: int,
@@ -378,9 +363,7 @@ class GemmaSpmEncoder:
         )
         spliced = {}
         if len(fallback_rows):
-            texts = [
-                data[a:b].tobytes().decode() for a, b in zip(starts[fallback_rows], ends[fallback_rows], strict=True)
-            ]
+            texts = row_texts(rows[fallback_rows])
             step = -(-len(texts) // threads)
             batches = [texts[index : index + step] for index in range(0, len(texts), step)]
             encoded = [ids for batch in encode_text_batches(self._tokenizer, batches, threads) for ids in batch]
