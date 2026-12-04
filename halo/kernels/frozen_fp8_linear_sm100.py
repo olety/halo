@@ -85,18 +85,26 @@ def _decode_scales(exponents: torch.Tensor) -> torch.Tensor:
 # --- activations and input gradients: 1x32 row groups --------------------------------------------------------------
 
 
-@triton.jit(do_not_specialize=["n_rows", "stride_x"])
+# The row stride stays specialized: Triton then knows each row start is 16-byte aligned and loads 128 bits per thread.
+# Unspecialized, it loaded bf16 one element at a time and the pass ran at ~3.1 of 8 TB/s on a B200 (5.9 with it).
+@triton.jit(do_not_specialize=["n_rows"])
 def _quantize_rows_mx_kernel(
-    x_ptr, q_ptr, scale_ptr, n_rows, width, stride_x, group_tiles, ROWS: tl.constexpr, BLOCK_K: tl.constexpr
+    x_ptr, q_ptr, scale_ptr, n_rows, width, stride_x, group_tiles, ROWS: tl.constexpr, BLOCK_K: tl.constexpr,
+    EXACT_GRID: tl.constexpr,
 ):  # fmt: skip
-    """``ROWS`` rows x ``BLOCK_K`` columns per program: codes row-major, each group's E8M0 code at its swizzled byte."""
+    """``ROWS`` rows x ``BLOCK_K`` columns per program: codes row-major, each group's E8M0 code at its swizzled byte.
+    On a GPU the fp32 -> E4M3 conversion is one hardware instruction (round to nearest even, keeps -0); under Triton's
+    interpreter, whose cast drops the carry of a rounding across a power of two, ``EXACT_GRID`` rounds exactly first."""
     rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     cols = tl.program_id(1).to(tl.int64) * BLOCK_K + tl.arange(0, BLOCK_K)
     mask = (rows[:, None] < n_rows) & (cols[None, :] < width)
     x = tl.load(x_ptr + rows[:, None] * stride_x + cols[None, :], mask=mask, other=0.0).to(tl.float32)
     groups = tl.reshape(x, (ROWS, BLOCK_K // 32, 32))
     scale, inverse = ue8m0_scale(tl.max(tl.abs(groups), axis=2), 0.0, _FP8_MAX)
-    codes = tl.clamp(on_e4m3_grid(groups * inverse[:, :, None]), -_FP8_MAX, _FP8_MAX).to(tl.float8e4nv)
+    v = groups * inverse[:, :, None]
+    if EXACT_GRID:
+        v = on_e4m3_grid(v)
+    codes = tl.clamp(v, -_FP8_MAX, _FP8_MAX).to(tl.float8e4nv)
     tl.store(q_ptr + rows[:, None] * width + cols[None, :], tl.reshape(codes, (ROWS, BLOCK_K)), mask=mask)
     group = tl.program_id(1).to(tl.int64) * (BLOCK_K // 32) + tl.arange(0, BLOCK_K // 32)
     exponent = ((scale.to(tl.int32, bitcast=True) >> 23) & 0xFF).to(tl.uint8)
@@ -136,7 +144,7 @@ def quantize_activation_mx(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     scales = _empty_scales(m, k // GROUP, rows.device)
     _quantize_rows_mx_kernel[(triton.cdiv(m, row_tile), triton.cdiv(k, block_k))](
         rows, codes, scales, m, k, rows.stride(0), triton.cdiv(k // GROUP, SWIZZLE_GROUPS), ROWS=row_tile,
-        BLOCK_K=block_k, num_warps=4,
+        BLOCK_K=block_k, EXACT_GRID=_INTERPRETED, num_warps=4,
     )  # fmt: skip
     return codes, _as_e8m0(scales)
 
