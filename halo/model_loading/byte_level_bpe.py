@@ -712,9 +712,13 @@ class _Prebuild:
                 self.signed.set()
 
 
-def join_byte_level_bpe_prebuilds() -> list[_Prebuild]:
+def join_byte_level_bpe_prebuilds(signing: bool = True) -> list[_Prebuild]:
     """Waits for every build :func:`prebuild_byte_level_bpe_encoder` started, its signing included, and hands them over,
-    so none runs on."""
+    so none runs on. With ``signing`` False it waits for the builds alone, as :func:`_take_built_prebuilds`: a build
+    still signing signs on, on its helper thread, for whoever reads that signature (:func:`backend_content_signature`
+    waits for it), and the next join waits for it."""
+    if not signing:
+        return _take_built_prebuilds()
     joined = []
     while _prebuilds:
         joined.append(_prebuilds.pop())

@@ -431,34 +431,50 @@ def tokenize_dataset(
         logger.info(f"Tokenizing {split_name} per row: {per_row_reason}.")
         encoder = None
     batched = text and per_row_reason is None
-    # Before any map forks: a prebuild or key still running would be copied into the workers half done.
-    join_byte_level_bpe_prebuilds()
-    if early_key is not None:
-        early_key.join()
-    one_call_reason = _one_call_reason(dataset, config, tokenizer) if encoder else "no C encoder"
-    if encoder and one_call_reason:
-        logger.warning(f"Tokenizing {split_name} through the batch map, not in one call: {one_call_reason}.")
-    # A text batch emits no row it rejects; its fixed column types keep a worker whose rows all drop typed. Its stock
-    # fast tokenizer encodes slower unpickled in a worker than as built, so forked workers take the one built here.
-    text_map = (
-        {"batched": True, "features": build_text_row_features(TEXT_ROW_VALUE_TYPES), "lend_to_forked_workers": True}
-        if batched
-        else {}
-    )
-    num_proc = resolve_map_num_proc(config.num_proc)
-    # Every rank takes the path the others take, so their coordinated operations stay in step.
-    if batched and rank_consensus(one_call_reason is None).all_ok:
-        tokenized = _bake_in_one_call(dataset, tokenizer, encoder, config, split_name, early_key, keep_rows_in_memory)
-    else:
-        tokenized = coordinated_map(
-            file_backed(dataset, num_proc),
-            _row_processor(config, tokenizer, eos_token_ids, batched, encoder),
-            desc=f"tokenizing {split_name}",
-            num_proc=num_proc,
-            # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
-            remove_columns=list(dataset.column_names),
-            **text_map,
+    # Before any map forks: a prebuild or key still running would be copied into the workers half done. Where no
+    # transform takes a key, a build's signature names nothing the one-call bake writes, so its signing is not waited
+    # for here: it ends on its helper thread while the bake encodes, and is joined once the bake has ended, before the
+    # batch map forks, and on any exception.
+    keyed = transform_takes_key()
+    join_byte_level_bpe_prebuilds(signing=keyed)
+    try:
+        if early_key is not None:
+            early_key.join()
+        one_call_reason = _one_call_reason(dataset, config, tokenizer) if encoder else "no C encoder"
+        if encoder and one_call_reason:
+            logger.warning(f"Tokenizing {split_name} through the batch map, not in one call: {one_call_reason}.")
+        # A text batch emits no row it rejects; its fixed column types keep a worker whose rows all drop typed. Its stock
+        # fast tokenizer encodes slower unpickled in a worker than as built, so forked workers take the one built here.
+        text_map = (
+            {
+                "batched": True,
+                "features": build_text_row_features(TEXT_ROW_VALUE_TYPES),
+                "lend_to_forked_workers": True,
+            }
+            if batched
+            else {}
         )
+        num_proc = resolve_map_num_proc(config.num_proc)
+        # Every rank takes the path the others take, so their coordinated operations stay in step.
+        if batched and rank_consensus(one_call_reason is None).all_ok:
+            tokenized = _bake_in_one_call(
+                dataset, tokenizer, encoder, config, split_name, early_key, keep_rows_in_memory
+            )
+        else:
+            if not keyed:
+                join_byte_level_bpe_prebuilds()
+            tokenized = coordinated_map(
+                file_backed(dataset, num_proc),
+                _row_processor(config, tokenizer, eos_token_ids, batched, encoder),
+                desc=f"tokenizing {split_name}",
+                num_proc=num_proc,
+                # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+                remove_columns=list(dataset.column_names),
+                **text_map,
+            )
+    finally:
+        if not keyed:  # no signing outlives the call, a failed one included
+            join_byte_level_bpe_prebuilds()
     rejection = {
         "stage": "tokenization",
         "cause": (

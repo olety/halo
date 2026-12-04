@@ -1,10 +1,12 @@
 """The data preparation's fast-path switches (``fast_path_on``): each reads on unless its variable is false, and off,
 its method gives way to the path it replaced; a bake with every switch off gives the rows a bake with all on gives."""
 
+import concurrent.futures
 import gc
 import logging
 import os
 import subprocess
+import threading
 
 import numpy as np
 import pyarrow as pa
@@ -476,6 +478,92 @@ def test_a_switch_turned_off_around_a_multi_process_map_reads_on_once_the_enviro
         Dataset.from_dict({"n": list(range(8))}).map(_same_row, num_proc=2)
     _restore_environ(before)
     assert env.TEXT_BAKE_ONE_CALL not in os.environ and fast_path_on(env.TEXT_BAKE_ONE_CALL)
+
+
+def _signing_held_until(monkeypatch, release: threading.Event) -> None:
+    """Every content signature the signing process is asked for answers once ``release`` is set (or after 30 s)."""
+
+    def held(serialized: str) -> concurrent.futures.Future:
+        future: concurrent.futures.Future = concurrent.futures.Future()
+        threading.Thread(target=lambda: (release.wait(30), future.set_result(None)), daemon=True).start()
+        return future
+
+    monkeypatch.setattr(byte_level_bpe, "request_content_signature", held)
+
+
+def _bake_in_scratch_with_a_signing_prebuild(path: str, scratch, monkeypatch) -> tuple[list[list[int]], list[bool]]:
+    """The rows of a scratch-scope bake whose encoder was prebuilt, and for each bake call whether it began while the
+    prebuild's signing ran."""
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    release = threading.Event()
+    _signing_held_until(monkeypatch, release)
+    timer = threading.Timer(10.0, release.set)
+    timer.start()
+    began_while_signing = []
+    bake = tokenization.bake_text_rows
+
+    def recorded(*args, **kwargs):
+        began_while_signing.append(not release.is_set())
+        release.set()
+        return bake(*args, **kwargs)
+
+    monkeypatch.setattr(tokenization, "bake_text_rows", recorded)
+    try:
+        byte_level_bpe.prebuild_byte_level_bpe_encoder(tokenizer)
+        rows = _bake_in_scratch(path, tokenizer, scratch)
+        assert not byte_level_bpe._prebuilds and not byte_level_bpe._signing_prebuilds
+    finally:
+        timer.cancel()
+        release.set()
+        byte_level_bpe.join_byte_level_bpe_prebuilds()
+    return rows, began_while_signing
+
+
+def test_unkeyed_scratch_transforms_bake_while_the_prebuild_signs_and_join_it_after(tmp_path, monkeypatch):
+    path = _source(tmp_path)
+    unkeyed, began_while_signing = _bake_in_scratch_with_a_signing_prebuild(path, tmp_path / "on", monkeypatch)
+    assert began_while_signing == [True]  # one bake, begun while the signing was held
+    _off(monkeypatch, env.UNKEYED_SCRATCH_TRANSFORMS)
+    keyed, began_while_signing = _bake_in_scratch_with_a_signing_prebuild(path, tmp_path / "off", monkeypatch)
+    assert began_while_signing == [False]  # one bake, begun once the signing had ended
+    assert keyed == unkeyed and len(unkeyed) > 0
+
+
+def test_a_failed_unkeyed_bake_still_joins_the_prebuild_signing(tmp_path, monkeypatch):
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    release = threading.Event()
+    _signing_held_until(monkeypatch, release)
+    threading.Timer(1.0, release.set).start()
+
+    def failed(*args, **kwargs):
+        raise RuntimeError("the bake failed")
+
+    monkeypatch.setattr(tokenization, "_bake_in_one_call", failed)
+    try:
+        byte_level_bpe.prebuild_byte_level_bpe_encoder(tokenizer)
+        with pytest.raises(RuntimeError, match="the bake failed"):
+            _bake_in_scratch(_source(tmp_path), tokenizer, tmp_path / "scratch")
+        assert not byte_level_bpe._prebuilds and not byte_level_bpe._signing_prebuilds
+    finally:
+        release.set()
+        byte_level_bpe.join_byte_level_bpe_prebuilds()
+
+
+def test_a_join_without_signing_hands_over_the_builds_and_leaves_their_signing_to_the_next_join(monkeypatch):
+    release = threading.Event()
+    _signing_held_until(monkeypatch, release)
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    try:
+        byte_level_bpe.prebuild_byte_level_bpe_encoder(tokenizer)
+        joined = byte_level_bpe.join_byte_level_bpe_prebuilds(signing=False)
+        assert len(joined) == 1 and joined[0].ready.is_set() and joined[0].built is not None
+        assert byte_level_bpe._signing_prebuilds == joined and not joined[0].signed.is_set()
+        release.set()
+        byte_level_bpe.join_byte_level_bpe_prebuilds()
+        assert not byte_level_bpe._signing_prebuilds and joined[0].signed.is_set()
+    finally:
+        release.set()
+        byte_level_bpe.join_byte_level_bpe_prebuilds()
 
 
 if __name__ == "__main__":
