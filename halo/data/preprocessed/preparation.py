@@ -9,7 +9,8 @@ from typing import Any
 from datasets import Dataset, DatasetDict
 
 from halo.data.chat_render import resolve_final_turn_closers
-from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
+from halo.data.pipeline.bake_pack_pool import pack_split
+from halo.data.pipeline.coordinated_map import resolve_map_num_proc
 from halo.data.pipeline.linked_save import save_dataset_dict
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
@@ -137,7 +138,7 @@ def _tokenize_splits(
             continue
         rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
         if config.pack_sequences:
-            rows = coordinated_pack(
+            rows = pack_split(
                 rows,
                 seq_length=config.max_length,
                 strategy=config.packing_strategy,

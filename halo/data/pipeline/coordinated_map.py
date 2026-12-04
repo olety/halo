@@ -618,6 +618,23 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
     return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
 
 
+def pack_documents(dataset: Dataset) -> Dataset:
+    """The rows TRL's packer reads: ``dataset`` without its ``attention_mask``, which the packing collator rebuilds."""
+    return dataset.remove_columns("attention_mask") if "attention_mask" in dataset.column_names else dataset
+
+
+def restore_documents_format(packed: Dataset, documents: Dataset) -> Dataset:
+    """TRL's own restore: ``packed`` in the documents' format, their format columns joined by the ones the packer added."""
+    source_format = documents.format
+    added = [name for name in packed.column_names if name not in documents.column_names]
+    return packed.with_format(
+        source_format["type"],
+        columns=source_format["columns"] + added,
+        output_all_columns=source_format["output_all_columns"],
+        **source_format["format_kwargs"],
+    )
+
+
 def coordinated_pack(
     dataset: Dataset,
     seq_length: int,
@@ -631,7 +648,7 @@ def coordinated_pack(
     if strategy not in _TRL_PACKERS:
         raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
     operation_name = f"packing the {split} split"
-    documents = dataset.remove_columns("attention_mask") if "attention_mask" in dataset.column_names else dataset
+    documents = pack_documents(dataset)
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
@@ -654,12 +671,4 @@ def coordinated_pack(
     packed = coordinated_dataset_operation(
         pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
     )
-    # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
-    source_format = documents.format
-    added = [name for name in packed.column_names if name not in documents.column_names]
-    return packed.with_format(
-        source_format["type"],
-        columns=source_format["columns"] + added,
-        output_all_columns=source_format["output_all_columns"],
-        **source_format["format_kwargs"],
-    )
+    return restore_documents_format(packed, documents)

@@ -1,0 +1,196 @@
+"""TRL's pack for prepare_dataset.py's bake on worker processes started at the top of the bake (``HALO_PACK_POOL``): one
+fork, while the process holds no thread but the main one, starts a pack server that forks the workers while the bake
+loads the tokenizer and encodes. Each worker packs contiguous groups of 1,000-row batches with coordinated_pack's own
+batch function and writes each group to one Arrow stream file with pyarrow's writer; the split maps the files in order.
+Without the pool, or on any error in it, the split packs with coordinated_pack."""
+
+import contextlib
+import json
+import logging
+import multiprocessing
+import os
+import pickle
+import threading
+import traceback
+from collections.abc import Iterator
+
+import pyarrow as pa
+from datasets import Dataset, DatasetInfo, Features, concatenate_datasets
+from datasets.utils.py_utils import asdict
+
+from halo.data.pipeline.coordinated_map import (
+    _PACK_BATCH_ROWS,
+    _TRL_PACKERS,
+    _pack_batches,
+    coordinated_pack,
+    ensure_cache_dir,
+    pack_documents,
+    restore_documents_format,
+)
+from halo.data.pipeline.map_cache_key import packed_cache_file_name, stamp_cache_key
+from halo.env import PACK_POOL, fast_path_on
+from halo.runtime.ranks import get_global_rank
+
+logger = logging.getLogger(__name__)
+
+# Groups of contiguous batches a worker count is cut into: enough for an even finish, few enough files.
+_GROUPS_PER_WORKER = 4
+# A pickled split this large holds its rows, not its cache files' paths: it packs with coordinated_pack.
+_LARGEST_REQUEST_BYTES = 64 << 20
+
+
+class _BakePackPool:
+    """A pack server forked now, holding ``workers`` forked workers; one request at a time."""
+
+    def __init__(self, workers: int):
+        context = multiprocessing.get_context("fork")
+        self.workers = workers
+        self._connection, server_end = context.Pipe()
+        self._server = context.Process(target=_serve, args=(server_end, workers), name="bake-pack-server", daemon=True)
+        self._server.start()
+        server_end.close()
+
+    def pack(self, documents: Dataset, seq_length: int, strategy: str, stem: str) -> list[tuple[str, int]]:
+        """Each group file written for ``documents``, in row order, with its packed row count."""
+        payload = pickle.dumps(documents, protocol=pickle.HIGHEST_PROTOCOL)
+        if len(payload) > _LARGEST_REQUEST_BYTES:
+            raise ValueError(f"the split pickles to {len(payload):,} bytes: its rows are held in memory")
+        starts = list(range(0, len(documents), _PACK_BATCH_ROWS))
+        groups = min(len(starts), self.workers * _GROUPS_PER_WORKER)
+        bounds = [len(starts) * index // groups for index in range(groups + 1)]
+        folder = ensure_cache_dir()
+        tasks = [
+            (
+                starts[bounds[index] : bounds[index + 1]],
+                os.path.join(folder, f"{stem}-{index:05d}-of-{groups:05d}.arrow"),
+            )
+            for index in range(groups)
+        ]
+        self._connection.send(("pack", payload, seq_length, strategy, tasks))
+        kind, answer = self._connection.recv()
+        if kind != "packed":
+            raise RuntimeError(f"the pack server failed:\n{answer}")
+        return answer
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError, ValueError):
+            self._connection.send(("stop",))
+        self._connection.close()
+        self._server.join(timeout=10)
+        if self._server.is_alive():
+            self._server.kill()
+            self._server.join()
+
+
+def _serve(connection, workers: int) -> None:
+    """The pack server: forks its workers at once, while it is single-threaded, then packs each request."""
+    try:
+        if threading.active_count() != 1:
+            raise RuntimeError(f"{threading.active_count()} threads in the pack server before it forks its workers")
+        pool = multiprocessing.get_context("fork").Pool(workers)
+    except BaseException:
+        connection.send(("failed", traceback.format_exc()))
+        connection.close()
+        return
+    try:
+        while True:
+            try:
+                message = connection.recv()
+            except EOFError:
+                return
+            if message[0] == "stop":
+                return
+            _, payload, seq_length, strategy, tasks = message
+            try:
+                work = [(payload, seq_length, strategy, starts, path) for starts, path in tasks]
+                connection.send(("packed", pool.map(_pack_group, work, chunksize=1)))
+            except BaseException:
+                connection.send(("failed", traceback.format_exc()))
+    finally:
+        pool.terminate()
+        pool.join()
+        connection.close()
+
+
+_worker_documents: tuple[bytes, Dataset] | None = None
+
+
+def _pack_group(task: tuple) -> tuple[str, int]:
+    """In a worker: the packed rows of one group of batches written to its file (a partial name, then renamed)."""
+    global _worker_documents
+    payload, seq_length, strategy, starts, path = task
+    if _worker_documents is None or _worker_documents[0] != payload:
+        _worker_documents = (payload, pickle.loads(payload).with_format("arrow"))
+    table = _pack_batches(pa.table({"batch_start": starts}), _worker_documents[1], seq_length, strategy)
+    # The schema metadata datasets' ArrowWriter writes, so the file reads back with the same features.
+    info = asdict(DatasetInfo(features=Features.from_arrow_schema(table.schema)))
+    table = table.replace_schema_metadata({"huggingface": json.dumps({"info": {"features": info["features"]}})})
+    partial = f"{path}.{os.getpid()}.partial"
+    with pa.OSFile(partial, "wb") as sink, pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    os.replace(partial, path)
+    return path, table.num_rows
+
+
+_pool: _BakePackPool | None = None
+
+
+@contextlib.contextmanager
+def bake_pack_pool(workers: int) -> Iterator[None]:
+    """The pack pool for the bake inside the block: started where ``workers`` > 1, ``HALO_PACK_POOL`` is on and the
+    process holds no thread but the main one (a fork beside another thread may copy a lock it holds); closed after."""
+    global _pool
+    alive = [thread.name for thread in threading.enumerate()]
+    if workers < 2 or not fast_path_on(PACK_POOL) or len(alive) != 1 or _pool is not None:
+        if workers > 1 and fast_path_on(PACK_POOL):
+            logger.info(f"The pack runs in datasets' map: threads {alive} are alive at the top of the bake.")
+        yield
+        return
+    try:
+        _pool = _BakePackPool(workers)
+    except OSError as error:
+        logger.warning(f"The pack runs in datasets' map: its pool did not start ({error}).")
+        yield
+        return
+    try:
+        yield
+    finally:
+        _close_pool()
+
+
+def _close_pool() -> None:
+    global _pool
+    pool, _pool = _pool, None
+    if pool is not None:
+        pool.close()
+
+
+def pack_split(dataset: Dataset, seq_length: int, strategy: str, split: str, num_proc: int) -> Dataset:
+    """``coordinated_pack(dataset, ...)``'s rows, in its order, packed on the bake's pool where one is up; anything
+    the pool cannot do, or an error in it, packs with coordinated_pack."""
+    pool = _pool
+    if pool is None or not len(dataset) or strategy not in _TRL_PACKERS:
+        return coordinated_pack(dataset, seq_length, strategy, split, num_proc)
+    documents = pack_documents(dataset)
+    cache_name = packed_cache_file_name(
+        documents, "wrapped_documents" if strategy == "wrapped" else strategy, seq_length, split
+    )
+    label = f"[packing the {split} split] Main (rank {get_global_rank()})"  # the operation the kit's clock reads
+    logger.info(f"{label}...")
+    written: list[tuple[str, int]] = []
+    try:
+        written = pool.pack(documents, seq_length, strategy, cache_name.removesuffix(".arrow") + "-pool")
+        parts = [Dataset.from_file(path) for path, _ in written]
+        if [len(part) for part in parts] != [rows for _, rows in written]:
+            raise RuntimeError("a group file holds another row count than its worker wrote")
+        packed = concatenate_datasets(parts) if len(parts) > 1 else parts[0]
+    except Exception as error:
+        _close_pool()
+        for path, _ in written:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+        logger.warning(f"The pack pool failed; the {split} split packs in datasets' map: {error}")
+        return coordinated_pack(dataset, seq_length, strategy, split, num_proc)
+    logger.info(f"{label} completed")
+    stamp_cache_key(packed, cache_name)
+    return restore_documents_format(packed, documents)
