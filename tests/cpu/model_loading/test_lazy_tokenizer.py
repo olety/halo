@@ -5,6 +5,7 @@ once, and a checkpoint it cannot prove loads stock."""
 
 import gc
 import json
+import os
 import pickle
 import shutil
 from pathlib import Path
@@ -81,12 +82,20 @@ _TOKENIZER_FILES = (
 
 @pytest.fixture(autouse=True)
 def _isolated(tmp_path, monkeypatch):
+    before = dict(os.environ)
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
     monkeypatch.setattr(env, "_switched_off", set())
     for switch in env.FAST_PATH_SWITCHES:
         monkeypatch.delenv(switch, raising=False)
     yield
     join_byte_level_bpe_prebuilds()
+    # A multi-process Dataset.map assigns os.environ the copy it took when it began, past monkeypatch's undo: a switch
+    # a bake here turned off would read off for every later test in the process.
+    for name in [name for name in os.environ if name not in before]:
+        del os.environ[name]
+    for name, value in before.items():
+        if os.environ.get(name) != value:
+            os.environ[name] = value
 
 
 @pytest.fixture
