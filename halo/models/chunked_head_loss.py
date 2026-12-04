@@ -19,6 +19,7 @@ from transformers.loss.loss_utils import ForCausalLMLoss
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform
 from halo.models.introspection.module_tree import hidden_state_backbone
+from halo.models.micro_batch_dropout import StockDropoutStream
 
 # The model types whose labelled forward, read in transformers 5.24.1, is the head and then ``loss_function(logits,
 # labels, ...)``, nothing more: no router aux loss, z-loss or other labelled term the chunks would leave out.
@@ -169,6 +170,18 @@ class _MicroBatchedLoss(torch.autograd.Function):
         return (None, None, *grads)
 
 
+def micro_batch_forward_tokens(batch_tokens: int | None, batch_rows: int, length: int | None) -> int | None:
+    """The most tokens one forward holds when a micro-batch of ``batch_rows`` rows of ``length`` tokens
+    (``batch_tokens`` in all, after any sequence split) runs under :data:`MICRO_BATCH_TOKENS_ENV`: ``batch_tokens``
+    when the rule keeps one forward. The checkpointing plan prices its step for this many tokens; a step that runs
+    one forward after all measures more and is priced from its own measurement."""
+    micro_batch_tokens = int(os.environ.get(MICRO_BATCH_TOKENS_ENV) or 0)
+    if batch_tokens is None or not length or micro_batch_tokens <= 0:
+        return batch_tokens
+    rows = max(1, micro_batch_tokens // length)
+    return batch_tokens if rows >= batch_rows else batch_tokens * rows // batch_rows
+
+
 def _micro_batch_rows(micro_batch_tokens: int, labels: torch.Tensor, kwargs: dict) -> int | None:
     """Rows per micro-batch when this labelled training forward runs as micro-batches, else None: the batch holds
     more rows than ``micro_batch_tokens`` tokens fill (the rule is on tokens per forward, never on a batch's shape),
@@ -227,12 +240,20 @@ def _backbone_hidden(model: nn.Module, forward: Callable, kwargs: dict):
 
 
 def _micro_batched_loss_forward(
-    model, forward, transform, rows_per_forward: int, labels: torch.Tensor, targets: torch.Tensor, kwargs: dict
+    model,
+    forward,
+    transform,
+    rows_per_forward: int,
+    labels: torch.Tensor,
+    targets: torch.Tensor,
+    kwargs: dict,
+    dropout: StockDropoutStream,
 ):
     """:func:`_chunked_loss_forward`'s loss and token accuracy for a batch run as micro-batches of
     ``rows_per_forward`` whole rows (:class:`_MicroBatchedLoss`). The denominator is the whole batch's, so the loss
-    and its gradient are the one forward's up to the order of the sums. Each row's supervised count is copied to the
-    host ahead of the first backbone and read after it, so the host never waits for a backbone's forward."""
+    and its gradient are the one forward's up to the order of the sums, and ``dropout`` draws the one forward's masks.
+    Each row's supervised count is copied to the host ahead of the first backbone and read after it, so the host never
+    waits for a backbone's forward."""
     batch_rows, length = labels.shape
     head = model.get_output_embeddings()
     device = head.weight.device
@@ -257,6 +278,7 @@ def _micro_batched_loss_forward(
                     name: value[start:stop] if name in _ROW_KWARGS and value is not None else value
                     for name, value in kwargs.items()
                 }
+                dropout.micro_batch(start, stop)
                 outputs, hidden = _backbone_hidden(model, forward, micro)
                 outputs_type.append(type(outputs))
                 count = sum(row_counts()[start:stop])
@@ -267,7 +289,8 @@ def _micro_batched_loss_forward(
             yield score
 
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
-    loss_sum, correct = _MicroBatchedLoss.apply(micro_batches(), scale, *parameters)
+    with dropout:
+        loss_sum, correct = _MicroBatchedLoss.apply(micro_batches(), scale, *parameters)
     return _with_token_accuracy(outputs_type[0])(
         loss=loss_sum / denominator, logits=None, token_accuracy=correct / supervised_count.clamp(min=1)
     )
@@ -286,14 +309,18 @@ def _chunked_loss_forward(
     scores the next-token loss as ``ForCausalLMLoss`` does (a sum over ``num_items_in_batch`` when given, else the
     mean) and the token accuracy over the supervised positions only. Their count is the one value read back to the
     host, its copy queued ahead of the backbone, so the host never waits for the backbone's forward. A batch of more
-    rows than ``micro_batch_tokens`` tokens fill runs as micro-batches of whole rows (:func:`_micro_batch_rows`). Any
-    other call (:func:`_takes_native_forward`) is the model's own, with its arguments as given."""
+    rows than ``micro_batch_tokens`` tokens fill runs as micro-batches of whole rows (:func:`_micro_batch_rows`) when
+    its dropout can keep the one forward's stream (:class:`StockDropoutStream`). Any other call
+    (:func:`_takes_native_forward`) is the model's own, with its arguments as given."""
     if _takes_native_forward(model, args, labels, kwargs):
         return forward(*args, **kwargs) if labels is None else forward(*args, labels=labels, **kwargs)
     targets = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].reshape(-1)
     rows_per_forward = _micro_batch_rows(micro_batch_tokens, labels, kwargs)
-    if rows_per_forward is not None:
-        return _micro_batched_loss_forward(model, forward, transform, rows_per_forward, labels, targets, kwargs)
+    dropout = None if rows_per_forward is None else StockDropoutStream.for_model(model, labels.size(0))
+    if dropout is not None:
+        return _micro_batched_loss_forward(
+            model, forward, transform, rows_per_forward, labels, targets, kwargs, dropout
+        )
     supervised = targets != LABEL_IGNORE_INDEX
     supervised_count = _queue_count_to_host(supervised)
     outputs, hidden = _backbone_hidden(model, forward, kwargs)

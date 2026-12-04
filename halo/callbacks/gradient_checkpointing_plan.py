@@ -21,6 +21,7 @@ from halo.data.collators.collator_rules import rank_micro_batch_tokens
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.hardware import detect_gpu_model
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
+from halo.models.chunked_head_loss import micro_batch_forward_tokens
 from halo.models.gradient_checkpointing import _declares_non_reentrant, in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
     FLOOR_BUDGET_SCALES,
@@ -526,10 +527,14 @@ def build_gradient_checkpointing_plan_callback(
         total_device_bytes=total_device_bytes,
         floor_index=floor_index,
         failed_layer_modes=failed_layer_modes,
-        largest_micro_batch_tokens=rank_micro_batch_tokens(
+        largest_micro_batch_tokens=micro_batch_forward_tokens(
+            rank_micro_batch_tokens(
+                training_config.per_device_train_batch_size,
+                getattr(training_config, "max_length", None),
+                parallelism_config.cp_size,
+            ),
             training_config.per_device_train_batch_size,
             getattr(training_config, "max_length", None),
-            parallelism_config.cp_size,
         ),
         dense_attention=not flash_attention,
         selective_modes=flash_attention,

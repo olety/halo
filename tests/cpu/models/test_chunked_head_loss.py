@@ -10,7 +10,7 @@ from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
 from halo.kernels import logprobs
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, cross_entropy_sum
-from halo.models import chunked_head_loss
+from halo.models import chunked_head_loss, micro_batch_dropout
 from halo.models.chunked_head_loss import install_chunked_head_loss
 from halo.models.head_transform import resolve_head_transform
 from halo.models.introspection.module_tree import hidden_state_backbone
@@ -356,35 +356,109 @@ def test_a_call_the_micro_batches_cannot_split_runs_as_one_forward(monkeypatch):
     assert seen == [1, 1, 1]
 
 
+def _lora_model(*, checkpointing: bool, dropout: float):
+    """The row's shape: LoRA adapters (the only trainable parameters) over a frozen base, the chunked loss installed
+    before the adapters wrap the model as the SFT script installs it, every lora_B non-zero."""
+    base = glimmer()
+    base.requires_grad_(False)
+    assert install_chunked_head_loss(base, max_micro_batch_rows=None)
+    model = adapted(base, lora_dropout=dropout)
+    generator = torch.Generator().manual_seed(2)
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if "lora_B" in name:
+                parameter.copy_(torch.randn(parameter.shape, generator=generator) * 0.05)
+    if checkpointing:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    return base, model.train()
+
+
+def _seeded_step(model, ids, labels, num_items):
+    """One training step from the same RNG state, and the CPU generator's state after it."""
+    model.zero_grad(set_to_none=True)
+    torch.manual_seed(4)
+    outputs = model(input_ids=ids, labels=labels, use_cache=False, num_items_in_batch=num_items)
+    outputs.loss.backward()
+    grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+    return outputs, grads, torch.get_rng_state()
+
+
+@pytest.mark.parametrize("dropout", [0.0, 0.05], ids=["no-dropout", "row-dropout"])
 @pytest.mark.parametrize("checkpointing", [False, True], ids=["eager", "checkpointed"])
-def test_a_lora_runs_micro_batches_sum_to_its_one_forward_under_checkpointing(checkpointing, monkeypatch):
-    """The row's shape with its dropout off: LoRA adapters (the only trainable parameters) over a frozen base,
-    installed before the adapters wrap the model as the SFT script installs it, under non-reentrant checkpointing:
-    the micro-batches' adapter gradients equal the one forward's up to the order of the sums."""
+def test_a_lora_runs_micro_batches_are_its_one_forward_with_the_same_dropout_masks(
+    checkpointing, dropout, monkeypatch
+):
+    """The micro-batches' adapter gradients equal the one forward's up to the order of the sums, under non-reentrant
+    checkpointing too. With the row's dropout of 0.05 that holds only because every micro-batch, and every checkpointed
+    replay, applies the one forward's masks; and the step leaves the generator where the one forward leaves it."""
     monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", CHUNK_ROWS * glimmer().config.get_text_config().vocab_size)
-
-    def lora_model():
-        base = glimmer()
-        base.requires_grad_(False)
-        assert install_chunked_head_loss(base, max_micro_batch_rows=None)
-        model = adapted(base, lora_dropout=0.0)
-        generator = torch.Generator().manual_seed(2)
-        with torch.no_grad():
-            for name, parameter in model.named_parameters():
-                if "lora_B" in name:
-                    parameter.copy_(torch.randn(parameter.shape, generator=generator) * 0.05)
-        if checkpointing:
-            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-        return model.train()
-
-    one_forward = lora_model()
+    _, one_forward = _lora_model(checkpointing=checkpointing, dropout=dropout)
     ids, labels, supervised = _batch(one_forward, rows=4)
-    expected, expected_grads = _loss_and_grads(one_forward, ids, labels, supervised)
+    expected, expected_grads, expected_rng = _seeded_step(one_forward, ids, labels, supervised)
     monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, str(24))
-    micro = lora_model()
-    outputs, grads = _loss_and_grads(micro, ids, labels, supervised)
+    base, micro = _lora_model(checkpointing=checkpointing, dropout=dropout)
+    seen = _backbone_rows(base)
+    outputs, grads, rng = _seeded_step(micro, ids, labels, supervised)
+    assert seen == [1, 1, 1, 1]
     assert all("lora_" in name for name in grads) and len(grads) == len(expected_grads) > 0
     _assert_same_step(outputs, grads, expected, expected_grads)
+    assert torch.equal(rng, expected_rng)
+    dropouts = [module for module in micro.modules() if isinstance(module, torch.nn.Dropout)]
+    assert all("forward" not in vars(module) for module in dropouts)  # each dropout's own forward again
+
+
+def test_micro_batches_drawing_their_own_dropout_masks_fail_the_parity(monkeypatch):
+    """The negative control: each micro-batch drawing its own masks (plain dropout) gives other gradients."""
+    monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", CHUNK_ROWS * glimmer().config.get_text_config().vocab_size)
+    _, one_forward = _lora_model(checkpointing=False, dropout=0.05)
+    ids, labels, supervised = _batch(one_forward, rows=4)
+    _, expected_grads, _ = _seeded_step(one_forward, ids, labels, supervised)
+    monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, str(24))
+    monkeypatch.setattr(
+        micro_batch_dropout.StockDropoutStream,
+        "_dropout",
+        lambda _self, module, x: torch.nn.functional.dropout(x, module.p, module.training),
+    )
+    _, micro = _lora_model(checkpointing=False, dropout=0.05)
+    _, grads, _ = _seeded_step(micro, ids, labels, supervised)
+    assert any(not torch.allclose(grads[name], expected_grads[name], rtol=1e-4, atol=1e-6) for name in grads)
+
+
+def test_a_step_whose_dropout_the_stream_cannot_keep_runs_as_one_forward(monkeypatch):
+    """Attention dropout in the config, or an active dropout module that is not a LoRA adapter's: one forward."""
+    monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", CHUNK_ROWS * glimmer().config.get_text_config().vocab_size)
+    monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, str(24))
+    base, model = _lora_model(checkpointing=False, dropout=0.05)
+    seen = _backbone_rows(base)
+    ids, labels, supervised = _batch(model, rows=2)
+    text = base.config.get_text_config()
+    text.attention_dropout = 0.1
+    _seeded_step(model, ids, labels, supervised)
+    assert seen == [2]
+    text.attention_dropout = 0.0
+    base.extra_dropout = torch.nn.Dropout(0.1)
+    _seeded_step(model, ids, labels, supervised)
+    assert seen == [2, 2]
+    del base.extra_dropout
+    _seeded_step(model, ids, labels, supervised)
+    assert seen == [2, 2, 1, 1]
+
+
+@pytest.mark.parametrize(
+    ("tokens", "expected"),
+    [(None, 6 * 24), (0, 6 * 24), (6 * 24, 6 * 24), (6 * 24 - 1, 5 * 24), (2 * 24, 2 * 24), (7, 24)],
+    ids=["unset", "zero", "six-rows-exactly", "one-token-short-of-six-rows", "two-rows", "under-one-row"],
+)
+def test_the_plan_prices_the_tokens_one_forward_holds(tokens, expected, monkeypatch):
+    """The checkpointing plan's bound on a micro-batch's tokens is one forward's under the same rule as the
+    forward's: whole rows of the run's length, the batch's when the rule keeps one forward."""
+    if tokens is None:
+        monkeypatch.delenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, str(tokens))
+    assert chunked_head_loss.micro_batch_forward_tokens(6 * 24, 6, 24) == expected
+    assert chunked_head_loss.micro_batch_forward_tokens(None, 6, 24) is None
+    assert chunked_head_loss.micro_batch_forward_tokens(6 * 24, 6, None) == 6 * 24
 
 
 if __name__ == "__main__":
