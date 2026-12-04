@@ -1,8 +1,9 @@
 """A C encoder of byte-level BPE tokenizers whose pre-tokenizer is a regex Split it lexes, for the raw-text bake: the
 ids :func:`encode_texts` gives, from ``byte_level_bpe.c`` compiled once per process into a temporary directory removed
 as soon as the library is loaded. It encodes an Arrow string column on threads; a row it cannot prove it reproduces
-(invalid UTF-8, an added token it does not match itself) goes whole through the Rust backend. Another tokenizer, or a
-host without a C compiler, keeps the Rust backend, with a warning."""
+(invalid UTF-8, an added token it does not match itself) goes whole through the Rust backend. A tokenizer of Gemma's
+SentencePiece-style shape gets :mod:`gemma_spm_bpe`'s encoder; another keeps the Rust backend (at INFO), as does a
+host where neither C library builds (a warning)."""
 
 import concurrent.futures
 import contextlib
@@ -12,6 +13,7 @@ import hashlib
 import itertools
 import json
 import logging
+import re
 import shutil
 import subprocess
 import tempfile
@@ -27,6 +29,7 @@ from transformers import PreTrainedTokenizer
 from halo.hardware import available_cpu_count
 from halo.model_loading.bpe_unicode_tables import load_unicode_tables
 from halo.model_loading.gc_pause import cyclic_gc_paused
+from halo.model_loading.gemma_spm_bpe import GemmaSpmEncoder, build_gemma_spm_encoder, gemma_spm_unsupported_reason
 from halo.model_loading.tokenizer_backend import (
     encode_text_batches,
     expect_backend_signature,
@@ -68,6 +71,8 @@ _LONGEST_TOKEN = 65535
 _TOKENIZER_FILE_HEAD = 1 << 20
 # How a build that could not compile the encoder says so: a warning, where a tokenizer it does not serve is told at INFO.
 _BUILD_FAILED = "byte_level_bpe.c did not build"
+# The reason either C encoder's build gives where its library does not build (byte_level_bpe.c, gemma_spm_bpe.c).
+_A_BUILD_FAILED = re.compile(r"\w+\.c did not build \(")
 _SOURCE = Path(__file__).with_suffix(".c")
 # The encoder builds prebuild_byte_level_bpe_encoder started; the next resolve or join takes them.
 _prebuilds: list["_Prebuild"] = []
@@ -575,18 +580,23 @@ class ByteLevelBpeEncoder:
         return resolve_byte_level_bpe_encoder, (self._tokenizer,)
 
 
-def _build_encoder(tokenizer: PreTrainedTokenizer, serialized: str | None) -> tuple[ByteLevelBpeEncoder | None, str]:
+def _build_encoder(
+    tokenizer: PreTrainedTokenizer, serialized: str | None
+) -> tuple[ByteLevelBpeEncoder | GemmaSpmEncoder | None, str]:
     """The encoder of ``tokenizer`` serialized as ``serialized`` (None: not a stock fast tokenizer), or why none. The
     gate runs first; then the tables, while the compile :func:`start_byte_level_bpe_compile` started (or starts now)
-    runs on its thread."""
+    runs on its thread. A tokenizer the gate refuses and :func:`gemma_spm_unsupported_reason` accepts gets
+    :func:`build_gemma_spm_encoder`'s encoder, or its reason."""
     with cyclic_gc_paused():
         return _build_encoder_from(tokenizer, serialized, json.loads(serialized) if serialized is not None else None)
 
 
 def _build_encoder_from(
     tokenizer: PreTrainedTokenizer, serialized: str | None, spec: dict | None
-) -> tuple[ByteLevelBpeEncoder | None, str]:
+) -> tuple[ByteLevelBpeEncoder | GemmaSpmEncoder | None, str]:
     reason, merges = _gate(spec) if spec else (f"{type(tokenizer).__name__} is not a stock fast tokenizer", None)
+    if reason is not None and spec and gemma_spm_unsupported_reason(spec) is None:
+        return build_gemma_spm_encoder(tokenizer, serialized, spec)
     if reason is not None:
         return None, reason
     library = start_byte_level_bpe_compile()
@@ -676,15 +686,16 @@ def prebuild_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> None:
         _prebuilds.append(prebuild)
 
 
-def resolve_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> ByteLevelBpeEncoder | None:
-    """The C encoder of ``tokenizer``, or None where it cannot give the Rust backend's ids: a tokenizer it does not serve
-    (logged at INFO), or no C compiler (a warning). Joins any prebuild first, and takes its encoder only where it built
-    for this very tokenizer object, still serialized as it was when the build began."""
+def resolve_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> ByteLevelBpeEncoder | GemmaSpmEncoder | None:
+    """The C encoder of ``tokenizer`` (Gemma's for a tokenizer of that shape), or None where it cannot give the Rust
+    backend's ids: a tokenizer neither encoder serves (logged at INFO), or no C compiler (a warning). Joins any
+    prebuild first, and takes its encoder only where it built for this very tokenizer object, still serialized as it
+    was when the build began."""
     serialized = _serialized(tokenizer)
     joined = _take_built_prebuilds()
     built = [p.built for p in joined if p.tokenizer is tokenizer and p.serialized == serialized and p.built]
     encoder, reason = built[0] if built else _build_encoder(tokenizer, serialized)
     if encoder is None:
-        log = logger.warning if reason.startswith(_BUILD_FAILED) else logger.info
+        log = logger.warning if _A_BUILD_FAILED.match(reason) else logger.info
         log(f"Tokenizing raw text with the Rust backend alone: {reason}.")
     return encoder

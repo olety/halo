@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The C byte-level BPE encoder against the Rust backend it stands in for: every ASCII string of up to two characters
 and every triple of edge characters, texts with non-ASCII spans and added tokens, cut rows, the text bake through it,
-and the warning that keeps the Rust backend where it cannot run."""
+a Gemma tokenizer handed to the Gemma encoder, and the warning that keeps the Rust backend where it cannot run."""
 
 import itertools
 import json
@@ -28,11 +28,12 @@ from halo.data.pipeline.map_cache_key import map_cache_file_name, stamp_cache_ke
 from halo.data.preprocessed import tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
-from halo.model_loading import byte_level_bpe, tokenizer_backend
+from halo.model_loading import byte_level_bpe, gemma_spm_bpe, tokenizer_backend
 from halo.model_loading.byte_level_bpe import resolve_byte_level_bpe_encoder
+from halo.model_loading.gemma_spm_bpe import GemmaSpmEncoder
 from halo.model_loading.tokenizer_backend import encode_texts
 from tests.common.gloo import run_gloo_ranks
-from tests.common.models import QWEN3_0_6B
+from tests.common.models import GEMMA4_26B_A4B, QWEN3_0_6B
 from tests.common.tokenizers import load_cached_tokenizer
 from tests.cpu.word_level_tokenizer import build_word_level_tokenizer
 
@@ -619,6 +620,29 @@ def test_a_tokenizer_the_encoder_does_not_serve_starts_no_compile(tmp_path, monk
     assert started == [1]
 
 
+def test_a_gemma_tokenizer_gets_the_gemma_encoder_built_or_prebuilt_and_bakes_the_rust_backend_rows(
+    monkeypatch, caplog
+):
+    gemma = load_cached_tokenizer(GEMMA4_26B_A4B)
+    with caplog.at_level(logging.INFO, logger=byte_level_bpe.__name__):
+        built = resolve_byte_level_bpe_encoder(gemma)
+        prebuilt = _prebuild(gemma)
+        assert resolve_byte_level_bpe_encoder(gemma) is prebuilt.built[0]
+    assert isinstance(built, GemmaSpmEncoder) and isinstance(prebuilt.built[0], GemmaSpmEncoder)
+    assert "Rust backend alone" not in caplog.text
+    added = [f"a{token} b" for token in gemma.all_special_tokens[:6]]
+    texts = [*_fuzz(2000, seed=11), *added, "", None, " \n"]
+    source = Dataset.from_dict({"text": texts})
+    config = PreprocessingConfig(
+        model_name_or_path="test/model", mode="text", max_length=16, append_eos=True, num_proc=2
+    )
+    threads = _bakes_in_one_call(monkeypatch)
+    baked = tokenize_dataset(source, gemma, config).with_format("arrow")[:]
+    assert threads == [2]
+    eos = [gemma.eos_token_id]
+    assert baked["input_ids"].to_pylist() == [ids[:15] + eos for ids in encode_texts(gemma, [t for t in texts if t])]
+
+
 _SPEC_CHANGES = {
     "pre-tokenizer type": (lambda spec: spec["pre_tokenizer"].update(type="Chain"), "its pre-tokenizer is not"),
     "merge outside vocabulary": (
@@ -673,6 +697,17 @@ def test_a_host_that_cannot_build_the_encoder_keeps_the_rust_backend_with_a_warn
     assert "Rust backend alone: byte_level_bpe.c did not build (" in caplog.text
     details = {"no compiler": "no C compiler (cc or gcc) on PATH", "broken source": "byte_level_bpe.c:1:"}
     assert details.get(failure, "returned non-zero exit status 1.") in caplog.text
+
+
+def test_a_gemma_tokenizer_on_a_host_where_its_encoder_does_not_build_keeps_the_rust_backend_with_a_warning(
+    tmp_path, monkeypatch, caplog
+):
+    broken = tmp_path / "gemma_spm_bpe.c"
+    broken.write_text("int broken( {\n")
+    monkeypatch.setattr(gemma_spm_bpe, "_SOURCE", broken)
+    with caplog.at_level(logging.WARNING, logger=byte_level_bpe.__name__):
+        assert resolve_byte_level_bpe_encoder(load_cached_tokenizer(GEMMA4_26B_A4B)) is None
+    assert "Rust backend alone: gemma_spm_bpe.c did not build (" in caplog.text
 
 
 if __name__ == "__main__":
