@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from halo import env
-from halo.data.preprocessed import prepare_dataset_tool
+from halo.data.preprocessed import prepare_dataset_tool, tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.data.sources import parquet_strings
@@ -198,6 +198,47 @@ def test_a_bake_with_every_switch_off_gives_the_rows_of_one_with_all_on(model, t
     _off(monkeypatch, *FAST_PATH_SWITCHES)
     off = _bake(path, tokenizer, tmp_path / "cache-off", monkeypatch)
     assert on == off and len(on) > 0
+
+
+def _transform_shards(monkeypatch) -> list[int]:
+    shards = []
+    transform = tokenization.coordinated_dataset_transform
+    monkeypatch.setattr(
+        tokenization,
+        "coordinated_dataset_transform",
+        lambda *args, **kwargs: shards.append(kwargs["write_shards"]) or transform(*args, **kwargs),
+    )
+    return shards
+
+
+def test_text_batch_map_off_bakes_per_row_without_a_c_encoder(tmp_path, monkeypatch):
+    tokenizer = build_word_level_tokenizer([f"w{n}" for n in range(13)])
+    path = _source(tmp_path)
+    batched = _bake(path, tokenizer, tmp_path / "cache-on", monkeypatch)
+    _off(monkeypatch, env.TEXT_BATCH_MAP)
+    monkeypatch.setattr(tokenization, "resolve_byte_level_bpe_encoder", _never)
+    assert _bake(path, tokenizer, tmp_path / "cache-off", monkeypatch) == batched
+
+
+def test_text_bake_one_call_off_bakes_through_the_batch_map(tmp_path, monkeypatch):
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    path = _source(tmp_path)
+    shards = _transform_shards(monkeypatch)
+    one_call = _bake(path, tokenizer, tmp_path / "cache-on", monkeypatch)
+    assert shards == [2]
+    _off(monkeypatch, env.TEXT_BAKE_ONE_CALL)
+    monkeypatch.setattr(tokenization, "_bake_in_one_call", _never)
+    assert _bake(path, tokenizer, tmp_path / "cache-off", monkeypatch) == one_call
+
+
+def test_bake_write_shards_off_writes_the_one_call_bake_as_one_file(tmp_path, monkeypatch):
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    path = _source(tmp_path)
+    shards = _transform_shards(monkeypatch)
+    sharded = _bake(path, tokenizer, tmp_path / "cache-on", monkeypatch)
+    _off(monkeypatch, env.BAKE_WRITE_SHARDS)
+    assert _bake(path, tokenizer, tmp_path / "cache-off", monkeypatch) == sharded
+    assert shards == [2, 1]
 
 
 if __name__ == "__main__":

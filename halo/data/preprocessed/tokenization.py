@@ -52,6 +52,7 @@ from halo.data.vlm_render import (
     resolve_image_token_ids,
     run_vlm_processor,
 )
+from halo.env import BAKE_WRITE_SHARDS, TEXT_BAKE_ONE_CALL, TEXT_BATCH_MAP, fast_path_on
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.byte_level_bpe import (
     ByteLevelBpeEncoder,
@@ -259,7 +260,10 @@ def _bake_labels(
 def _per_row_text_reason(dataset: Dataset, tokenizer: PreTrainedTokenizer) -> str | None:
     """Why a raw-text source keeps the per-row map and its filter, or None for the batch map. The batch encodes through
     the Rust backend and writes fixed column types, which hold only for a plain source and a stock fast tokenizer (whose
-    ids must also fit them: :func:`_wide_ids_reason`)."""
+    ids must also fit them: :func:`_wide_ids_reason`). ``HALO_TEXT_BATCH_MAP`` off keeps the per-row map for every
+    source."""
+    if not fast_path_on(TEXT_BATCH_MAP):
+        return f"{TEXT_BATCH_MAP} is off"
     # The per-row writer tries the type of a source column named like an output column, though the map removes it.
     shadowed = sorted(set(dataset.column_names) & TEXT_ROW_VALUE_TYPES.keys())
     if shadowed:
@@ -286,7 +290,10 @@ def _wide_ids_reason(tokenizer: PreTrainedTokenizer, encoder: ByteLevelBpeEncode
 
 def _one_call_reason(dataset: Dataset, config: PreprocessingConfig, tokenizer: PreTrainedTokenizer) -> str | None:
     """Why the batch map's rows of ``dataset`` are not baked in one call of the C encoder, or None. Every case the
-    call takes keeps at least one row: a non-empty text keeps an id or its EOS."""
+    call takes keeps at least one row: a non-empty text keeps an id or its EOS. ``HALO_TEXT_BAKE_ONE_CALL`` off keeps
+    the batch map."""
+    if not fast_path_on(TEXT_BAKE_ONE_CALL):
+        return f"{TEXT_BAKE_ONE_CALL} is off"
     text_field = config.text_field
     if dataset._indices is not None:
         return "its rows are a selection"
@@ -317,14 +324,15 @@ def _bake_in_one_call(
     split_name: str,
 ) -> Dataset:
     """The batch map's rows, baked by the load rank in one call on the map's worker count of threads and written to
-    the cache as one file per thread, keyed by the input, the tokenizer, the knobs and the bake's code (the encoder
-    left out); every rank then reads those files."""
+    the cache as one file per thread (one file where ``HALO_BAKE_WRITE_SHARDS`` is off), keyed by the input, the
+    tokenizer, the knobs and the bake's code (the encoder left out); every rank then reads those files."""
     knobs = {"max_length": config.max_length, "text_field": config.text_field, "append_eos": config.append_eos}
     knobs["truncate"] = not config.pack_sequences
     threads = resolve_map_num_proc(config.num_proc)
     bake = functools.partial(bake_text_rows, dataset, tokenizer, encoder, **knobs, threads=threads)
     extras = {**knobs, "tokenizer": tokenizer, "code": function_cache_id(bake_text_rows)}
-    return coordinated_dataset_transform(dataset, bake, f"tokenizing {split_name}", extras, write_shards=threads)
+    shards = threads if fast_path_on(BAKE_WRITE_SHARDS) else 1
+    return coordinated_dataset_transform(dataset, bake, f"tokenizing {split_name}", extras, write_shards=shards)
 
 
 def tokenize_dataset(
