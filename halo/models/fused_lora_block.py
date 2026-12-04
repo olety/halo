@@ -26,6 +26,7 @@ from halo.kernels.fused_lora_block import (
     qk_norm_rope,
     sigmoid_gate,
 )
+from halo.models.gradient_checkpointing import patch_layer_forward
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +57,7 @@ _ADAPTERS = "_halo_fused_lora_block_adapters"
 _PACKED = "_halo_fused_lora_block_packed"
 _GLU_COMBINE = "_halo_fused_lora_block_glu_combine"
 _INSTALLED = "_halo_fused_lora_block"
+_CLASS_FORWARD = "_halo_fused_lora_block_class_forward"
 _CENSUS = "_halo_fused_lora_block_census"
 
 
@@ -444,7 +446,25 @@ def install_fused_lora_blocks(model: nn.Module, *, use_liger_kernel: bool, use_f
         if getattr(module, _INSTALLED, False):
             continue
         pack_attention_input_weights(module)
-        # An instance's forward: GradientCheckpointingLayer checkpoints in its __call__, which still runs this.
-        module.forward = functools.partial(fused_decoder_layer_forward, module, module.forward)
+        _route_class_forward(type(module))
         setattr(module, _INSTALLED, True)
     return None
+
+
+def _route_class_forward(layer_class: type) -> None:
+    """Route the decoder layer CLASS's forward through the block for the instances it is installed on. transformers
+    checkpoints a layer only through the wrapper around its class's ``forward``: a forward set on the instance runs
+    unchecked, with no error, keeping every activation of every layer (the out-of-memory of the first GPU parity run at
+    16k tokens). :func:`patch_layer_forward` puts the wrapper around the routing forward; the class's earlier forward
+    runs inside it as an inner one. Other instances of the class keep their own forward. Once per class."""
+    if getattr(layer_class, _CLASS_FORWARD, False):
+        return
+    original = layer_class.forward
+
+    def forward(self, *args, **kwargs):
+        if getattr(self, _INSTALLED, False):
+            return fused_decoder_layer_forward(self, functools.partial(original, self), *args, **kwargs)
+        return original(self, *args, **kwargs)
+
+    patch_layer_forward(layer_class, forward)
+    setattr(layer_class, _CLASS_FORWARD, True)

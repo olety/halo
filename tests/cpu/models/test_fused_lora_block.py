@@ -4,6 +4,7 @@ log line per model counts what the layers run, and every call the block hands ba
 training step is the eager layer's bit for bit on CPU (also in bf16 under autocast), in every checkpointing-plan mode,
 and within rounding with its Triton kernels under the interpreter."""
 
+import functools
 import logging
 
 import pytest
@@ -14,6 +15,7 @@ from peft import LoraConfig, get_peft_model
 from halo.models import gradient_checkpointing_plan
 from halo.models.fused_lora_block import (
     PACKED_ATTENTION_PROJECTIONS,
+    fused_decoder_layer_forward,
     install_fused_lora_blocks,
     pack_frozen_weights,
     packed_weight,
@@ -238,6 +240,77 @@ def test_the_block_runs_under_the_plans_selective_modes_bit_for_bit(monkeypatch)
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         assert apply_checkpointing_policy(model, modes) == len(modes) - 1
     assert pair_findings(reference, fused, rtol=0, atol=0) == []
+
+
+def _bytes_kept_outside_checkpoints(model) -> int:
+    """What one training forward hands autograd to keep, outside the checkpoints (a checkpoint keeps its own)."""
+    ids, labels = batch(model)
+    kept = 0
+
+    def pack(tensor):
+        nonlocal kept
+        kept += tensor.numel() * tensor.element_size()
+        return tensor
+
+    model.zero_grad(set_to_none=True)
+    torch.manual_seed(4)
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        loss = model(input_ids=ids, labels=labels, use_cache=False).loss
+    loss.backward()
+    return kept
+
+
+def test_a_checkpointed_block_keeps_only_what_the_checkpointed_eager_layer_keeps():
+    """Gradient checkpointing wraps the block's layers as it wraps the eager ones: one training forward keeps the same
+    bytes outside the checkpoints, with the same loss and gradients. The negative control is the block's forward set on
+    each instance, as the first install set it: transformers checkpoints only through the class's forward, so those
+    layers run unchecked and keep every activation (the 16k-token out-of-memory of the first GPU parity run)."""
+    reference, fused = installed_pair()
+    for model in (reference, fused):
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    expected = _bytes_kept_outside_checkpoints(reference)
+    assert _bytes_kept_outside_checkpoints(fused) == expected
+    assert pair_findings(reference, fused, rtol=0, atol=0) == []
+    layers = [m for m in fused.modules() if type(m).__name__ == "MuseGlimmerTextDecoderLayer"]
+    assert layers
+    for layer in layers:
+        fallback = functools.partial(type(layer).forward, layer)
+        layer.forward = functools.partial(fused_decoder_layer_forward, layer, fallback)
+    assert _bytes_kept_outside_checkpoints(fused) > 2 * expected
+
+
+def _adamw_trajectory(model, steps: int) -> list[tuple[float, float]]:
+    """``steps`` training steps as the row runs them (AdamW at the row's 1e-4, gradients clipped to norm 1.0), each on
+    its own batch from the same RNG state: every step's loss and gradient norm before clipping."""
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-4, weight_decay=0.0)
+    trajectory = []
+    for step in range(steps):
+        generator = torch.Generator().manual_seed(10 + step)
+        ids = torch.randint(1, model.config.get_text_config().vocab_size, (2, 12), generator=generator)
+        optimizer.zero_grad(set_to_none=True)
+        torch.manual_seed(20 + step)
+        loss = model(input_ids=ids, labels=ids.clone(), use_cache=False).loss
+        loss.backward()
+        norm = torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
+        optimizer.step()
+        trajectory.append((loss.item(), norm.item()))
+    return trajectory
+
+
+def test_seven_clipped_adamw_steps_give_the_eager_models_losses_and_gradient_norms_bit_for_bit():
+    """Seven steps of the row's optimizer: the block's loss and gradient norm equal the eager model's at every step, so
+    a gradient-norm difference between GPU legs after step 1 is rounding grown by Adam (its first steps move each weight
+    by about the learning rate whatever the gradient's size), not the block's arithmetic. lora_B starts at zero, as in the
+    row, so step 1 trains lora_B alone."""
+    reference, fused = installed_pair()
+    with torch.no_grad():
+        for model in (reference, fused):
+            for name, parameter in model.named_parameters():
+                if "lora_B" in name:
+                    parameter.zero_()
+    expected = _adamw_trajectory(reference, 7)
+    assert _adamw_trajectory(fused, 7) == expected
+    assert len({norm for _, norm in expected}) > 1
 
 
 def test_installing_packs_the_attention_inputs_into_one_storage():
