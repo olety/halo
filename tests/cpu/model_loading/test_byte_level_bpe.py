@@ -69,8 +69,9 @@ def encoder(tokenizer):
 
 def _rows(encoder, texts, eos=(), cap=None, threads=1):
     column = texts if isinstance(texts, pa.Array | pa.ChunkedArray) else pa.array(texts, pa.large_string())
-    ids, offsets = encoder.encode_column(column, list(eos), cap, threads)
-    return [ids[start:end].tolist() for start, end in itertools.pairwise(offsets)]
+    pieces = encoder.encode_column(column, list(eos), cap, threads)
+    assert all(ids.dtype == np.int32 and offsets.dtype == np.int32 and offsets[0] == 0 for ids, offsets in pieces)
+    return [ids[start:end].tolist() for ids, offsets in pieces for start, end in itertools.pairwise(offsets)]
 
 
 def _fuzz(count: int, seed: int) -> list[str]:
@@ -154,6 +155,15 @@ def test_a_row_with_a_combining_mark_and_an_added_tokens_first_character_goes_to
     sent = _sent_to_rust(monkeypatch)
     assert _rows(encoder, texts) == encode_texts(tokenizer, texts)
     assert sent == texts
+
+
+def test_a_range_the_c_side_wrote_whole_is_returned_as_its_own_buffers(tokenizer, encoder):
+    texts = ["plain words"] * 50 + ["cafe\u0301 <think>"] + ["more words"] * 50
+    pieces = encoder.encode_column(pa.array(texts, pa.large_string()), [], None, 2)
+    # Two threads, four ranges each: the range holding the row Rust encodes is rebuilt, the others are C's buffers.
+    assert len(pieces) == 8
+    assert sum(ids.base is not None for ids, _ in pieces) == 7
+    assert _rows(encoder, texts, threads=2) == encode_texts(tokenizer, texts)
 
 
 def test_a_batch_holding_each_text_twice_encodes_both_copies_alike(tokenizer, encoder):

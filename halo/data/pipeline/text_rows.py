@@ -213,20 +213,26 @@ def _character_bounded_chunks(texts: list[str], budget: int) -> Iterator[list[st
         yield texts[start:]
 
 
-def _text_rows_table(input_ids: pa.ListArray, value_types: dict[str, str]) -> pa.Table:
-    """The text map's table of ``input_ids``; the all-ones mask shares their offsets and never passes through Python."""
-    mask_values = np.ones(len(input_ids.values), np.dtype(value_types["attention_mask"]))
-    attention_mask = pa.ListArray.from_arrays(input_ids.offsets, pa.array(mask_values))
-    return pa.Table.from_arrays([input_ids, attention_mask], schema=build_text_row_features(value_types).arrow_schema)
+def _text_rows_table(input_ids: pa.ListArray | pa.ChunkedArray, value_types: dict[str, str]) -> pa.Table:
+    """The text map's table of ``input_ids`` (an array, or its chunks kept as chunks); each chunk's all-ones mask shares
+    its offsets and one buffer of ones, and never passes through Python."""
+    schema = build_text_row_features(value_types).arrow_schema
+    chunks = input_ids.chunks if isinstance(input_ids, pa.ChunkedArray) else [input_ids]
+    size = max((len(chunk.values) for chunk in chunks), default=0)
+    ones = pa.array(np.ones(size, np.dtype(value_types["attention_mask"])))
+    masks = [pa.ListArray.from_arrays(chunk.offsets, ones.slice(0, len(chunk.values))) for chunk in chunks]
+    columns = [pa.chunked_array(chunks, schema.field(0).type), pa.chunked_array(masks, schema.field(1).type)]
+    return pa.Table.from_arrays(columns, schema=schema)
 
 
-def _encoded_lists(encoded: list[tuple[np.ndarray, np.ndarray]], value_types: dict[str, str]) -> pa.ListArray:
-    """The rows of :meth:`ByteLevelBpeEncoder.encode_column` results, without passing them through Python."""
+def _encoded_lists(pieces: list[tuple[np.ndarray, np.ndarray]], value_types: dict[str, str]) -> pa.ChunkedArray:
+    """The rows of :meth:`ByteLevelBpeEncoder.encode_column` pieces, one chunk each, neither copied nor passed through
+    Python."""
     ids_type = build_text_row_features(value_types).arrow_schema.field("input_ids").type
     lists = [
-        pa.ListArray.from_arrays(pa.array(at, pa.int32()), pa.array(ids, ids_type.value_type)) for ids, at in encoded
+        pa.ListArray.from_arrays(pa.array(at, pa.int32()), pa.array(ids, ids_type.value_type)) for ids, at in pieces
     ]
-    return lists[0] if len(lists) == 1 else pa.concat_arrays([pa.array([], type=ids_type), *lists])
+    return pa.chunked_array(lists, type=ids_type)
 
 
 def _tokenize_text_batch(
@@ -246,10 +252,12 @@ def _tokenize_text_batch(
         rows = [row for chunk in chunks for ids in encode_texts(tokenizer, chunk) if (row := ids[:cap] + eos)]
         ids_type = build_text_row_features(value_types).arrow_schema.field("input_ids").type
         return _text_rows_table(pa.array(rows, type=ids_type), value_types)
-    encoded = [
-        byte_level_bpe_encoder.encode_column(pa.array(chunk, pa.large_string()), eos, cap, 1) for chunk in chunks
+    pieces = [
+        piece
+        for chunk in chunks
+        for piece in byte_level_bpe_encoder.encode_column(pa.array(chunk, pa.large_string()), eos, cap, 1)
     ]
-    return _text_rows_table(_encoded_lists(encoded, value_types), value_types)
+    return _text_rows_table(_encoded_lists(pieces, value_types), value_types)
 
 
 def _eos_and_cap(tokenizer: PreTrainedTokenizer, max_length: int, append_eos: bool, truncate: bool):
@@ -297,8 +305,8 @@ def bake_text_rows(
     one call of ``byte_level_bpe_encoder`` on ``threads`` threads over the Arrow buffers of ``text_field``. Fingerprinted
     by the input's, the encoder's serialization and the knobs."""
     eos, cap = _eos_and_cap(tokenizer, max_length, append_eos, truncate)
-    encoded = byte_level_bpe_encoder.encode_column(dataset.data.column(text_field), eos, cap, threads)
-    table = _text_rows_table(_encoded_lists([encoded], TEXT_ROW_VALUE_TYPES), TEXT_ROW_VALUE_TYPES)
+    pieces = byte_level_bpe_encoder.encode_column(dataset.data.column(text_field), eos, cap, threads)
+    table = _text_rows_table(_encoded_lists(pieces, TEXT_ROW_VALUE_TYPES), TEXT_ROW_VALUE_TYPES)
     info = DatasetInfo(features=build_text_row_features(TEXT_ROW_VALUE_TYPES))
     key = f"{dataset._fingerprint}|{byte_level_bpe_encoder.identity}|{text_field}|{eos}|{cap}"
     return Dataset(table, info=info, fingerprint=hashlib.md5(key.encode()).hexdigest())

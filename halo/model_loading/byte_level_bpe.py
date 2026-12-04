@@ -308,10 +308,6 @@ def _row_ranges(sizes: np.ndarray, threads: int) -> list[int]:
     return sorted({0, *cuts.tolist(), len(sizes)})
 
 
-def _copy_run(target: np.ndarray, position: int, source: np.ndarray, low: int, high: int) -> None:
-    target[position : position + high - low] = source[low:high]
-
-
 class ByteLevelBpeEncoder:
     """One tokenizer's C encoder in this process, from :func:`_encoder_tables` of its serialization, whose digest is
     ``identity``; ``largest_id`` is the largest id of its vocabulary and added tokens, the largest
@@ -349,12 +345,12 @@ class ByteLevelBpeEncoder:
 
     def encode_column(
         self, column: pa.Array | pa.ChunkedArray, eos: list[int], cap: int | None, threads: int
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
         """Each non-empty string of ``column`` encoded as :func:`encode_texts` encodes it, on ``threads`` threads, as
-        ``ids[:cap] + eos``; a null, an empty string or a row left empty yields no row. Returns the kept rows' int32
-        ids back to back and their int64 offsets. Warns of a text over ``model_max_length`` as the tokenizer's call
-        does; raises where the tokenizer's added tokens changed since the encoder was built, and UnicodeDecodeError
-        where a row is not UTF-8."""
+        ``ids[:cap] + eos``; a null, an empty string or a row left empty yields no row. Returns the kept rows in order
+        as pieces, each its int32 ids back to back and their int32 offsets from 0 (see :meth:`_assemble`). Warns of a
+        text over ``model_max_length`` as the tokenizer's call does; raises where the tokenizer's added tokens changed
+        since the encoder was built, and UnicodeDecodeError where a row is not UTF-8."""
         if _added_tokens(self._tokenizer) != self._added_tokens:
             raise RuntimeError("the tokenizer's added tokens changed after its C encoder was built; build it again")
         chunks = (
@@ -370,7 +366,7 @@ class ByteLevelBpeEncoder:
             keep &= array.is_valid().to_numpy(zero_copy_only=False)
         starts, ends = offsets[:-1][keep], offsets[1:][keep]
         if not len(starts):
-            return np.zeros(0, np.int32), np.zeros(1, np.int64)
+            return []
         # byte_level_bpe.h's bpe_str_t per row: its first byte's address and its length.
         rows = np.empty((len(starts), 2), np.int64)
         rows[:, 0], rows[:, 1] = data.ctypes.data + starts, ends - starts
@@ -435,10 +431,9 @@ class ByteLevelBpeEncoder:
         bounds: list[int],
         outputs: ctypes.Array,
         buffers: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """The C rows and the rows it left (:meth:`_encode_fallbacks`), in order, kept where not empty: ids back to back
-        and int64 offsets. The C rows' runs are copied on threads (numpy releases the GIL for a plain copy)."""
-        lengths = np.concatenate([np.diff(row_offsets).astype(np.int64) for _, row_offsets, _, _ in buffers])
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        """The kept rows as pieces, one per row range: the range's own C buffers, uncopied, where it left no row to
+        :meth:`_encode_fallbacks` and none empty; otherwise the range rebuilt, those rows spliced in, empty rows out."""
         longest = max(output.longest_uncut for output in outputs)
         fallback_rows, reasons = (
             np.concatenate([buffer[: output.n_fallback] for output, buffer in zip(outputs, column, strict=True)])
@@ -451,31 +446,26 @@ class ByteLevelBpeEncoder:
             ]
             encoded, longest_left = self._encode_fallbacks(texts, reasons, eos, cap, threads)
             longest = max(longest, longest_left)
-            for row, kept in zip(fallback_rows.tolist(), encoded, strict=True):
-                spliced[row] = kept
-                lengths[row] = len(kept)
-        out_offsets = np.concatenate(([0], np.cumsum(lengths[lengths > 0])))
-        ids = np.empty(int(out_offsets[-1]), np.int32)
-        copies, position = [], 0
-        for (first, last), (range_ids, row_offsets, fallback, _), output in zip(
+            spliced = dict(zip(fallback_rows.tolist(), encoded, strict=True))
+        pieces = []
+        for (first, last), (range_ids, row_offsets, _, _), output in zip(
             itertools.pairwise(bounds), buffers, outputs, strict=True
         ):
-            # The C rows between two rows the Rust backend took are one run of the range's ids.
-            cursor = first
-            for row in [*fallback[: output.n_fallback].tolist(), last]:
-                low, high = int(row_offsets[cursor - first]), int(row_offsets[row - first])
-                if high > low:
-                    copies.append((position, range_ids, low, high))
-                    position += high - low
-                if row < last:
-                    ids[position : position + len(spliced[row])] = spliced[row]
-                    position += len(spliced[row])
-                    cursor = row + 1
-        with concurrent.futures.ThreadPoolExecutor(threads, thread_name_prefix="byte-level-bpe-copy") as pool:
-            for done in [pool.submit(_copy_run, ids, *copy) for copy in copies]:
-                done.result()
+            if not output.n_fallback and not output.n_empty:
+                pieces.append((range_ids[: output.ids_len], row_offsets))
+                continue
+            kept = [
+                spliced[row] if row in spliced else range_ids[row_offsets[row - first] : row_offsets[row - first + 1]]
+                for row in range(first, last)
+            ]
+            kept = [ids for ids in kept if len(ids)]
+            if kept:
+                lengths = np.fromiter(map(len, kept), np.int64, len(kept))
+                pieces.append(
+                    (np.concatenate(kept).astype(np.int32), np.concatenate(([0], np.cumsum(lengths))).astype(np.int32))
+                )
         self._tokenizer._eventual_warn_about_too_long_sequence(range(longest), None, True)
-        return ids, out_offsets
+        return pieces
 
     def _encode_fallbacks(
         self,
