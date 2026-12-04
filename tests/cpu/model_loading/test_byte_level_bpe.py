@@ -849,5 +849,13 @@ def test_a_gemma_tokenizer_on_a_host_where_its_encoder_does_not_build_keeps_the_
     assert "Rust backend alone: gemma_spm_bpe.c did not build (" in caplog.text
 
 
+def test_a_compile_group_names_each_of_its_units_once_in_its_mask(monkeypatch):
+    compiles = []
+    monkeypatch.setattr(byte_level_bpe, "_FAMILY_UNITS", {"qwen2": ((1, 1), (2, 9))})
+    monkeypatch.setattr(byte_level_bpe, "start_c_library_compile", lambda *args: compiles.append(args[3]))
+    byte_level_bpe.start_byte_level_bpe_compile("qwen2")
+    assert [flag for flag, _ in compiles[0]] == ["-DBPE_UNITS=2", "-DBPE_UNITS=516"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -7,10 +7,12 @@ INFO), as does a host where neither C library builds (a warning)."""
 import concurrent.futures
 import contextlib
 import ctypes
+import functools
 import hashlib
 import itertools
 import json
 import logging
+import operator
 import re
 import subprocess
 import threading
@@ -251,7 +253,8 @@ def start_byte_level_bpe_compile(classes: str) -> concurrent.futures.Future:
     compile's OSError or CalledProcessError. Its units compile at once (``HALO_NATIVE_COMPILE_UNITS`` off: as one)."""
     on = fast_path_on(NATIVE_COMPILE_UNITS)
     groups = _FAMILY_UNITS[classes] if on else ()
-    units = [(f"-DBPE_UNITS={sum(1 << unit for unit in group)}", _UNIT_OPTIMIZATION) for group in groups]
+    masks = [functools.reduce(operator.or_, (1 << unit for unit in group)) for group in groups]
+    units = [(f"-DBPE_UNITS={mask}", _UNIT_OPTIMIZATION) for mask in masks]
     return start_c_library_compile("byte_level_bpe", [_SOURCE], (*_OPTIMIZATION, *_FAMILY_FLAGS[classes]), units)
 
 
