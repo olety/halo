@@ -30,7 +30,7 @@ from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_datas
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
-from halo.model_loading.byte_level_bpe import prebuild_byte_level_bpe_encoder, start_byte_level_bpe_compile
+from halo.model_loading.byte_level_bpe import prebuild_byte_level_bpe_encoder, start_byte_level_bpe_compile_for
 from halo.model_loading.gc_pause import cyclic_gc_paused
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
@@ -87,11 +87,11 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     """The bake's tokenizer; for a raw-text bake, its C encoder starts building while the input loads. The input's
-    parquet string decoder and the C encoder compile while the tokenizer loads. Every object alive once the tokenizer
+    parquet string decoder and, for a tokenizer it serves, the C encoder compile while the tokenizer loads. Every object alive once the tokenizer
     is set up is moved out of the cyclic collector's scans (``gc.freeze``)."""
     start_parquet_strings_build()
     if config.mode == "text":
-        start_byte_level_bpe_compile()
+        start_byte_level_bpe_compile_for(config.model_name_or_path)
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     with cyclic_gc_paused():
         tokenizer = AutoTokenizer.from_pretrained(

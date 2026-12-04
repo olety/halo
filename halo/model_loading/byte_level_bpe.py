@@ -62,6 +62,10 @@ _BYTE_LEVEL_STEP = {"type": "ByteLevel", "add_prefix_space": False, "use_regex":
 _BPE_SETTINGS = {"type": "BPE", "dropout": None, "byte_fallback": False}
 # The longest vocabulary entry, in bytes, the C token table holds.
 _LONGEST_TOKEN = 65535
+# The head of a tokenizer.json read for its normalizer and pre-tokenizer, which only the added tokens come before.
+_TOKENIZER_FILE_HEAD = 1 << 20
+# How a build that could not compile the encoder says so: a warning, where a tokenizer it does not serve is told at INFO.
+_BUILD_FAILED = "byte_level_bpe.c did not build"
 _SOURCE = Path(__file__).with_suffix(".c")
 # The encoder builds prebuild_byte_level_bpe_encoder started; the next resolve or join takes them.
 _prebuilds: list["_Prebuild"] = []
@@ -248,6 +252,32 @@ def start_byte_level_bpe_compile() -> concurrent.futures.Future:
             _compile = concurrent.futures.Future()
             threading.Thread(target=_run_compile, args=(_compile,), name="byte-level-bpe-compile", daemon=True).start()
         return _compile
+
+
+def start_byte_level_bpe_compile_for(directory: str) -> None:
+    """:func:`start_byte_level_bpe_compile` where ``directory``'s tokenizer.json names a normalizer and pre-tokenizer
+    the C encoder serves, read from the file's head without parsing its vocabulary. Another tokenizer, or none there,
+    compiles nothing; the gate still decides on the loaded tokenizer, and a build it admits compiles then."""
+    if _served_by_file(Path(directory) / "tokenizer.json"):
+        start_byte_level_bpe_compile()
+
+
+def _served_by_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(_TOKENIZER_FILE_HEAD).decode("utf-8", "ignore")
+    except OSError:
+        return False
+    fields = {}
+    for key in ("normalizer", "pre_tokenizer"):
+        at = head.find(f'"{key}":')
+        if at < 0:
+            return False
+        try:
+            fields[key] = json.JSONDecoder().raw_decode(head[at + len(key) + 3 :].lstrip())[0]
+        except ValueError:
+            return False
+    return fields["normalizer"] in (None, {"type": "NFC"}) and _split_pattern(fields) is not None
 
 
 def _run_compile(compiled: concurrent.futures.Future) -> None:
@@ -551,7 +581,7 @@ def _build_encoder_from(
         return ByteLevelBpeEncoder(tokenizer, tables, library.result(), identity), ""
     except (OSError, AttributeError, subprocess.CalledProcessError) as exc:
         lines = (getattr(exc, "stderr", None) or "").strip().splitlines()
-        return None, f"byte_level_bpe.c did not build ({lines[0] if lines else exc})"
+        return None, f"{_BUILD_FAILED} ({lines[0] if lines else exc})"
 
 
 def _serialized(tokenizer: PreTrainedTokenizer) -> str | None:
@@ -628,13 +658,14 @@ def prebuild_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> None:
 
 
 def resolve_byte_level_bpe_encoder(tokenizer: PreTrainedTokenizer) -> ByteLevelBpeEncoder | None:
-    """The C encoder of ``tokenizer``, or None, with a warning, where it cannot give the Rust backend's ids: a tokenizer
-    of another shape, or no C compiler. Joins any prebuild first, and takes its encoder only where it built for this
-    very tokenizer object, still serialized as it was when the build began."""
+    """The C encoder of ``tokenizer``, or None where it cannot give the Rust backend's ids: a tokenizer it does not serve
+    (logged at INFO), or no C compiler (a warning). Joins any prebuild first, and takes its encoder only where it built
+    for this very tokenizer object, still serialized as it was when the build began."""
     serialized = _serialized(tokenizer)
     joined = _take_built_prebuilds()
     built = [p.built for p in joined if p.tokenizer is tokenizer and p.serialized == serialized and p.built]
     encoder, reason = built[0] if built else _build_encoder(tokenizer, serialized)
     if encoder is None:
-        logger.warning(f"Tokenizing raw text with the Rust backend alone: {reason}.")
+        log = logger.warning if reason.startswith(_BUILD_FAILED) else logger.info
+        log(f"Tokenizing raw text with the Rust backend alone: {reason}.")
     return encoder

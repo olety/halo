@@ -237,7 +237,7 @@ def test_a_prebuilt_encoder_serves_only_its_own_unchanged_tokenizer(caplog):
     assert _rows(rebuilt, ["say hello"]) == encode_texts(loaded, ["say hello"])
     _prebuild(twin)
     twin.backend_tokenizer.normalizer = normalizers.NFKC()
-    with caplog.at_level(logging.WARNING, logger=byte_level_bpe.__name__):
+    with caplog.at_level(logging.INFO, logger=byte_level_bpe.__name__):
         assert resolve_byte_level_bpe_encoder(twin) is None
     assert "its normalizer NFKC is neither NFC nor absent" in caplog.text
 
@@ -578,18 +578,33 @@ def test_rank_zero_bakes_and_the_other_rank_reads_the_rust_backend_rows(tokenize
     assert [json.loads((tmp_path / f"rank-{rank}.json").read_text()) for rank in range(2)] == [expected, expected]
 
 
-def test_a_tokenizer_of_another_shape_keeps_the_rust_backend_with_a_warning(tokenizer, caplog):
+def test_a_tokenizer_of_another_shape_keeps_the_rust_backend_and_says_why_at_info(tokenizer, caplog):
     normalized, repeated = load_cached_tokenizer(QWEN3_0_6B), load_cached_tokenizer(QWEN3_0_6B)
     normalized.backend_tokenizer.normalizer = normalizers.NFKC()
     repeated.backend_tokenizer.post_processor = processors.TemplateProcessing(single="$A $A", pair="$A $B")
     assert encode_texts(repeated, ["a"]) == [encode_texts(tokenizer, ["a"])[0] * 2]
-    with caplog.at_level(logging.WARNING, logger=byte_level_bpe.__name__):
+    with caplog.at_level(logging.INFO, logger=byte_level_bpe.__name__):
         assert resolve_byte_level_bpe_encoder(normalized) is None
         assert resolve_byte_level_bpe_encoder(repeated) is None
         assert resolve_byte_level_bpe_encoder(build_word_level_tokenizer(["w"])) is None
     assert "Rust backend alone: its normalizer NFKC is neither NFC nor absent." in caplog.text
     assert "Rust backend alone: its post-processor changes a sequence's ids with special tokens off." in caplog.text
     assert "Rust backend alone: its pre-tokenizer is not a regex Split the C encoder lexes" in caplog.text
+    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def test_a_tokenizer_the_encoder_does_not_serve_starts_no_compile(tmp_path, monkeypatch):
+    started = []
+    monkeypatch.setattr(byte_level_bpe, "start_byte_level_bpe_compile", lambda: started.append(1))
+    word_level = build_word_level_tokenizer(["w"])
+    word_level.save_pretrained(tmp_path / "word")
+    load_cached_tokenizer(QWEN3_0_6B).save_pretrained(tmp_path / "qwen")
+    byte_level_bpe.start_byte_level_bpe_compile_for(str(tmp_path / "word"))
+    byte_level_bpe.start_byte_level_bpe_compile_for(str(tmp_path / "missing"))
+    assert resolve_byte_level_bpe_encoder(word_level) is None
+    assert started == []
+    byte_level_bpe.start_byte_level_bpe_compile_for(str(tmp_path / "qwen"))
+    assert started == [1]
 
 
 _SPEC_CHANGES = {
