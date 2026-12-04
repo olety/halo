@@ -10,11 +10,13 @@ from datasets import Dataset, DatasetDict
 
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
+from halo.data.pipeline.linked_save import save_dataset_dict
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
 from halo.data.vlm_detection import carried_image_columns
+from halo.env import ARTIFACT_HARDLINKS, fast_path_on
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 
 logger = logging.getLogger(__name__)
@@ -167,7 +169,9 @@ def _has_pixel_values(tokenized: dict[str, Dataset], config: PreprocessingConfig
 def _write_artifact(
     splits: dict[str, Dataset], metadata: PreprocessedDatasetMetadata, config: PreprocessingConfig, output_dir: str
 ) -> dict[str, ShardIndex] | None:
-    """Save the splits, sharded at ``num_shards > 1``, then the stamp; returns a sharded artifact's shard indices."""
+    """Save the splits, sharded at ``num_shards > 1``, then the stamp; returns a sharded artifact's shard indices. An
+    unsharded split held whole in its map's cache files is saved with hard links to them (``HALO_ARTIFACT_HARDLINKS``),
+    not a copy of its rows."""
     os.makedirs(output_dir, exist_ok=True)
     shard_indices = None
     if config.num_shards > 1:
@@ -180,7 +184,7 @@ def _write_artifact(
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
-        DatasetDict(splits).save_to_disk(output_dir)
+        save_dataset_dict(DatasetDict(splits), output_dir, link=fast_path_on(ARTIFACT_HARDLINKS))
 
     write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
     logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")
