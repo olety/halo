@@ -36,8 +36,9 @@ from halo.runtime.ranks import get_global_rank
 
 logger = logging.getLogger(__name__)
 
-# Groups of contiguous batches a worker count is cut into: enough for an even finish, few enough files.
-_GROUPS_PER_WORKER = 4
+# Groups of contiguous batches each worker packs: one, as every group is a file that the split and the artifact's
+# read-back open and join, and four files a worker cost more to open than the uneven finish of one group saves.
+_GROUPS_PER_WORKER = 1
 # A pickled split this large holds its rows, not its cache files' paths: it packs with coordinated_pack.
 _LARGEST_REQUEST_BYTES = 64 << 20
 

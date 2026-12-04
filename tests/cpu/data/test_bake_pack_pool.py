@@ -52,6 +52,7 @@ def test_the_pool_packs_the_rows_coordinated_pack_packs_in_its_order(pool, tmp_p
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache-pool"))
     pooled = pack_split(documents, _SEQ_LENGTH, strategy, "train", 2)
     assert all("-pool-" in entry["filename"] for entry in pooled.cache_files), "the pool did not pack"
+    assert len(pooled.cache_files) <= pool.workers, "more group files than workers"
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache-map"))
     mapped = coordinated_pack(documents, _SEQ_LENGTH, strategy, "train", 2)
     assert _packed(pooled) == _packed(mapped)

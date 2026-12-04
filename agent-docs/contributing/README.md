@@ -170,6 +170,9 @@ are enforced by `tests/cpu/conventions/`.
   other entry, a hand-listed runner or a printed pass/fail summary.
 - The `cpu` marker is applied by path. `tests/conftest.py` marks every item under `tests/cpu/`, so no
   file re-declares it in `pytestmark`.
+- A test that runs `prepare_dataset.py`'s bake forks its pack pool (a server and one worker per map worker)
+  from the pytest worker: run such tests at `-n 2` in a 12 GiB container; at `-n 4` the container's memory
+  limit kills xdist workers.
 - A sweep over files, recipes or registry rows is one test. It loops over the rows and wraps each one in
   `subtests.test(<row id>)`, pytest's built-in fixture, so a failing row is reported by its id with its
   assertion and the other rows still run. Assert that the row list is not empty, in the sweep or in one guard
