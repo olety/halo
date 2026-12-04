@@ -8,7 +8,6 @@ import ctypes
 import hashlib
 import itertools
 import json
-import os
 import re
 import subprocess
 import weakref
@@ -19,6 +18,7 @@ import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
 from halo.env import BPE_MODEL_JSON, GEMMA_PIECE_CACHE, GEMMA_SPM_BPE, fast_path_on
+from halo.hardware import available_cpu_count
 from halo.model_loading.bpe_model_json import (
     ParsedBpeModel,
     bpe_model_from_spec,
@@ -245,7 +245,9 @@ def start_gemma_spm_compile_for(tokenizer_json: Path) -> bool:
 
 
 def _build_threads() -> int:
-    return min(_BUILD_THREADS, len(os.sched_getaffinity(0)))
+    """The table build's threads: every CPU the process may use, as for each native step before the bake, at most
+    :data:`_BUILD_THREADS`."""
+    return min(_BUILD_THREADS, available_cpu_count())
 
 
 def _address(array: np.ndarray) -> int:

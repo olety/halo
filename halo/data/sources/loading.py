@@ -124,7 +124,8 @@ def load_parquet_in_memory(path: str) -> DatasetDict | None:
     """COLLECTIVE: a local parquet file of at most 1 GiB uncompressed whose columns all hold strings, numbers or
     booleans, read into memory as its ``train`` split, where every rank can read it so; else None. Fingerprinted and
     cache-stamped by rank 0's real path, size and times, so every rank and run keys it alike. A multi-process map reads
-    it through :func:`file_backed`, written to a file."""
+    it through :func:`file_backed`, written to a file. Its string columns are decoded on every CPU the process may use
+    (:func:`available_cpu_count`), as the native steps before a bake are: nothing else runs then."""
     source_type, _bucket, key = parse_dataset_source(path)
     local = ""
     on = fast_path_on(PARQUET_IN_MEMORY)

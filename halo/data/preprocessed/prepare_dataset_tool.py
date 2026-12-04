@@ -68,7 +68,11 @@ class PrepareDatasetArguments:
 
 def bake_num_proc() -> int:
     """``HALO_DATASET_NUM_PROC``, else every CPU but :data:`_BAKE_RESERVED_CPUS`: the tool runs alone on its host, so
-    the training default's share and cap would idle most of a large one."""
+    the training default's share and cap would idle most of a large one. The preparation keeps two thread-count rules:
+    the bake (its map workers, and in the one-call bake the C encode's threads and write shards) takes this count, as
+    the config's ``num_proc``; the native steps before it, which run alone in the process (the Parquet string decoder,
+    the tokenizer's C reader and the encoders' tables), take every CPU the process may use (:func:`available_cpu_count`),
+    the Gemma encoder's tables at most 16."""
     override = dataset_num_proc_override()
     return override if override is not None else max(1, available_cpu_count() - _BAKE_RESERVED_CPUS)
 
