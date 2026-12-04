@@ -4,6 +4,7 @@ FP8 linear and its input gradient as the product of the dequantized operands, th
 the model's dtype through the same quantizers, the checkpointing plan reading the FP8 GEMM as a matmul, and under
 Triton's interpreter every kernel against the eager references."""
 
+import dataclasses
 import functools
 
 import pytest
@@ -209,11 +210,35 @@ def test_a_run_of_few_enough_tokens_keeps_each_weights_transposed_codes(monkeypa
         if uncached is None:
             uncached = fp8.fp8_transpose(weight.qdata)
             transposes.pop()
-    assert len(transposes) == (1 if kept else 3) and bool(weight.kept_transpose) == kept
+    assert len(transposes) == (1 if kept else 3) and (weight.kept_transpose[0] is not None) == kept
     assert not any(s.kept_transpose for s in slices)
     if kept:
         assert torch.equal(weight.kept_transpose[0].view(torch.uint8), uncached.view(torch.uint8))
+        assert dataclasses.replace(weight).kept_transpose == []  # a replaced weight decides afresh
     assert all(torch.equal(g, grads[0]) for g in grads)
+
+
+@pytest.mark.parametrize(("rows", "kept"), [((14, 15, 14), True), ((15, 14, 14), False)])
+def test_the_first_input_gradient_decides_whether_the_transposed_codes_are_kept(monkeypatch, rows, kept):
+    """The forward decides nothing; the weight's first backward decides once for the run (14 rows at a threshold of 14
+    keep the codes, 15 do not), and later backwards of other row counts follow it, so the codes never appear after the
+    first step; the input gradients equal those of a weight that transposes at every backward."""
+    monkeypatch.setattr(fp8, "_TRANSPOSE_CACHE_TOKENS", 14)
+    transposes = _spied(monkeypatch, "fp8_transpose")
+    torch.manual_seed(7)
+    weight = quantize_weight_128x128(torch.randn(384, 256) * 0.05)
+    fresh = dataclasses.replace(weight)  # the same codes, an empty decision of its own
+    fresh.kept_transpose.append(None)  # decided: transpose at every backward
+    for step, count in enumerate(rows):
+        x = torch.randn(count, 256)
+        leaf, other = x.clone().requires_grad_(), x.clone().requires_grad_()
+        out = frozen_fp8_linear(leaf, weight)
+        assert step or weight.kept_transpose == [], "the forward must not decide"
+        out.sum().backward()
+        frozen_fp8_linear(other, fresh).sum().backward()
+        assert torch.equal(leaf.grad, other.grad)
+    assert (weight.kept_transpose[0] is not None) == kept
+    assert len(transposes) == (1 if kept else 3) + 3  # this weight's, then the fresh weight's three
 
 
 def _spied(monkeypatch, name: str) -> list[int]:
@@ -334,11 +359,16 @@ if not torch.equal(fp8.fp8_transpose(codes).view(torch.uint8), codes.t().contigu
 # Every byte value, both sides of the word kernel's condition (N and K multiples of 4) and of its tiles dividing the
 # matrix (the interpreter's 16-row x 4-word tiles): 32 x 16 and 16 x 32 bytes take the unmasked word kernel, 20 x 36
 # and 52 x 4 the masked one with tiles cut at both edges, 6 x 10 the byte kernel.
-for shape in ((32, 16), (16, 32), (20, 36), (52, 4), (6, 10)):
+for shape in ((32, 16), (16, 32), (20, 36), (36, 20), (4, 8), (52, 4), (6, 10)):
     raw = torch.randint(0, 256, shape, dtype=torch.uint8)
     got = fp8.fp8_transpose(raw.view(torch.float8_e4m3fn))
     if not (got.is_contiguous() and torch.equal(got.view(torch.uint8), raw.t().contiguous())):
         findings.append(f"transpose {shape}")
+# A matrix that does not start on a 32-bit word (one byte into its storage) takes the byte kernel.
+raw = torch.randint(0, 256, (17 * 16,), dtype=torch.uint8)[1:257].view(16, 16)
+got = fp8.fp8_transpose(raw.view(torch.float8_e4m3fn))
+if not torch.equal(got.view(torch.uint8), raw.t().contiguous()):
+    findings.append("transpose of a matrix off a word boundary")
 
 
 def epilogue_findings(label, fused, plain_out, args, grads):

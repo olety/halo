@@ -33,7 +33,7 @@ _INTERPRETED = os.environ.get("TRITON_INTERPRET") == "1"
 # the transposes cost the same at every token count (the whole frozen base, 25 GB of codes on Glimmer, each step), so
 # they weigh most where the step is short and the activations leave memory free; 0 transposes at every backward.
 TRANSPOSE_CACHE_SWITCH = "HALO_FUSED_LORA_BLOCK_FP8_TRANSPOSE_CACHE_TOKENS"
-TRANSPOSE_CACHE_TOKENS_DEFAULT = 4096
+TRANSPOSE_CACHE_TOKENS_DEFAULT = 2048
 _TRANSPOSE_CACHE_TOKENS = env_non_negative_int(TRANSPOSE_CACHE_SWITCH, TRANSPOSE_CACHE_TOKENS_DEFAULT)
 
 
@@ -72,7 +72,7 @@ class FrozenFP8Weight:
     """A frozen ``[out_features, in_features]`` weight held once as E4M3 ``qdata`` (contiguous ``[N, K]``) with its
     128x128 decoding scales laid out for both GEMMs: ``scale_fwd`` ``[round_up(KB, 4), NB]`` for ``x @ W.T`` and
     ``scale_bwd`` ``[round_up(NB, 4), KB]`` for ``dy @ W`` (``KB``, ``NB``: the 128-blocks along K and N).
-    ``kept_transpose`` holds the contiguous ``[K, N]`` codes once an input gradient kept them
+    ``kept_transpose`` holds the contiguous ``[K, N]`` codes once the first input gradient kept them
     (:func:`input_gradient_codes`)."""
 
     qdata: torch.Tensor
@@ -81,7 +81,9 @@ class FrozenFP8Weight:
     out_features: int
     in_features: int
     out_dtype: torch.dtype
-    kept_transpose: list[torch.Tensor] = field(default_factory=list, compare=False, repr=False)
+    # Empty until the first input gradient decides: then ``[codes]`` (kept) or ``[None]`` (transpose at every backward).
+    # Not an init field, so ``dataclasses.replace`` gives the new weight an empty list of its own.
+    kept_transpose: list[torch.Tensor | None] = field(default_factory=list, init=False, compare=False, repr=False)
 
     @property
     def nbytes(self) -> int:
@@ -396,7 +398,8 @@ def fp8_transpose(qdata: torch.Tensor) -> torch.Tensor:
         return qdata.t().contiguous()
     n, k = qdata.shape
     out = torch.empty((k, n), device=qdata.device, dtype=torch.uint8)
-    if n % 4 == 0 and k % 4 == 0:
+    # 32-bit words need the matrix to start on a word: a weight's codes do (fresh, or 128-row slices of a fresh one)
+    if n % 4 == 0 and k % 4 == 0 and qdata.is_contiguous() and qdata.data_ptr() % 4 == 0:
         block_n, block_kw = (16, 4) if _INTERPRETED else (128, 32)
         _transpose_words_kernel[(triton.cdiv(n, block_n), triton.cdiv(k // 4, block_kw))](
             qdata.view(torch.uint8).view(torch.int32), out.view(torch.int32), n, n // 4, k // 4, BN=block_n,
@@ -412,15 +415,16 @@ def fp8_transpose(qdata: torch.Tensor) -> torch.Tensor:
 
 def input_gradient_codes(weight: FrozenFP8Weight, rows: int) -> torch.Tensor:
     """The column-major ``[N, K]`` operand of ``dy @ W`` for an input gradient of ``rows`` tokens: the weight's codes
-    transposed by :func:`fp8_transpose`, at every call, or once, kept on the weight, when ``rows`` is at most
-    ``HALO_FUSED_LORA_BLOCK_FP8_TRANSPOSE_CACHE_TOKENS`` (the run's tokens per forward fix ``rows``, so a run keeps all
-    of its weights' or none; the kept codes are made in the first step's backward, before the checkpointing plan
-    measures the step it prices). The same bytes either way."""
+    transposed by :func:`fp8_transpose`. The weight's FIRST input gradient decides, once: at most
+    ``HALO_FUSED_LORA_BLOCK_FP8_TRANSPOSE_CACHE_TOKENS`` rows keeps its transposed codes for every later backward, more
+    transposes at every backward. So the kept codes are made in the first step's backward, before the checkpointing
+    plan measures the step it prices (step 2), whatever later steps' token counts are. The frozen codes never change,
+    and autograd runs this backward on the stream that made them. The same bytes either way."""
     if weight.kept_transpose:
-        return weight.kept_transpose[0].t()
+        kept = weight.kept_transpose[0]
+        return (kept if kept is not None else fp8_transpose(weight.qdata)).t()
     transposed = fp8_transpose(weight.qdata)
-    if rows <= _TRANSPOSE_CACHE_TOKENS:
-        weight.kept_transpose.append(transposed)
+    weight.kept_transpose.append(transposed if rows <= _TRANSPOSE_CACHE_TOKENS else None)
     return transposed.t()
 
 
