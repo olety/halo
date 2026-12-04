@@ -476,6 +476,7 @@ def test_a_host_that_cannot_build_the_encoder_keeps_the_rust_backend_with_a_warn
         broken.write_text("int bpe_build(;\n")
         monkeypatch.setattr(byte_level_bpe, "_SOURCE", broken)
     byte_level_bpe._compiled_library.cache_clear()
+    monkeypatch.setattr(byte_level_bpe, "_compile", None)
     try:
         with caplog.at_level(logging.WARNING, logger=byte_level_bpe.__name__):
             assert resolve_byte_level_bpe_encoder(tokenizer) is None

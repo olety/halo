@@ -38,6 +38,9 @@ _BPE_SETTINGS = {"type": "BPE", "dropout": None, "byte_fallback": False, "ignore
 _SOURCE = Path(__file__).with_suffix(".c")
 # The encoder builds prebuild_byte_level_bpe_encoder started; the next resolve or join takes them.
 _prebuilds: list["_Prebuild"] = []
+# The compile of byte_level_bpe.c: started once per process (start_byte_level_bpe_compile), read by every build.
+_compile_lock = threading.Lock()
+_compile: concurrent.futures.Future | None = None
 _P, _I64, _I32 = ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32
 _SIGNATURES = {
     "bpe_build": (_P, [_P, _P, _P, _P, _I64, _P, _P, _I32]),
@@ -90,29 +93,36 @@ def _adds_ids_without_specials(processor: dict | None) -> bool:
 
 def _unsupported_reason(spec: dict) -> str | None:
     """Why the tokenizer serialized as ``spec`` is not one the C encoder reproduces id for id, or None."""
+    return _gate(spec)[0]
+
+
+def _gate(spec: dict) -> tuple[str | None, np.ndarray | None]:
+    """:func:`_unsupported_reason`, and the merge ids it read on the way (None until it reads them), so a build reads
+    them once."""
     # Truncation and padding set on the backend need no refusal: encode_texts clears both before every encode.
     model, pre = spec["model"], spec.get("pre_tokenizer") or {}
     steps, vocab = pre.get("pretokenizers") or [], model["vocab"]
     if spec.get("normalizer") not in (None, {"type": "NFC"}):
-        return f"its normalizer {spec['normalizer'].get('type')} is neither NFC nor absent"
+        return f"its normalizer {spec['normalizer'].get('type')} is neither NFC nor absent", None
     shaped = pre.get("type") == "Sequence" and len(steps) == 2
     if not shaped or any(
         step.get(k) != v for step, want in zip(steps, _PRE_TOKENIZER_STEPS, strict=True) for k, v in want.items()
     ):
-        return "its pre-tokenizer is not Qwen2's regex Split followed by a ByteLevel without its own regex"
+        return "its pre-tokenizer is not Qwen2's regex Split followed by a ByteLevel without its own regex", None
     if any(model.get(k) != v for k, v in _BPE_SETTINGS.items()) or model.get("continuing_subword_prefix"):
-        return "its model is not a plain BPE (dropout, byte fallback, ignored merges or a subword prefix)"
+        return "its model is not a plain BPE (dropout, byte fallback, ignored merges or a subword prefix)", None
     if model.get("end_of_word_suffix") or not set(_byte_characters()) <= vocab.keys():
-        return "its BPE appends an end-of-word suffix or lacks a byte"
-    if _merge_ids(model) is None:
-        return "a merge names a token outside its vocabulary"
+        return "its BPE appends an end-of-word suffix or lacks a byte", None
+    merges = _merge_ids(model)
+    if merges is None:
+        return "a merge names a token outside its vocabulary", None
     if any(added["normalized"] for added in spec["added_tokens"]):
-        return "it matches an added token after normalization"
+        return "it matches an added token after normalization", merges
     if not 0 <= min(vocab.values()) <= max(vocab.values()) <= np.iinfo(np.int32).max:
-        return "its vocabulary holds ids outside int32"
+        return "its vocabulary holds ids outside int32", merges
     if _adds_ids_without_specials(spec.get("post_processor")):
-        return "its post-processor changes a sequence's ids with special tokens off"
-    return None
+        return "its post-processor changes a sequence's ids with special tokens off", merges
+    return None, merges
 
 
 @functools.cache
@@ -131,6 +141,24 @@ def _compiled_library() -> ctypes.CDLL:
     return library
 
 
+def start_byte_level_bpe_compile() -> concurrent.futures.Future:
+    """Starts compiling the C encoder on a thread, once per process, so a later build finds it compiled; the future
+    holds the library, or the compile's OSError or CalledProcessError."""
+    global _compile
+    with _compile_lock:
+        if _compile is None:
+            _compile = concurrent.futures.Future()
+            threading.Thread(target=_run_compile, args=(_compile,), name="byte-level-bpe-compile", daemon=True).start()
+        return _compile
+
+
+def _run_compile(compiled: concurrent.futures.Future) -> None:
+    try:
+        compiled.set_result(_compiled_library())
+    except (OSError, subprocess.CalledProcessError) as exc:
+        compiled.set_exception(exc)
+
+
 def _added_tokens(tokenizer: PreTrainedTokenizer) -> list[tuple[int, str, bool]]:
     """The tokenizer's added tokens as the encoder reads them: id, content, and whether matched after normalization."""
     decoder = tokenizer.backend_tokenizer.get_added_tokens_decoder()
@@ -141,7 +169,7 @@ def _addresses(*arrays: np.ndarray) -> list[int]:
     return [array.ctypes.data for array in arrays]
 
 
-def _encoder_tables(spec: dict) -> dict:
+def _encoder_tables(spec: dict, merges: np.ndarray | None = None) -> dict:
     """The arrays the C model is built from, of a tokenizer serialization the gate passed. A vocabulary entry holding a
     character outside the byte table reads as other bytes; the C side keeps a token only where those bytes' own BPE
     gives its id, so the token table holds exact ids either way."""
@@ -150,7 +178,7 @@ def _encoder_tables(spec: dict) -> dict:
     tokens = "".join(vocab).translate(_BYTE_OF_CHARACTER).encode("latin-1", "replace")
     return {
         "byte_ids": np.array([vocab[character] for character in _byte_characters()], np.int32),
-        "merges": _merge_ids(spec["model"]).astype(np.int32),
+        "merges": (_merge_ids(spec["model"]) if merges is None else merges).astype(np.int32),
         "added": np.frombuffer(b"".join(contents) + b"\0", np.uint8),
         "added_offsets": np.array([0, *itertools.accumulate(map(len, contents))], np.int32),
         "tokens": np.frombuffer(tokens + b"\0", np.uint8),
@@ -238,19 +266,19 @@ class ByteLevelBpeEncoder:
 
 def _build_encoder(tokenizer: PreTrainedTokenizer, serialized: str | None) -> tuple[ByteLevelBpeEncoder | None, str]:
     """The encoder of ``tokenizer`` serialized as ``serialized`` (None: not a stock fast tokenizer), or why none. The
-    gate runs first; the compiler only then, on a thread, while the tables are made."""
+    gate runs first; then the tables, while the compile :func:`start_byte_level_bpe_compile` started (or starts now)
+    runs on its thread."""
     spec = json.loads(serialized) if serialized is not None else None
-    reason = _unsupported_reason(spec) if spec else f"{type(tokenizer).__name__} is not a stock fast tokenizer"
+    reason, merges = _gate(spec) if spec else (f"{type(tokenizer).__name__} is not a stock fast tokenizer", None)
     if reason is not None:
         return None, reason
-    with concurrent.futures.ThreadPoolExecutor(1) as pool:
-        library = pool.submit(_compiled_library)
-        tables, identity = _encoder_tables(spec), hashlib.md5(serialized.encode()).hexdigest()
-        try:
-            return ByteLevelBpeEncoder(tokenizer, tables, library.result(), identity), ""
-        except (OSError, AttributeError, subprocess.CalledProcessError) as exc:
-            lines = (getattr(exc, "stderr", None) or "").strip().splitlines()
-            return None, f"byte_level_bpe.c did not build ({lines[0] if lines else exc})"
+    library = start_byte_level_bpe_compile()
+    tables, identity = _encoder_tables(spec, merges), hashlib.md5(serialized.encode()).hexdigest()
+    try:
+        return ByteLevelBpeEncoder(tokenizer, tables, library.result(), identity), ""
+    except (OSError, AttributeError, subprocess.CalledProcessError) as exc:
+        lines = (getattr(exc, "stderr", None) or "").strip().splitlines()
+        return None, f"byte_level_bpe.c did not build ({lines[0] if lines else exc})"
 
 
 def _serialized(tokenizer: PreTrainedTokenizer) -> str | None:
