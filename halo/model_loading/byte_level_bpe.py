@@ -575,7 +575,10 @@ class ByteLevelBpeEncoder:
         return encoded, longest
 
     def _holds_added_token(self, text: str) -> bool:
-        return not self._added_first.isdisjoint(text) and any(content in text for content in self._added_contents)
+        # A substring search per first character: set.isdisjoint would walk the text one character object at a time.
+        if not any(first in text for first in self._added_first):
+            return False
+        return any(content in text for content in self._added_contents)
 
     def __reduce__(self):
         return resolve_byte_level_bpe_encoder, (self._tokenizer,)
