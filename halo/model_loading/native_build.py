@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 
-from halo.env import ENCODER_HUGE_PAGES, fast_path_on
+from halo.env import ENCODER_HUGE_PAGES, env_flag
 
 # A transparent huge page: an id buffer this large or larger starts on its boundary, advised to the kernel as huge.
 _HUGE_PAGE_BYTES = 2 << 20
@@ -158,12 +158,13 @@ def row_texts(rows: np.ndarray) -> list[str]:
 
 
 def id_buffer(count: int) -> np.ndarray:
-    """An uninitialised int32 array of ``count`` ids for an encoder's C threads to write. From 2 MiB up it is a private
-    anonymous mapping that starts on a huge-page boundary and is advised MADV_HUGEPAGE, so the threads' first writes
-    fault 2 MiB pages rather than 4 KiB ones (a kernel that refuses the advice leaves plain pages); below that, where the
-    platform has no such advice, or where ``HALO_ENCODER_HUGE_PAGES`` is off, it is np.empty's. Freed with the array."""
+    """An uninitialised int32 array of ``count`` ids for an encoder's C threads to write. With ``HALO_ENCODER_HUGE_PAGES``
+    set true and from 2 MiB up it is a private anonymous mapping that starts on a huge-page boundary and is advised
+    MADV_HUGEPAGE, so the threads' first writes fault 2 MiB pages rather than 4 KiB ones (a kernel that refuses the advice
+    leaves plain pages); unset (the default), below 2 MiB, or where the platform has no such advice, it is np.empty's.
+    Freed with the array."""
     advice = getattr(mmap, "MADV_HUGEPAGE", None)
-    if 4 * count < _HUGE_PAGE_BYTES or advice is None or not fast_path_on(ENCODER_HUGE_PAGES):
+    if 4 * count < _HUGE_PAGE_BYTES or advice is None or not env_flag(ENCODER_HUGE_PAGES):
         return np.empty(count, np.int32)
     region = mmap.mmap(-1, 4 * count + _HUGE_PAGE_BYTES, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
     start = -np.frombuffer(region, np.uint8, 1).ctypes.data % _HUGE_PAGE_BYTES

@@ -146,7 +146,7 @@ def _platform(**overrides) -> types.SimpleNamespace:
 
 
 def test_an_id_buffer_from_2_mib_starts_on_a_huge_page_and_holds_what_is_written(monkeypatch):
-    monkeypatch.delenv(env.ENCODER_HUGE_PAGES, raising=False)
+    monkeypatch.setenv(env.ENCODER_HUGE_PAGES, "1")
     count = (2 << 20) // 4
     buffer = id_buffer(count)
     assert buffer.dtype == np.int32 and buffer.shape == (count,) and buffer.flags.writeable
@@ -157,8 +157,13 @@ def test_an_id_buffer_from_2_mib_starts_on_a_huge_page_and_holds_what_is_written
     assert id_buffer(count - 1).flags.owndata, "under 2 MiB, numpy's"
 
 
-def test_an_id_buffer_takes_plain_memory_where_the_advice_is_refused_missing_or_switched_off(monkeypatch):
+def test_an_id_buffer_takes_plain_memory_unless_asked_for_huge_pages_or_where_the_advice_is_refused_or_missing(
+    monkeypatch,
+):
     count = 3 << 20
+    monkeypatch.delenv(env.ENCODER_HUGE_PAGES, raising=False)
+    assert id_buffer(count).flags.owndata, "off unless set true"
+    monkeypatch.setenv(env.ENCODER_HUGE_PAGES, "1")
     monkeypatch.setattr(native_build, "mmap", _platform(mmap=_RefusedAdvice, MADV_HUGEPAGE=14))
     refused = id_buffer(count)
     assert refused.shape == (count,) and not refused.flags.owndata

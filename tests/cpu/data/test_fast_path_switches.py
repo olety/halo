@@ -4,11 +4,9 @@ its method gives way to the path it replaced; a bake with every switch off gives
 import concurrent.futures
 import gc
 import logging
-import mmap
 import os
 import subprocess
 import threading
-import types
 
 import numpy as np
 import pyarrow as pa
@@ -26,14 +24,7 @@ from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.data.sources import parquet_strings
 from halo.data.sources.loading import load_dataset_from_source, load_parquet_in_memory
 from halo.env import FAST_PATH_SWITCHES, fast_path_on
-from halo.model_loading import (
-    bpe_model_json,
-    byte_level_bpe,
-    gemma_spm_bpe,
-    lazy_tokenizer,
-    native_build,
-    tokenizer_backend,
-)
+from halo.model_loading import bpe_model_json, byte_level_bpe, gemma_spm_bpe, lazy_tokenizer, tokenizer_backend
 from halo.model_loading.bpe_model_json import parse_bpe_model
 from halo.model_loading.byte_level_bpe import resolve_byte_level_bpe_encoder
 from halo.model_loading.gc_pause import cyclic_gc_paused
@@ -282,29 +273,6 @@ def test_byte_level_bpe_nfc_check_off_leaves_a_flagged_row_to_python(monkeypatch
         encode_texts(tokenizer, ["नमस्ते दुनिया", "plain"]), []
     )
     assert calls == ["नमस्ते दुनिया"]
-
-
-def _on_mapped_memory(ids: np.ndarray) -> bool:
-    while isinstance(ids.base, np.ndarray):
-        ids = ids.base
-    # np.frombuffer keeps a memoryview of the mapping as its base.
-    owner = ids.base.obj if isinstance(ids.base, memoryview) else ids.base
-    return isinstance(owner, mmap.mmap)
-
-
-def test_encoder_huge_pages_off_encodes_into_numpy_buffers_with_the_same_ids(monkeypatch):
-    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
-    encoder = resolve_byte_level_bpe_encoder(tokenizer)
-    # About 7 MB of text on one thread: four row ranges, each with an id buffer past 2 MiB.
-    column = pa.array([text for text in _TEXTS if text] * 400, pa.large_string())
-    huge = encoder.encode_column(column, [tokenizer.eos_token_id], None, 1)
-    assert any(_on_mapped_memory(ids) for ids, _ in huge) == hasattr(mmap, "MADV_HUGEPAGE")
-    _off(monkeypatch, env.ENCODER_HUGE_PAGES)
-    monkeypatch.setattr(native_build, "mmap", types.SimpleNamespace(MADV_HUGEPAGE=14, mmap=_never))
-    plain = encoder.encode_column(column, [tokenizer.eos_token_id], None, 1)
-    assert not any(_on_mapped_memory(ids) for ids, _ in plain) and len(huge) == len(plain)
-    for (ids, offsets), (plain_ids, plain_offsets) in zip(huge, plain, strict=True):
-        assert np.array_equal(ids, plain_ids) and np.array_equal(offsets, plain_offsets)
 
 
 def test_bpe_model_json_off_reads_the_model_with_json_loads(monkeypatch):

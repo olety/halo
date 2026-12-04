@@ -177,7 +177,6 @@ GEMMA_PIECE_CACHE = "HALO_GEMMA_PIECE_CACHE"
 BYTE_LEVEL_BPE_WORD_CACHE = "HALO_BYTE_LEVEL_BPE_WORD_CACHE"
 BYTE_LEVEL_BPE_NFC_CHECK = "HALO_BYTE_LEVEL_BPE_NFC_CHECK"
 NATIVE_COMPILE_UNITS = "HALO_NATIVE_COMPILE_UNITS"
-ENCODER_HUGE_PAGES = "HALO_ENCODER_HUGE_PAGES"
 BPE_MODEL_JSON = "HALO_BPE_MODEL_JSON"
 TOKENIZER_SIGNER_PROCESS = "HALO_TOKENIZER_SIGNER_PROCESS"
 TEXT_BATCH_MAP = "HALO_TEXT_BATCH_MAP"
@@ -200,7 +199,6 @@ FAST_PATH_SWITCHES = (
     BYTE_LEVEL_BPE_WORD_CACHE,
     BYTE_LEVEL_BPE_NFC_CHECK,
     NATIVE_COMPILE_UNITS,
-    ENCODER_HUGE_PAGES,
     BPE_MODEL_JSON,
     TOKENIZER_SIGNER_PROCESS,
     TEXT_BATCH_MAP,
@@ -223,6 +221,11 @@ def fast_path_on(switch: str) -> bool:
         _switched_off.add(switch)
         logger.info(f"{switch} is off: its fast path gives way to the path it replaced.")
     return on
+
+
+# Off unless set true, and not a fast-path switch: the C encoders' id buffers as huge-page mappings
+# (``native_build.id_buffer``). On or off, the rows come out the same.
+ENCODER_HUGE_PAGES = "HALO_ENCODER_HUGE_PAGES"
 
 
 # Toolkit scratch only (HF caches follow HF_HOME); ``or`` stops an exported-empty value resolving against the cwd.

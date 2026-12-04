@@ -6,6 +6,7 @@ a Gemma tokenizer handed to the Gemma encoder, and the warning that keeps the Ru
 import itertools
 import json
 import logging
+import mmap
 import os
 import pickle
 import random
@@ -25,6 +26,7 @@ from datasets import Dataset
 from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors, trainers
 from transformers import PreTrainedTokenizerFast
 
+from halo import env
 from halo.data.pipeline import text_rows
 from halo.data.pipeline.map_cache_key import map_cache_file_name, stamp_cache_key, transform_cache_name
 from halo.data.preprocessed import tokenization
@@ -855,6 +857,29 @@ def test_a_compile_group_names_each_of_its_units_once_in_its_mask(monkeypatch):
     monkeypatch.setattr(byte_level_bpe, "start_c_library_compile", lambda *args: compiles.append(args[3]))
     byte_level_bpe.start_byte_level_bpe_compile("qwen2")
     assert [flag for flag, _ in compiles[0]] == ["-DBPE_UNITS=2", "-DBPE_UNITS=516"]
+
+
+def _on_mapped_memory(ids: np.ndarray) -> bool:
+    while isinstance(ids.base, np.ndarray):
+        ids = ids.base
+    # np.frombuffer keeps a memoryview of the mapping as its base.
+    owner = ids.base.obj if isinstance(ids.base, memoryview) else ids.base
+    return isinstance(owner, mmap.mmap)
+
+
+def test_huge_page_id_buffers_are_off_unless_set_and_hold_the_ids_plain_buffers_hold(tokenizer, monkeypatch):
+    encoder = resolve_byte_level_bpe_encoder(tokenizer)
+    # About 7 MB of text on one thread: four row ranges, each with an id buffer past 2 MiB.
+    texts = [f"w{n % 13} said: it's {n} times naïve — “yes” 中文 {'x' * (n % 40)}" for n in range(300)]
+    column = pa.array(texts * 400, pa.large_string())
+    monkeypatch.delenv(env.ENCODER_HUGE_PAGES, raising=False)
+    plain = encoder.encode_column(column, [tokenizer.eos_token_id], None, 1)
+    assert not any(_on_mapped_memory(ids) for ids, _ in plain)
+    monkeypatch.setenv(env.ENCODER_HUGE_PAGES, "1")
+    huge = encoder.encode_column(column, [tokenizer.eos_token_id], None, 1)
+    assert any(_on_mapped_memory(ids) for ids, _ in huge) == hasattr(mmap, "MADV_HUGEPAGE") and len(huge) == len(plain)
+    for (ids, offsets), (plain_ids, plain_offsets) in zip(huge, plain, strict=True):
+        assert np.array_equal(ids, plain_ids) and np.array_equal(offsets, plain_offsets)
 
 
 if __name__ == "__main__":
