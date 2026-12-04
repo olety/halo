@@ -36,8 +36,8 @@ from halo.data.pipeline.map_cache_key import (
 )
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
 from halo.data.sources.dataset_cache import publish_cached_download
-from halo.env import UNKEYED_SCRATCH_TRANSFORMS, env_int, fast_path_on
-from halo.hardware import available_cpu_count
+from halo.env import SCRATCH_TRANSFORM_IN_MEMORY, UNKEYED_SCRATCH_TRANSFORMS, env_int, fast_path_on
+from halo.hardware import available_cpu_count, available_memory_bytes
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
@@ -511,19 +511,28 @@ def coordinated_dataset_transform(
     cache_key_extras: dict | str | Callable[[], dict | str],
     *,
     write_shards: int = 1,
+    hold_in_memory: bool = False,
 ) -> Dataset:
     """COLLECTIVE: run a transform that cannot take a cache file (TRL's ``_prepare_dataset``, whose maps key random
     fingerprints) once per filesystem scope, publishing it for other ranks and later runs. ``transform`` runs on the
     load rank alone, so it issues no collective. Above 1, ``write_shards`` writes the result as that many files (at
     most one per row) on as many threads. ``cache_key_extras``: the extras, or their fingerprint taken before
     (:func:`transform_cache_name`), or a callable returning either, called only where the transform takes a key
-    (:func:`transform_takes_key`); elsewhere it is named afresh."""
+    (:func:`transform_takes_key`); elsewhere it is named afresh. Where it takes none and ``hold_in_memory`` (a caller
+    that needs no files), a result held in memory that :func:`memory_holds` is returned as it is, unwritten
+    (``HALO_SCRATCH_TRANSFORM_IN_MEMORY``); otherwise that result is written as any other."""
     run_token = broadcast_from_rank0(uuid.uuid4().hex)
     if transform_takes_key():
         extras = cache_key_extras() if callable(cache_key_extras) else cache_key_extras
         name = transform_cache_name(operation_name, dataset, extras, run_token)
     else:
         name = f"transform-{run_token}"
+        if hold_in_memory and fast_path_on(SCRATCH_TRANSFORM_IN_MEMORY):
+            made = transform()
+            if memory_holds(made):
+                stamp_cache_key(made, name)
+                return made
+            transform = functools.partial(_made, made)
     target = os.path.join(ensure_cache_dir(), name)
 
     def prepare_into(tmp_path: str) -> None:
@@ -550,6 +559,24 @@ def coordinated_dataset_transform(
     result = run_load_rank_first(publish_and_load, operation_name)
     stamp_cache_key(result, os.path.basename(target))
     return result
+
+
+# The share of the memory still available that rows held in memory, unwritten, may take: the rest stays for the work
+# after them.
+_HELD_MEMORY_SHARE = 4
+
+
+def memory_holds(dataset: Dataset) -> bool:
+    """Whether ``dataset``'s rows may stay in memory, unwritten: held in memory (no cache file, no indices mapping) and
+    at most a quarter of the memory still available."""
+    if dataset.cache_files or dataset._indices is not None:
+        return False
+    available = available_memory_bytes()
+    return available is not None and dataset.data.nbytes <= available // _HELD_MEMORY_SHARE
+
+
+def _made(dataset: Dataset) -> Dataset:
+    return dataset
 
 
 def coordinated_map_and_filter(

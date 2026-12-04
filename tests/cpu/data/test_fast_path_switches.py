@@ -9,12 +9,13 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from datasets import Dataset
 
 from halo import env
 from halo.data.pipeline import coordinated_map
 from halo.data.pipeline.coordinated_map import scratch_dataset_maps
 from halo.data.pipeline.map_cache_key import kwargs_fingerprint
-from halo.data.preprocessed import prepare_dataset_tool, tokenization
+from halo.data.preprocessed import preparation, prepare_dataset_tool, tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.data.sources import parquet_strings
@@ -403,6 +404,50 @@ def test_unkeyed_scratch_transforms_off_keys_the_one_call_bake_inside_a_scratch_
     monkeypatch.setattr(tokenization, "_EarlyCacheKey", early_key)
     _off(monkeypatch, env.UNKEYED_SCRATCH_TRANSFORMS)
     assert _bake_in_scratch(path, tokenizer, tmp_path / "scratch-off") == unkeyed and taken
+
+
+def _scratch_bake(path: str, tokenizer, scratch, **kwargs) -> tuple:
+    """The bake's rows, features and format inside a scratch scope, and whether they were held unwritten."""
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=2)
+    source = (load_parquet_in_memory(path) or load_dataset_from_source(path))["train"]
+    with scratch_dataset_maps(str(scratch)):
+        tokenized = tokenize_dataset(source, tokenizer, config, **kwargs)
+        return (list(tokenized["input_ids"]), tokenized.features, tokenized.format), not tokenized.cache_files
+
+
+def test_scratch_transform_in_memory_holds_the_one_call_bake_unwritten_where_it_may(tmp_path, monkeypatch):
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    path = _source(tmp_path)
+    held, unwritten = _scratch_bake(path, tokenizer, tmp_path / "scratch-held")
+    assert unwritten
+    assert _scratch_bake(path, tokenizer, tmp_path / "scratch-files", keep_rows_in_memory=False) == (held, False)
+    monkeypatch.setattr(coordinated_map, "available_memory_bytes", lambda: 4 * 1024)
+    assert _scratch_bake(path, tokenizer, tmp_path / "scratch-small") == (held, False)
+    monkeypatch.setattr(coordinated_map, "available_memory_bytes", lambda: None)
+    assert _scratch_bake(path, tokenizer, tmp_path / "scratch-unknown") == (held, False)
+
+
+def test_scratch_transform_in_memory_off_writes_the_one_call_bake_and_reads_it_back(tmp_path, monkeypatch):
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    path = _source(tmp_path)
+    held, unwritten = _scratch_bake(path, tokenizer, tmp_path / "scratch-on")
+    _off(monkeypatch, env.SCRATCH_TRANSFORM_IN_MEMORY)
+    assert unwritten and _scratch_bake(path, tokenizer, tmp_path / "scratch-off") == (held, False)
+
+
+def test_a_keyed_bake_is_never_held_in_memory(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=2)
+    source = (load_parquet_in_memory(_source(tmp_path)) or load_dataset_from_source(_source(tmp_path)))["train"]
+    assert tokenize_dataset(source, load_cached_tokenizer(QWEN3_0_6B), config).cache_files
+
+
+def test_the_bake_keeps_its_tokenized_rows_in_files(monkeypatch):
+    seen = []
+    monkeypatch.setattr(preparation, "tokenize_dataset", lambda rows, *args, **kwargs: seen.append(kwargs) or rows)
+    config = PreprocessingConfig(model_name_or_path="test/model", mode="text")
+    preparation._tokenize_splits({"train": Dataset.from_dict({"text": ["a b"]})}, None, config, None)
+    assert [kwargs["keep_rows_in_memory"] for kwargs in seen] == [False]
 
 
 if __name__ == "__main__":

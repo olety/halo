@@ -334,6 +334,7 @@ def _bake_in_one_call(
     config: PreprocessingConfig,
     split_name: str,
     early_key: "_EarlyCacheKey | None" = None,
+    keep_rows_in_memory: bool = False,
 ) -> Dataset:
     """The batch map's rows, baked by the load rank in one call on the map's worker count of threads and written to
     the cache as one file per thread (one file where ``HALO_BAKE_WRITE_SHARDS`` is off), keyed by the input, the
@@ -345,7 +346,9 @@ def _bake_in_one_call(
         return early_key.fingerprint() if early_key is not None else _one_call_key_extras(tokenizer, config)
 
     shards = threads if fast_path_on(BAKE_WRITE_SHARDS) else 1
-    return coordinated_dataset_transform(dataset, bake, f"tokenizing {split_name}", extras, write_shards=shards)
+    return coordinated_dataset_transform(
+        dataset, bake, f"tokenizing {split_name}", extras, write_shards=shards, hold_in_memory=keep_rows_in_memory
+    )
 
 
 def _one_call_knobs(config: PreprocessingConfig) -> dict:
@@ -396,10 +399,13 @@ def tokenize_dataset(
     split_name: str = "train",
     *,
     eos_token_ids: frozenset[int] | None = None,
+    keep_rows_in_memory: bool = True,
 ) -> Dataset:
     """Input_ids and attention_mask, plus labels under ``train_on_completions_only``; resolves unset terminators.
     Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
-    the baked rows renders none of them."""
+    the baked rows renders none of them. In a single-process scratch scope the one-call bake's rows stay in memory,
+    unwritten, where they fit (``coordinated_dataset_transform``'s ``hold_in_memory``); ``keep_rows_in_memory=False``
+    keeps them in cache files for a caller that reads them by path."""
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
     if config.mode != "text" and eos_token_ids is None:
@@ -442,7 +448,7 @@ def tokenize_dataset(
     num_proc = resolve_map_num_proc(config.num_proc)
     # Every rank takes the path the others take, so their coordinated operations stay in step.
     if batched and rank_consensus(one_call_reason is None).all_ok:
-        tokenized = _bake_in_one_call(dataset, tokenizer, encoder, config, split_name, early_key)
+        tokenized = _bake_in_one_call(dataset, tokenizer, encoder, config, split_name, early_key, keep_rows_in_memory)
     else:
         tokenized = coordinated_map(
             file_backed(dataset, num_proc),

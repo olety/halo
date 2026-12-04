@@ -1,5 +1,6 @@
 """Offline dataset preparation: tokenize, optionally pack, then save or shard the artifact beside its stamp."""
 
+import functools
 import logging
 import os
 from dataclasses import asdict
@@ -124,7 +125,10 @@ def _tokenize_splits(
     config: PreprocessingConfig,
     eos_token_ids: frozenset[int] | None,
 ) -> dict[str, Dataset]:
-    tokenize = tokenize_vlm_dataset if config.is_vlm else tokenize_dataset
+    # The bake keeps its tokenized rows in cache files: the artifact is made from them and the pack reads them by path.
+    tokenize = (
+        tokenize_vlm_dataset if config.is_vlm else functools.partial(tokenize_dataset, keep_rows_in_memory=False)
+    )
     tokenized = {}
     for split, split_data in splits.items():
         if split_data is None:
