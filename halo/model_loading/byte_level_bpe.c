@@ -24,17 +24,17 @@
 #define BPE_FAMILY_CASED 1
 #endif
 
-/* The translation unit a compile holds: byte_level_bpe.py compiles the units of a build at once and links them, so the
- * build waits for its slowest unit, not for their sum. BPE_UNIT 0 (unset) holds everything, as one unit; 1 the range
- * encoder, the chunk pool and its workers; 2 the model build; 3 the Qwen2 ASCII lexer; 4 the Qwen2 Unicode lexer; 5 the
- * cased family's ASCII lexers; 6 o200k's Unicode lexer; 7 Tekken's; 8 the vocabulary's build and check; 9 the merge and
- * the shared long-word cache. Every unit holds the shared helpers, and the compiler emits only those its own code
- * calls. A function one unit defines for another (BPE_CROSS_UNIT) is a hidden symbol. */
-#ifndef BPE_UNIT
-#define BPE_UNIT 0
+/* The units a compile holds, bit u for unit u: byte_level_bpe.py compiles a build's groups of units at once and links
+ * them, so the build waits for its slowest compile, not for their sum. BPE_UNITS 0 (unset) holds everything, as one
+ * compile; unit 1 is the range encoder, the chunk pool and its workers; 2 the model build; 3 the Qwen2 ASCII lexer; 4
+ * the Qwen2 Unicode lexer; 5 the cased family's ASCII lexers; 6 o200k's Unicode lexer; 7 Tekken's; 8 the vocabulary's
+ * build and check; 9 the merge and the shared long-word cache. Every compile holds the shared helpers, and the compiler
+ * emits only those its own code calls. A function one unit defines for another (BPE_CROSS_UNIT) is a hidden symbol. */
+#ifndef BPE_UNITS
+#define BPE_UNITS 0
 #endif
-#define BPE_UNIT_HOLDS(u) (BPE_UNIT == 0 || BPE_UNIT == (u))
-#if BPE_UNIT == 0
+#define BPE_UNIT_HOLDS(u) (BPE_UNITS == 0 || ((BPE_UNITS >> (u)) & 1))
+#if BPE_UNITS == 0
 #define BPE_CROSS_UNIT static
 #else
 #define BPE_CROSS_UNIT __attribute__((visibility("hidden")))
@@ -632,7 +632,7 @@ static int bpe_worker_ensure_merge_scratch(bpe_worker_t *w, int64_t n) {
     return BPE_OK;
 }
 
-#if BPE_UNIT != 0
+#if BPE_UNITS != 0
 BPE_CROSS_UNIT int bpe_merge_word_core(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *p,
                                        int64_t n, int32_t cap_toks[BPE_L1_TOK_MAX], int32_t *cap_ntok);
 BPE_CROSS_UNIT int bpe_emit_long_word_cached(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink,
@@ -1806,7 +1806,7 @@ BPE_CROSS_UNIT int bpe_lex_tekken_unicode(
 #endif
 #endif
 
-#if BPE_UNIT != 0
+#if BPE_UNITS != 0
 #if BPE_FAMILY_QWEN2
 BPE_CROSS_UNIT int bpe_lex_qwen2_ascii_plain(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *t,
                                         int64_t n, uint8_t *fb_reason);
