@@ -258,7 +258,8 @@ def quantize_activation_1x128(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
         rows = rows.contiguous()
     if not _kernels_apply(rows):
         return quantize_activation_1x128_eager(rows)
-    (m, k), block_k, row_tile = rows.shape, 512, 4
+    # 1,024 columns x 4 rows a program: 2.9-3.1 TB/s at 16,384 rows on an H200 against 2.4-2.5 with 512 columns
+    (m, k), block_k, row_tile = rows.shape, 1024, 4
     qdata, scale_t = empty_fp8_rows(m, k, rows.device)
     _quantize_rows_kernel[(triton.cdiv(m, row_tile), triton.cdiv(k, block_k))](
         rows, qdata, scale_t, m, scale_t.shape[1], k, rows.stride(0), scale_t.shape[0], BLOCK_K=block_k,
@@ -350,13 +351,41 @@ def _transpose_bytes_kernel(src_ptr, dst_ptr, n, k, BLOCK: tl.constexpr):
     tl.store(dst_ptr + rk[:, None] * n + rn[None, :], tl.trans(tile), mask=(rk[:, None] < k) & (rn[None, :] < n))
 
 
+@triton.jit(do_not_specialize=["n_words", "k_words"])
+def _transpose_words_kernel(src_ptr, dst_ptr, n, n_words, k_words, BN: tl.constexpr, BKW: tl.constexpr):
+    """The byte transpose of a ``[N, K]`` matrix read and written as 32-bit words: ``src`` is ``[N, K / 4]`` words,
+    ``dst`` ``[K, N / 4]``. Each 4x4 byte block moves in registers (byte ``i`` of output word ``(4 kw + j, nw)`` is
+    byte ``j`` of input word ``(4 nw + i, kw)``), then the tile of words is transposed: 4-byte accesses on both sides."""
+    n0 = tl.program_id(0).to(tl.int64) * BN
+    kw = tl.program_id(1).to(tl.int64) * BKW + tl.arange(0, BKW)
+    rn = n0 + tl.arange(0, BN)
+    words = tl.load(src_ptr + rn[:, None] * k_words + kw[None, :], mask=(rn[:, None] < n) & (kw[None, :] < k_words))
+    blocks = tl.reshape(words, (BN // 4, 4, BKW))  # (output word column, its byte i, input word column)
+    shift = (tl.arange(0, 4) * 8)[None, :, None]
+    nw = n0 // 4 + tl.arange(0, BN // 4)
+    for j in tl.static_range(4):
+        # the bytes of the four words are disjoint, so their sum is their bitwise or
+        packed = tl.sum(((blocks >> (8 * j)) & 0xFF) << shift, axis=1)
+        tl.store(dst_ptr + (4 * kw[:, None] + j) * n_words + nw[None, :], tl.trans(packed),
+                 mask=(kw[:, None] < k_words) & (nw[None, :] < n_words))  # fmt: skip
+
+
 def fp8_transpose(qdata: torch.Tensor) -> torch.Tensor:
     """A contiguous ``[N, K]`` E4M3 matrix as a contiguous ``[K, N]`` copy, whose ``.t()`` is the column-major
-    ``[N, K]`` operand the input-gradient GEMM takes."""
+    ``[N, K]`` operand the input-gradient GEMM takes. Byte for byte the same copy in every form; with ``N`` and ``K``
+    multiples of 4 (every FP8 weight: :func:`quantize_weight_128x128` takes multiples of 16) it moves 32-bit words,
+    2.6-2.9x the byte kernel's rate on an H200 (3.2-3.6 against 1.2-1.3 TB/s on Glimmer's weights)."""
     if not _kernels_apply(qdata):
         return qdata.t().contiguous()
     n, k = qdata.shape
     out = torch.empty((k, n), device=qdata.device, dtype=torch.uint8)
+    if n % 4 == 0 and k % 4 == 0:
+        block_n, block_kw = (16, 4) if _INTERPRETED else (128, 32)
+        _transpose_words_kernel[(triton.cdiv(n, block_n), triton.cdiv(k // 4, block_kw))](
+            qdata.view(torch.uint8).view(torch.int32), out.view(torch.int32), n, n // 4, k // 4, BN=block_n,
+            BKW=block_kw, num_warps=4,
+        )  # fmt: skip
+        return out.view(qdata.dtype)
     block = 64 if _INTERPRETED else 128
     _transpose_bytes_kernel[(triton.cdiv(n, block), triton.cdiv(k, block))](
         qdata.view(torch.uint8), out, n, k, BLOCK=block, num_warps=4 if _INTERPRETED else 8
