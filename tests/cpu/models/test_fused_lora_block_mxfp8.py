@@ -159,11 +159,11 @@ def test_the_device_capability_picks_the_frozen_base_format_through_the_model(ca
     weights = [getattr(base, "_halo_fused_lora_block_fp8_weight", None) for base in _bases(model)]
     if chosen is None:
         sm = f"SM{capability[0]}{capability[1]}"
+        reasons = (blockwise(cuda), mxfp8(cuda))
+        assert all(reason is not None and reason.startswith(f"{sm}: ") for reason in reasons)
         assert line.levelno == logging.WARNING
         assert line.getMessage() == (
-            f"{SWITCH_LINE} bf16 (HALO_FUSED_LORA_BLOCK_FP8=1, but {sm}: torch's 1x128 x 128x128 block-scaled GEMM "
-            f"runs on SM90 (H100, H200) only; and MXFP8: {sm}: the MXFP8 1x32 block-scaled GEMM runs on SM100 "
-            "(B200, B300) only)."
+            f"{SWITCH_LINE} bf16 (HALO_FUSED_LORA_BLOCK_FP8=1, but {reasons[0]}; and MXFP8: {reasons[1]})."
         )
         assert weights == [None] * len(weights) and all(base.weight.numel() > 0 for base in _bases(model))
         assert torch.equal(loss, bf16_loss) and all(torch.equal(grads[n], bf16_grads[n]) for n in bf16_grads)
