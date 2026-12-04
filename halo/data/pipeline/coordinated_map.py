@@ -501,14 +501,15 @@ def coordinated_dataset_transform(
     dataset: Dataset,
     transform: Callable[[], Dataset],
     operation_name: str,
-    cache_key_extras: dict,
+    cache_key_extras: dict | str,
     *,
     write_shards: int = 1,
 ) -> Dataset:
     """COLLECTIVE: run a transform that cannot take a cache file (TRL's ``_prepare_dataset``, whose maps key random
     fingerprints) once per filesystem scope, publishing it for other ranks and later runs. ``transform`` runs on the
     load rank alone, so it issues no collective. Above 1, ``write_shards`` writes the result as that many files (at
-    most one per row) on as many threads."""
+    most one per row) on as many threads. ``cache_key_extras``: the extras, or their fingerprint taken before
+    (:func:`transform_cache_name`)."""
     run_token = broadcast_from_rank0(uuid.uuid4().hex)
     target = os.path.join(
         ensure_cache_dir(), transform_cache_name(operation_name, dataset, cache_key_extras, run_token)

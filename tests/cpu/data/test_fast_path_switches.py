@@ -11,6 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from halo import env
+from halo.data.pipeline.map_cache_key import kwargs_fingerprint
 from halo.data.preprocessed import prepare_dataset_tool, tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
@@ -327,6 +328,48 @@ def test_bake_write_shards_off_writes_the_one_call_bake_as_one_file(tmp_path, mo
     _off(monkeypatch, env.BAKE_WRITE_SHARDS)
     assert _bake(path, tokenizer, tmp_path / "cache-off", monkeypatch) == sharded
     assert shards == [2, 1]
+
+
+def _transform_extras(monkeypatch) -> list:
+    extras = []
+    transform = tokenization.coordinated_dataset_transform
+    monkeypatch.setattr(
+        tokenization,
+        "coordinated_dataset_transform",
+        lambda *args, **kwargs: extras.append(args[3]) or transform(*args, **kwargs),
+    )
+    return extras
+
+
+def test_early_cache_key_off_takes_the_same_key_on_the_preparing_thread(tmp_path, monkeypatch):
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    path = _source(tmp_path)
+    extras = _transform_extras(monkeypatch)
+    early = _bake(path, tokenizer, tmp_path / "cache-on", monkeypatch)
+    _off(monkeypatch, env.EARLY_CACHE_KEY)
+    monkeypatch.setattr(tokenization, "_EarlyCacheKey", _never)
+    assert _bake(path, tokenizer, tmp_path / "cache-off", monkeypatch) == early
+    taken_early, taken_after = extras
+    assert isinstance(taken_early, str) and isinstance(taken_after, dict)
+    assert taken_early == kwargs_fingerprint(taken_after)
+
+
+def test_an_early_key_taken_before_the_lazy_tokenizer_loaded_is_taken_again_once_it_has(tmp_path, monkeypatch):
+    """The key's tokenizer term changes when a lazy tokenizer loads: a fingerprint taken before is not used after."""
+    load_cached_tokenizer(QWEN3_0_6B).save_pretrained(tmp_path)
+    config = PreprocessingConfig(model_name_or_path=str(tmp_path), mode="text", text_field="text")
+    try:
+        tokenizer = prepare_dataset_tool.load_tokenizer(config)
+        assert lazy_tokenizer.is_unmaterialized_lazy_tokenizer(tokenizer)
+        early = tokenization._EarlyCacheKey(tokenizer, config)
+        early.join()
+        assert early.fingerprint() == kwargs_fingerprint(tokenization._one_call_key_extras(tokenizer, config))
+        assert tokenizer.backend_tokenizer is not None  # loads the stock tokenizer
+        assert not lazy_tokenizer.is_unmaterialized_lazy_tokenizer(tokenizer)
+        assert early.fingerprint() == kwargs_fingerprint(tokenization._one_call_key_extras(tokenizer, config))
+    finally:
+        byte_level_bpe.join_byte_level_bpe_prebuilds()
+        gc.unfreeze()
 
 
 if __name__ == "__main__":

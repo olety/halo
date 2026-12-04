@@ -341,14 +341,13 @@ def map_cache_file_name(
     return f"cache-{hashlib.md5(cache_key.encode()).hexdigest()}.arrow"
 
 
-def transform_cache_name(operation_name: str, dataset: Dataset, cache_key_extras: dict, run_token: str) -> str:
+def transform_cache_name(operation_name: str, dataset: Dataset, cache_key_extras: dict | str, run_token: str) -> str:
     """Keyed like :func:`map_cache_file_name`. An input without the toolkit's stamp keys on ``run_token`` too: its file
-    paths name neither content nor an in-memory selection, so no later run may trust a match."""
+    paths name neither content nor an in-memory selection, so no later run may trust a match. ``cache_key_extras`` is
+    the extras, or their :func:`kwargs_fingerprint` taken before: the same name either way."""
     scope = "" if getattr(dataset, CACHE_KEY_ATTR, None) else f"_run{run_token}"
-    key = (
-        f"{operation_name}_{dataset_identity_key(dataset)}_{kwargs_fingerprint(cache_key_extras)}"
-        f"_{_RENDER_LIBRARY_VERSIONS}{scope}"
-    )
+    extras = cache_key_extras if isinstance(cache_key_extras, str) else kwargs_fingerprint(cache_key_extras)
+    key = f"{operation_name}_{dataset_identity_key(dataset)}_{extras}_{_RENDER_LIBRARY_VERSIONS}{scope}"
     return f"transform-{hashlib.md5(key.encode()).hexdigest()}"
 
 

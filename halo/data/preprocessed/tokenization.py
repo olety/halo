@@ -1,5 +1,6 @@
 """Offline tokenization of a corpus: text and VLM rows to input_ids, attention_mask and baked labels."""
 
+import concurrent.futures
 import functools
 import logging
 from collections.abc import Callable
@@ -31,7 +32,7 @@ from halo.data.pipeline.coordinated_map import (
     file_backed,
     resolve_map_num_proc,
 )
-from halo.data.pipeline.map_cache_key import function_cache_id
+from halo.data.pipeline.map_cache_key import function_cache_id, kwargs_fingerprint
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import (
     TEXT_ROW_VALUE_TYPES,
@@ -52,7 +53,7 @@ from halo.data.vlm_render import (
     resolve_image_token_ids,
     run_vlm_processor,
 )
-from halo.env import BAKE_WRITE_SHARDS, TEXT_BAKE_ONE_CALL, TEXT_BATCH_MAP, fast_path_on
+from halo.env import BAKE_WRITE_SHARDS, EARLY_CACHE_KEY, TEXT_BAKE_ONE_CALL, TEXT_BATCH_MAP, fast_path_on
 from halo.hardware import available_memory_bytes
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.byte_level_bpe import (
@@ -60,7 +61,9 @@ from halo.model_loading.byte_level_bpe import (
     join_byte_level_bpe_prebuilds,
     resolve_byte_level_bpe_encoder,
 )
+from halo.model_loading.lazy_tokenizer import is_unmaterialized_lazy_tokenizer
 from halo.model_loading.model_preparation import find_generation_config
+from halo.model_loading.persistent_threads import run_on_persistent_thread
 from halo.model_loading.tokenizer_backend import (
     install_processor_backend,
     is_stock_fast_tokenizer,
@@ -329,17 +332,57 @@ def _bake_in_one_call(
     encoder: ByteLevelBpeEncoder,
     config: PreprocessingConfig,
     split_name: str,
+    early_key: "_EarlyCacheKey | None" = None,
 ) -> Dataset:
     """The batch map's rows, baked by the load rank in one call on the map's worker count of threads and written to
     the cache as one file per thread (one file where ``HALO_BAKE_WRITE_SHARDS`` is off), keyed by the input, the
     tokenizer, the knobs and the bake's code (the encoder left out); every rank then reads those files."""
-    knobs = {"max_length": config.max_length, "text_field": config.text_field, "append_eos": config.append_eos}
-    knobs["truncate"] = not config.pack_sequences
     threads = resolve_map_num_proc(config.num_proc)
-    bake = functools.partial(bake_text_rows, dataset, tokenizer, encoder, **knobs, threads=threads)
-    extras = {**knobs, "tokenizer": tokenizer, "code": function_cache_id(bake_text_rows)}
+    bake = functools.partial(bake_text_rows, dataset, tokenizer, encoder, **_one_call_knobs(config), threads=threads)
+    extras = early_key.fingerprint() if early_key is not None else _one_call_key_extras(tokenizer, config)
     shards = threads if fast_path_on(BAKE_WRITE_SHARDS) else 1
     return coordinated_dataset_transform(dataset, bake, f"tokenizing {split_name}", extras, write_shards=shards)
+
+
+def _one_call_knobs(config: PreprocessingConfig) -> dict:
+    return {
+        "max_length": config.max_length,
+        "text_field": config.text_field,
+        "append_eos": config.append_eos,
+        "truncate": not config.pack_sequences,
+    }
+
+
+def _one_call_key_extras(tokenizer: PreTrainedTokenizer, config: PreprocessingConfig) -> dict:
+    """The one-call bake's cache-key extras: its knobs, the tokenizer and the bake's code (the encoder left out)."""
+    return {**_one_call_knobs(config), "tokenizer": tokenizer, "code": function_cache_id(bake_text_rows)}
+
+
+class _EarlyCacheKey:
+    """The one-call bake's key extras fingerprinted on a helper thread while the C encoder builds, so the bake does not
+    wait for them once it is ready (``HALO_EARLY_CACHE_KEY``). A lazy tokenizer keys on another term once it has
+    loaded: the fingerprint is kept only where the tokenizer was in one state before, after and at the bake, and is
+    taken again on the calling thread otherwise, so every rank's key is the one it would take there."""
+
+    def __init__(self, tokenizer: PreTrainedTokenizer, config: PreprocessingConfig):
+        self._tokenizer, self._config = tokenizer, config
+        self._task = run_on_persistent_thread("one-call-cache-key", self._take)
+
+    def _take(self) -> tuple[bool, str, bool]:
+        before = is_unmaterialized_lazy_tokenizer(self._tokenizer)
+        fingerprint = kwargs_fingerprint(_one_call_key_extras(self._tokenizer, self._config))
+        return before, fingerprint, is_unmaterialized_lazy_tokenizer(self._tokenizer)
+
+    def join(self) -> None:
+        """Waits for the helper, so no fork copies it mid-hash; its failure is the calling thread's to meet again."""
+        concurrent.futures.wait([self._task])
+
+    def fingerprint(self) -> str:
+        if self._task.exception() is None:
+            before, fingerprint, after = self._task.result()
+            if before == after == is_unmaterialized_lazy_tokenizer(self._tokenizer):
+                return fingerprint
+        return kwargs_fingerprint(_one_call_key_extras(self._tokenizer, self._config))
 
 
 def tokenize_dataset(
@@ -361,6 +404,12 @@ def tokenize_dataset(
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
     text = config.mode == "text"
     per_row_reason = _per_row_text_reason(dataset, tokenizer) if text else None
+    # The one-call bake's key, taken while the encoder builds; joined before any fork, used where the bake runs.
+    early_key = (
+        _EarlyCacheKey(tokenizer, config)
+        if text and per_row_reason is None and fast_path_on(TEXT_BAKE_ONE_CALL) and fast_path_on(EARLY_CACHE_KEY)
+        else None
+    )
     encoder = resolve_byte_level_bpe_encoder(tokenizer) if text and per_row_reason is None else None
     if text and per_row_reason is None:
         per_row_reason = _wide_ids_reason(tokenizer, encoder)
@@ -368,8 +417,10 @@ def tokenize_dataset(
         logger.info(f"Tokenizing {split_name} per row: {per_row_reason}.")
         encoder = None
     batched = text and per_row_reason is None
-    # Before any map forks: a prebuild still running would be copied into the workers half done.
+    # Before any map forks: a prebuild or key still running would be copied into the workers half done.
     join_byte_level_bpe_prebuilds()
+    if early_key is not None:
+        early_key.join()
     one_call_reason = _one_call_reason(dataset, config, tokenizer) if encoder else "no C encoder"
     if encoder and one_call_reason:
         logger.warning(f"Tokenizing {split_name} through the batch map, not in one call: {one_call_reason}.")
@@ -383,7 +434,7 @@ def tokenize_dataset(
     num_proc = resolve_map_num_proc(config.num_proc)
     # Every rank takes the path the others take, so their coordinated operations stay in step.
     if batched and rank_consensus(one_call_reason is None).all_ok:
-        tokenized = _bake_in_one_call(dataset, tokenizer, encoder, config, split_name)
+        tokenized = _bake_in_one_call(dataset, tokenizer, encoder, config, split_name, early_key)
     else:
         tokenized = coordinated_map(
             file_backed(dataset, num_proc),
