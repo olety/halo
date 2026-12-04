@@ -367,5 +367,19 @@ def test_load_tokenizer_moves_what_it_leaves_alive_out_of_the_collectors_scans(t
         gc.unfreeze()
 
 
+def test_load_tokenizer_freezes_what_it_leaves_alive_before_the_collector_resumes(tmp_path, monkeypatch):
+    word_level_tokenizer(["a", "b"]).save_pretrained(tmp_path)
+    config = PreprocessingConfig(model_name_or_path=str(tmp_path), mode="text", text_field="text")
+    collector_on, freeze = [], gc.freeze
+    monkeypatch.setattr(gc, "freeze", lambda: collector_on.append(gc.isenabled()) or freeze())
+    gc.enable()
+    try:
+        prepare_dataset_tool.load_tokenizer(config)
+        assert collector_on == [False], "the collector ran again before the freeze"
+        assert gc.isenabled()
+    finally:
+        gc.unfreeze()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -96,7 +96,7 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     """The bake's tokenizer; for a raw-text bake, its C encoder starts building while the input loads. The input's
     parquet string decoder and, for a tokenizer it serves, the C encoder compile while the tokenizer loads. Every object alive once the tokenizer
-    is set up is moved out of the cyclic collector's scans (``gc.freeze``)."""
+    is set up is moved out of the cyclic collector's scans (``gc.freeze``) before the collector resumes."""
     start_parquet_strings_build()
     if config.mode == "text" and fast_path_on(ENCODER_EARLY_COMPILE):
         start_byte_level_bpe_compile_for(config.model_name_or_path)
@@ -108,11 +108,13 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
             tokenizer = AutoTokenizer.from_pretrained(
                 config.model_name_or_path, trust_remote_code=config.trust_remote_code
             )
-    apply_tokenizer_overrides(tokenizer, config)
-    # The modules the run imported and the tokenizer live until the tool ends. Left in the collector's generations, the
-    # full collection the pause put off comes back to scan all of them inside the encode; frozen, it never does.
-    if fast_path_on(GC_FREEZE):
-        gc.freeze()
+        apply_tokenizer_overrides(tokenizer, config)
+        # The modules the run imported and the tokenizer live until the tool ends. Left in the collector's generations,
+        # the full collection the pause put off comes back to scan all of them inside the encode; frozen, it never does.
+        # They are frozen before the pause ends: the collector resumes there, and its first allocation can start that
+        # full collection on this thread, holding the GIL the compile threads need to finish.
+        if fast_path_on(GC_FREEZE):
+            gc.freeze()
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
