@@ -34,13 +34,14 @@ MIN_LOGIT_CHUNKS = 8
 # such bounds of rows no longer than the bound runs as consecutive forward and backward passes of whole rows inside the
 # step (:func:`micro_batch_splits`, :class:`_MicroBatchedLoss`). Unset or 0: one forward, the model's own shape.
 MICRO_BATCH_TOKENS_ENV = "HALO_SFT_MICRO_BATCH_TOKENS"
-# Keyword arguments that hold one entry per row of the batch, sliced with the labels; a call passing any other tensor
-# (pixels, a cache, packed-sequence boundaries) runs as one forward.
 # The fewest bounds' worth of tokens a batch must hold to run as micro-batches. Measured on the 30B LoRA row (one H200,
-# FP8 on, a bound of 4,096): every batch of 16,384 tokens or more won (1024x16, 2048x8, 4096x5: 1.07-1.10x), and the
-# 6,144-token 2048x3 lost 17 % split 2 + 1. Lowered only where a smaller batch is measured to win.
+# FP8 on, a bound of 4,096): every batch of 16,384 tokens or more won (1024x16, 2048x8, 4096x5: 1.07-1.10x), and no
+# batch under four bounds won outside the run-to-run spread (2048x5, split 2 + 2 + 1, lost at every step). Lowered only
+# where a smaller batch is measured to win.
 MIN_BOUNDS_PER_BATCH_ENV = "HALO_SFT_MICRO_BATCH_MIN_BOUNDS"
 MIN_BOUNDS_PER_BATCH = 4
+# Keyword arguments that hold one entry per row of the batch, sliced with the labels; a call passing any other tensor
+# (pixels, a cache, packed-sequence boundaries) runs as one forward.
 _ROW_KWARGS = ("input_ids", "inputs_embeds", "attention_mask", "position_ids", "token_type_ids")
 # Keyword arguments whose truthy value asks for an output the micro-batches do not assemble.
 _WHOLE_BATCH_OUTPUT_KWARGS = ("output_hidden_states", "output_attentions", "past_key_values")
