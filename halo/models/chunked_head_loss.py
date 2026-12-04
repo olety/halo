@@ -99,13 +99,34 @@ def _takes_native_forward(model: nn.Module, args: tuple, labels, kwargs: dict) -
     )
 
 
+def _queue_count_to_host(mask: torch.Tensor) -> Callable[[], int]:
+    """A call that returns how many elements of ``mask`` are set. On CUDA the count's copy to pinned host memory is
+    queued here, so the call waits for the work queued before this point only, never for any queued after it."""
+    count = mask.sum()
+    if not count.is_cuda:
+        return functools.partial(int, count)
+    host = count.to("cpu", non_blocking=True)
+    copied = torch.cuda.Event()
+    copied.record()
+
+    def read() -> int:
+        copied.synchronize()
+        return int(host)
+
+    return read
+
+
 def _chunked_loss_forward(model: nn.Module, forward: Callable, transform: HeadTransform, *args, labels=None, **kwargs):
     """A labelled training forward runs the model's own forward for its backbone with one position of logits, then
     scores the next-token loss as ``ForCausalLMLoss`` does (a sum over ``num_items_in_batch`` when given, else the
-    mean) and the token accuracy over the supervised positions only, whose count is the one value read back to the
-    host. Any other call (:func:`_takes_native_forward`) is the model's own, with its arguments as given."""
+    mean) and the token accuracy over the supervised positions only. Their count is the one value read back to the
+    host, its copy queued ahead of the backbone, so the host never waits for the backbone's forward. Any other call
+    (:func:`_takes_native_forward`) is the model's own, with its arguments as given."""
     if _takes_native_forward(model, args, labels, kwargs):
         return forward(*args, **kwargs) if labels is None else forward(*args, labels=labels, **kwargs)
+    targets = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].reshape(-1)
+    supervised = targets != LABEL_IGNORE_INDEX
+    supervised_count = _queue_count_to_host(supervised)
     captured = {}
 
     def keep_last_hidden_state(_module, _inputs, output) -> None:
@@ -117,8 +138,9 @@ def _chunked_loss_forward(model: nn.Module, forward: Callable, transform: HeadTr
     finally:
         hook.remove()
     hidden = captured["hidden"].reshape(-1, captured["hidden"].size(-1))
-    targets = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].reshape(-1).to(hidden.device)
-    rows = (targets != LABEL_IGNORE_INDEX).nonzero().squeeze(1)  # the one read back to the host: how many
+    # nonzero's rows in its order, sized by the count already on the host: finding them syncs nothing.
+    rows = torch.nonzero_static(supervised, size=supervised_count()).squeeze(1).to(hidden.device)
+    targets = targets.to(hidden.device)
     denominator = kwargs.get("num_items_in_batch")
     if denominator is None:
         denominator = rows.numel()

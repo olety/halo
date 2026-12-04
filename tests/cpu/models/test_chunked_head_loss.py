@@ -1,10 +1,11 @@
 """``install_chunked_head_loss``: a labelled training forward scores its loss over the head's logits of the supervised
 rows in row chunks, equal to the model's own loss, gradients and token accuracy, projects each supervised row once and
-no other, and never more rows than a chunk; every other call is the model's own, and a model outside the audited
-plain-loss types keeps its forward."""
+no other, and never more rows than a chunk, and reads nothing back to the host after the backbone's forward; every
+other call is the model's own, and a model outside the audited plain-loss types keeps its forward."""
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
 from halo.kernels import logprobs
@@ -12,6 +13,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, cross_entropy_sum
 from halo.models import chunked_head_loss
 from halo.models.chunked_head_loss import install_chunked_head_loss
 from halo.models.head_transform import resolve_head_transform
+from halo.models.introspection.module_tree import hidden_state_backbone
 from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MUSE_GLIMMER_FAMILY, tiny_family_model
 
 FAMILIES = {"qwen3": TINY_DENSE_FAMILY, "muse_glimmer": TINY_MUSE_GLIMMER_FAMILY}
@@ -101,6 +103,106 @@ def test_the_rows_case_gradient_taken_in_the_forward_is_autograds_own_bit_for_bi
     loss.backward()
     assert torch.equal(loss, expected) and torch.equal(hidden.grad, expected_hidden.grad)
     assert not hidden.grad[::3].any()
+
+
+def _rows_by_data(supervised, *, size):
+    """nonzero's rows, sized by the data: a sync on CUDA."""
+    return supervised.nonzero()
+
+
+def _installed(family: str, monkeypatch):
+    model = _model(family)
+    monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", CHUNK_ROWS * model.config.get_text_config().vocab_size)
+    assert install_chunked_head_loss(model, max_micro_batch_rows=None)
+    return model
+
+
+@pytest.mark.parametrize("given_count", [True, False], ids=["sum-over-count", "mean"])
+@pytest.mark.parametrize("family", sorted(FAMILIES))
+def test_the_rows_sized_by_the_count_give_nonzeros_loss_and_gradients_bit_for_bit(family, given_count, monkeypatch):
+    """The rows found from the count read ahead of the backbone are nonzero's: the loss, the token accuracy and every
+    gradient equal, bit for bit, the same step's with nonzero finding the rows after the backbone."""
+    model = _installed(family, monkeypatch)
+    ids, labels, supervised = _batch(model)
+    num_items = supervised if given_count else None
+    outputs, grads = _loss_and_grads(model, ids, labels, num_items)
+    with monkeypatch.context() as patched:
+        patched.setattr(torch, "nonzero_static", _rows_by_data)
+        expected, expected_grads = _loss_and_grads(model, ids, labels, num_items)
+    assert torch.equal(outputs.loss, expected.loss) and torch.equal(outputs.token_accuracy, expected.token_accuracy)
+    assert grads and grads.keys() == expected_grads.keys()
+    for name, grad in grads.items():
+        assert torch.equal(grad, expected_grads[name]), name
+
+
+class _HostReads(TorchDispatchMode):
+    """After the backbone's forward (phase ``head``): every op that reads a tensor's data back to the host or sizes its
+    output by that data, each a sync on CUDA, unless the value read was made before the backbone's forward began."""
+
+    SIZED_BY_DATA = (torch.ops.aten.nonzero.default, torch.ops.aten.masked_select.default)
+
+    def __init__(self):
+        super().__init__()
+        self.phase, self.made_before_backbone, self.found, self.head_ops = "before", [], [], 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        if self.phase == "before":
+            leaves = torch.utils._pytree.tree_leaves(out)
+            self.made_before_backbone += [t for t in leaves if isinstance(t, torch.Tensor)]
+        elif self.phase == "head":
+            self.head_ops += 1
+            masks = func is torch.ops.aten.index.Tensor and any(
+                i is not None and i.dtype in (torch.bool, torch.uint8) for i in args[1]
+            )
+            if func is torch.ops.aten._local_scalar_dense.default:
+                if not any(args[0] is t for t in self.made_before_backbone):
+                    self.found.append(str(func))
+            elif func in self.SIZED_BY_DATA or masks:
+                self.found.append(str(func))
+        return out
+
+
+def _host_reads_after_backbone(model, ids, labels, num_items, monkeypatch) -> list[str]:
+    reads, tolist = _HostReads(), torch.Tensor.tolist
+
+    def recorded_tolist(tensor):
+        if reads.phase == "head":
+            reads.found.append("tolist")
+        return tolist(tensor)
+
+    def set_phase(phase):
+        return lambda *_args: setattr(reads, "phase", phase)
+
+    backbone = hidden_state_backbone(model)
+    hooks = [
+        backbone.register_forward_pre_hook(set_phase("backbone")),
+        backbone.register_forward_hook(set_phase("head")),
+    ]
+    try:
+        with monkeypatch.context() as patched, reads:
+            patched.setattr(torch.Tensor, "tolist", recorded_tolist)
+            model(input_ids=ids, labels=labels, use_cache=False, num_items_in_batch=num_items)
+    finally:
+        for hook in hooks:
+            hook.remove()
+    assert reads.phase == "head" and reads.head_ops > 0  # the check saw the head
+    return reads.found
+
+
+@pytest.mark.parametrize("family", sorted(FAMILIES))
+def test_after_the_backbone_the_head_reads_back_nothing_its_forward_made(family, monkeypatch):
+    """A host read of a CUDA tensor waits for every op queued before it. After the backbone's forward is queued, the
+    head reads back only the supervised count, made before the backbone began, and sizes nothing by data (no nonzero,
+    boolean-mask index, masked_select or tolist), so the host never waits for the backbone's forward. With nonzero
+    finding the rows, the check finds it."""
+    model = _installed(family, monkeypatch)
+    ids, labels, supervised = _batch(model)
+    assert _host_reads_after_backbone(model, ids, labels, supervised, monkeypatch) == []
+    with monkeypatch.context() as patched:
+        patched.setattr(torch, "nonzero_static", _rows_by_data)
+        found = _host_reads_after_backbone(model, ids, labels, supervised, monkeypatch)
+    assert found == ["aten.nonzero.default"], found
 
 
 def test_a_run_whose_micro_batch_cannot_fill_the_chunk_floor_keeps_its_forward(monkeypatch):
