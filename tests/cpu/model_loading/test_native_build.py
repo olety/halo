@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """The shared build of native C libraries: one compile per library and process, its errors through the future, a
-string column's rows read in place from its chunks, and rows split into ranges of about equal bytes."""
+string column's rows read in place from its chunks, rows split into ranges of about equal bytes, and id buffers on huge
+pages where the platform allows, plain memory where it does not."""
 
 import concurrent.futures
 import ctypes
+import mmap
 import subprocess
+import types
 
 import numpy as np
 import pyarrow as pa
 import pytest
 
+from halo import env
 from halo.model_loading import native_build
-from halo.model_loading.native_build import column_rows, row_ranges, row_texts, start_c_library_compile
+from halo.model_loading.native_build import column_rows, id_buffer, row_ranges, row_texts, start_c_library_compile
 
 _SOURCE = "#include <stdint.h>\nint64_t twice(int64_t x) { return 2 * x; }\n"
 
@@ -129,6 +133,42 @@ def test_a_columns_rows_point_into_its_own_chunks_not_a_joined_copy(kind):
     invalid = pa.Array.from_buffers(kind, 2, [None, pa.py_buffer(offsets), pa.py_buffer(b"ok\xff")])
     with pytest.raises(UnicodeDecodeError):
         row_texts(column_rows(invalid)[0])
+
+
+class _RefusedAdvice(mmap.mmap):
+    def madvise(self, *args):
+        raise OSError(22, "Invalid argument")
+
+
+def _platform(**overrides) -> types.SimpleNamespace:
+    names = ("mmap", "MAP_PRIVATE", "MAP_ANONYMOUS", "MADV_HUGEPAGE")
+    return types.SimpleNamespace(**{name: getattr(mmap, name) for name in names if hasattr(mmap, name)} | overrides)
+
+
+def test_an_id_buffer_from_2_mib_starts_on_a_huge_page_and_holds_what_is_written(monkeypatch):
+    monkeypatch.delenv(env.ENCODER_HUGE_PAGES, raising=False)
+    count = (2 << 20) // 4
+    buffer = id_buffer(count)
+    assert buffer.dtype == np.int32 and buffer.shape == (count,) and buffer.flags.writeable
+    if hasattr(mmap, "MADV_HUGEPAGE"):
+        assert buffer.ctypes.data % (2 << 20) == 0 and not buffer.flags.owndata
+    buffer[:] = np.arange(count, dtype=np.int32)
+    assert int(buffer[-1]) == count - 1 and int(buffer.sum(dtype=np.int64)) == count * (count - 1) // 2
+    assert id_buffer(count - 1).flags.owndata, "under 2 MiB, numpy's"
+
+
+def test_an_id_buffer_takes_plain_memory_where_the_advice_is_refused_missing_or_switched_off(monkeypatch):
+    count = 3 << 20
+    monkeypatch.setattr(native_build, "mmap", _platform(mmap=_RefusedAdvice, MADV_HUGEPAGE=14))
+    refused = id_buffer(count)
+    assert refused.shape == (count,) and not refused.flags.owndata
+    refused[-1] = 7
+    assert int(refused[-1]) == 7
+    monkeypatch.setattr(native_build, "mmap", types.SimpleNamespace())
+    assert id_buffer(count).flags.owndata
+    monkeypatch.undo()
+    monkeypatch.setenv(env.ENCODER_HUGE_PAGES, "0")
+    assert id_buffer(count).flags.owndata
 
 
 if __name__ == "__main__":

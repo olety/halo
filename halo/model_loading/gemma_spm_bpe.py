@@ -27,7 +27,13 @@ from halo.model_loading.bpe_model_json import (
     start_bpe_model_json_compile,
 )
 from halo.model_loading.lazy_tokenizer import is_unmaterialized_lazy_tokenizer
-from halo.model_loading.native_build import column_rows, row_ranges, row_texts, start_c_library_compile
+from halo.model_loading.native_build import (
+    column_rows,
+    id_buffer,
+    row_ranges,
+    row_texts,
+    start_c_library_compile,
+)
 from halo.model_loading.tokenizer_backend import encode_text_batches
 
 _SOURCE = Path(__file__).with_suffix(".c")
@@ -322,7 +328,7 @@ class GemmaSpmEncoder:
         for index, (first, last) in enumerate(itertools.pairwise(bounds)):
             # A byte gives at most one id (a character in the vocabulary, or a byte token), and a row its EOS ids.
             capacity = int(rows[first:last, 1].sum()) + (last - first) * len(eos)
-            ids = np.empty(capacity, np.int32)
+            ids = id_buffer(capacity)
             row_offsets, fallback = np.empty(last - first + 1, np.int32), np.empty(last - first, np.int64)
             outputs[index] = _RangeOutput(
                 first,

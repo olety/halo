@@ -47,7 +47,7 @@ from halo.model_loading.bpe_unicode_tables import load_nfc_check_table, load_uni
 from halo.model_loading.gc_pause import cyclic_gc_paused
 from halo.model_loading.gemma_spm_bpe import GemmaSpmEncoder, build_gemma_spm_encoder, gemma_spm_unsupported_reason
 from halo.model_loading.lazy_tokenizer import is_unmaterialized_lazy_tokenizer
-from halo.model_loading.native_build import column_rows, row_texts, start_c_library_compile
+from halo.model_loading.native_build import column_rows, id_buffer, row_texts, start_c_library_compile
 from halo.model_loading.persistent_threads import run_on_persistent_thread
 from halo.model_loading.tokenizer_backend import (
     encode_text_batches,
@@ -453,7 +453,7 @@ class ByteLevelBpeEncoder:
             # Every byte gives at most one id, and every row its EOS ids: the range never outgrows its buffer.
             capacity = int(rows[first:last, 1].sum()) + (last - first) * len(eos)
             ids, row_offsets, fallback, reasons = (
-                np.empty(capacity, np.int32),
+                id_buffer(capacity),
                 np.empty(last - first + 1, np.int32),
                 np.empty(last - first, np.int64),
                 np.empty(last - first, np.uint8),

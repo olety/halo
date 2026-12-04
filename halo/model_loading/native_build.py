@@ -1,9 +1,11 @@
 """The native C libraries Halo's encoders build on the host at run time: each library compiled once per process on a
-thread of its own, a string column's rows read in place for them, and rows split into contiguous ranges of about equal
-bytes for the encoders' threads."""
+thread of its own, a string column's rows read in place for them, rows split into contiguous ranges of about equal bytes
+for the encoders' threads, and the buffers those threads write ids into."""
 
 import concurrent.futures
+import contextlib
 import ctypes
+import mmap
 import os
 import shutil
 import subprocess
@@ -14,6 +16,11 @@ from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
+
+from halo.env import ENCODER_HUGE_PAGES, fast_path_on
+
+# A transparent huge page: an id buffer this large or larger starts on its boundary, advised to the kernel as huge.
+_HUGE_PAGE_BYTES = 2 << 20
 
 # One compile per (library name, sources, flags, units) in this process, started by start_c_library_compile.
 _compiles: dict[
@@ -148,3 +155,18 @@ def column_rows(column: pa.Array | pa.ChunkedArray) -> tuple[np.ndarray, list[pa
 def row_texts(rows: np.ndarray) -> list[str]:
     """The UTF-8 strings :func:`column_rows` records point at; raises UnicodeDecodeError where one is not UTF-8."""
     return [ctypes.string_at(address, size).decode() for address, size in rows.tolist()]
+
+
+def id_buffer(count: int) -> np.ndarray:
+    """An uninitialised int32 array of ``count`` ids for an encoder's C threads to write. From 2 MiB up it is a private
+    anonymous mapping that starts on a huge-page boundary and is advised MADV_HUGEPAGE, so the threads' first writes
+    fault 2 MiB pages rather than 4 KiB ones (a kernel that refuses the advice leaves plain pages); below that, where the
+    platform has no such advice, or where ``HALO_ENCODER_HUGE_PAGES`` is off, it is np.empty's. Freed with the array."""
+    advice = getattr(mmap, "MADV_HUGEPAGE", None)
+    if 4 * count < _HUGE_PAGE_BYTES or advice is None or not fast_path_on(ENCODER_HUGE_PAGES):
+        return np.empty(count, np.int32)
+    region = mmap.mmap(-1, 4 * count + _HUGE_PAGE_BYTES, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    start = -np.frombuffer(region, np.uint8, 1).ctypes.data % _HUGE_PAGE_BYTES
+    with contextlib.suppress(OSError):
+        region.madvise(advice, start, 4 * count)
+    return np.frombuffer(region, np.int32, count, start)
