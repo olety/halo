@@ -18,6 +18,7 @@ from datasets import Dataset, DatasetDict
 from peft import LoraConfig, get_peft_model
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_map
+from torch.utils.checkpoint import CheckpointPolicy, checkpoint, create_selective_checkpoint_contexts
 from transformers import Qwen3Config, Qwen3ForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
 from transformers.modeling_layers import GradientCheckpointingLayer
 from trl import SFTConfig
@@ -1357,3 +1358,67 @@ def test_sft_hands_the_plan_the_rows_its_collator_builds(tmp_path, yaml_body, pr
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_both_selective_modes_keep_a_rank_wide_output_of_a_wide_contraction():
+    """LoRA's rank-r down projection ``x A^T`` (K = d_in, N = r) is kept by both selective modes, on both sides of each
+    width limit; its up projection (K = r) and the full-width matmuls keep their rules."""
+    floor, rank_max = plan_model.SELECTIVE_MIN_WIDTH, plan_model.KEPT_RANK_MAX_WIDTH
+    for mode in plan_model.SELECTIVE_MODES:
+        assert plan_model.is_kept_matmul((6656, 64), mode)
+        assert plan_model.is_kept_matmul((floor, rank_max), mode)
+        assert not plan_model.is_kept_matmul((floor - 1, rank_max), mode)
+        assert not plan_model.is_kept_matmul((floor, rank_max + 1), mode)
+        assert not plan_model.is_kept_matmul((64, 19968), mode)
+        assert plan_model.is_kept_matmul((6656, 256), mode)
+    assert plan_model.is_kept_matmul((6656, 4096), MATMULS)
+    assert not plan_model.is_kept_matmul((6656, 4096), HIGH_K)
+    for mode in (FULL, UNCHECKED):
+        assert not plan_model.is_kept_matmul((6656, 64), mode)
+
+
+def _recording_policy(mode: LayerCheckpointingMode, decisions: list) -> functools.partial:
+    """The plan's selective contexts for ``mode``, appending each matmul's decision in the recompute to ``decisions``."""
+    policy = plan_model._selective_policy(mode)
+
+    def recorded(ctx, op, *args, **kwargs):
+        decision = policy(ctx, op, *args, **kwargs)
+        if ctx.is_recompute and op in (torch.ops.aten.mm.default, torch.ops.aten.addmm.default):
+            decisions.append((op, decision))
+        return decision
+
+    return functools.partial(create_selective_checkpoint_contexts, recorded)
+
+
+def test_a_selective_recompute_replays_the_lora_up_projection_but_not_the_rank_product():
+    """Under either selective policy, the backward's recompute of ``(base + (x A^T) B^T)^2`` takes the rank-r product
+    from the selective checkpoint's cache and runs the up projection's addmm again (a cached op the forward did not
+    store raises there). Gradients equal full recompute's."""
+    torch.manual_seed(0)
+    k, n, r = 2 * plan_model.SELECTIVE_MIN_WIDTH, 3 * plan_model.SELECTIVE_MIN_WIDTH, 16
+    x = torch.randn(32, k, dtype=torch.float64, requires_grad=True)
+    base = torch.randn(32, n, dtype=torch.float64, requires_grad=True)
+    a = torch.randn(r, k, dtype=torch.float64, requires_grad=True)
+    b = torch.randn(n, r, dtype=torch.float64, requires_grad=True)
+
+    def layer(x, base):
+        # square() saves y, as the block's consumers of a projection do, so the recompute reaches the up projection
+        return torch.addmm(base, torch.mm(x, a.t()), b.t(), alpha=2.0).square()
+
+    def grads(context_fn):
+        for t in (x, base, a, b):
+            t.grad = None
+        checkpoint(
+            layer, x, base, use_reentrant=False, **({"context_fn": context_fn} if context_fn else {})
+        ).sum().backward()
+        return [t.grad.clone() for t in (x, base, a, b)]
+
+    reference = grads(None)
+    for mode in plan_model.SELECTIVE_MODES:
+        decisions = []
+        got = grads(_recording_policy(mode, decisions))
+        assert decisions == [
+            (torch.ops.aten.mm.default, CheckpointPolicy.MUST_SAVE),
+            (torch.ops.aten.addmm.default, CheckpointPolicy.PREFER_RECOMPUTE),
+        ], mode
+        assert all(torch.equal(g, e) for g, e in zip(got, reference, strict=True)), mode

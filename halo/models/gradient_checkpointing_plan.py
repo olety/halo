@@ -28,9 +28,12 @@ EP_BUDGET_FRACTION = 0.75
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
-# A matmul whose inner or output width is below this is not kept: LoRA's rank-r projections (r <= 64 in Halo's recipes)
-# cost little to recompute, and a power of two four times that rank leaves room for larger ones.
+# A matmul whose inner or output width is below this is not kept: LoRA's rank-r up projection (K = r <= 64 in Halo's
+# recipes) costs little to recompute, and a power of two four times that rank leaves room for larger ones.
 SELECTIVE_MIN_WIDTH = 256
+# Except an output this narrow (a LoRA rank) of a contraction at least the floor wide: LoRA's down projection x A^T, whose
+# recompute reads every input column to write r of them.
+KEPT_RANK_MAX_WIDTH = SELECTIVE_MIN_WIDTH // 4
 # Kept by the high-K mode: recompute saved per byte kept is K FLOPs for any `[S, K] @ [K, N]`, so a wide contraction
 # into a narrow output (an MLP down projection, GQA's k and v) returns the most per byte.
 HIGH_K_RATIO = 2.0
@@ -191,10 +194,13 @@ def _matmul_widths(op, args: tuple) -> tuple[int, int] | None:
 
 def is_kept_matmul(widths: tuple[int, int] | None, mode: LayerCheckpointingMode) -> bool:
     """Whether a selective ``mode`` keeps a matmul of these ``(K, N)`` widths; a function of the shapes alone, so the
-    forward and its recompute select the same ops."""
+    forward and its recompute select the same ops. Both modes keep a rank-wide output of a wide contraction (LoRA's
+    ``x A^T``): the most recompute saved per byte kept."""
     if widths is None or mode not in SELECTIVE_MODES:
         return False
     k, n = widths
+    if k >= SELECTIVE_MIN_WIDTH and n <= KEPT_RANK_MAX_WIDTH:
+        return True
     if min(k, n) < SELECTIVE_MIN_WIDTH:
         return False
     return mode is LayerCheckpointingMode.SAVE_MATMULS or k >= HIGH_K_RATIO * n
