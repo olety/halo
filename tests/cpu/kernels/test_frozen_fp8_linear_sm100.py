@@ -165,13 +165,16 @@ def test_the_packed_linears_equal_the_singles_and_take_one_input_gradient():
 
 
 @pytest.mark.parametrize(
-    ("capability", "refused"), [((9, 0), True), ((10, 0), False), ((10, 3), False), ((12, 0), True), ((8, 9), True)]
+    ("capability", "refused"), [((9, 0), True), ((10, 0), False), ((10, 3), True), ((12, 0), True), ((8, 9), True)]
 )
-def test_the_mxfp8_gemm_is_refused_off_sm10x(monkeypatch, capability, refused):
+def test_the_mxfp8_gemm_runs_only_where_it_was_measured(monkeypatch, capability, refused):
+    """The B200 (SM100) only; the B300 (SM103) and every other device are refused as unmeasured."""
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(mx, "_startup_gemm_refusal", lambda device: None)  # no GPU here: the check passes
-    assert (mxfp8_refusal(torch.device("cuda")) is not None) == refused
+    refusal = mxfp8_refusal(torch.device("cuda"))
+    assert (refusal is not None) == refused
+    assert refusal is None or "unmeasured on this device" in refusal
     monkeypatch.setattr(mx, "_startup_gemm_refusal", lambda device: "its start-up GEMM failed")
     assert mxfp8_refusal(torch.device("cuda")) is not None  # a failed start-up GEMM refuses on every capability
     assert mxfp8_refusal(torch.device("cpu")) is None
