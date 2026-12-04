@@ -295,42 +295,62 @@ def _assert_same_step(outputs, grads, expected, expected_grads):
 @pytest.mark.parametrize("loss_weight", [1.0, 0.3], ids=["unit-gradient", "rescaled-gradient"])
 @pytest.mark.parametrize("given_count", [True, False], ids=["sum-over-count", "mean"])
 @pytest.mark.parametrize("family", sorted(FAMILIES))
-@pytest.mark.parametrize("rows_per_forward", [2, 4], ids=["even-split", "uneven-split"])
+@pytest.mark.parametrize(
+    ("rows", "tokens", "expected_rows"), [(8, 48, [2, 2, 2, 2]), (9, 48, [2, 2, 2, 2, 1])], ids=["even", "balanced"]
+)
 def test_micro_batches_of_whole_rows_sum_to_the_one_forwards_loss_and_gradients(
-    family, given_count, loss_weight, rows_per_forward, monkeypatch
+    family, given_count, loss_weight, rows, tokens, expected_rows, monkeypatch
 ):
-    """Six rows of 24 tokens, at most ``rows_per_forward`` x 24 tokens per forward: the backbone runs on 2+2+2 or 4+2
-    rows, and the loss, the token accuracy and every gradient equal the one forward's up to the order of the sums
-    (the loss's denominator is the whole batch's; a loss gradient other than one rescales the summed gradients)."""
+    """Rows of 24 tokens under a bound of 48 tokens per forward: the backbone runs on 2+2+2+2 or 2+2+2+2+1 rows, and
+    the loss, the token accuracy and every gradient equal the one forward's up to the order of the sums (the loss's
+    denominator is the whole batch's; a loss gradient other than one rescales the summed gradients)."""
     monkeypatch.setattr(
         logprobs, "LOGIT_CHUNK_ELEMENTS", CHUNK_ROWS * _model(family).config.get_text_config().vocab_size
     )
     one_forward = _model(family)
     assert install_chunked_head_loss(one_forward, max_micro_batch_rows=None)
-    ids, labels, supervised = _batch(one_forward, rows=6)
+    ids, labels, supervised = _batch(one_forward, rows=rows)
     num_items = supervised if given_count else None
     expected, expected_grads = _loss_and_grads(one_forward, ids, labels, num_items, loss_weight)
-    monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, str(rows_per_forward * 24 + 23))
+    monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, str(tokens))
     micro = _model(family)
     assert install_chunked_head_loss(micro, max_micro_batch_rows=None)
     seen = _backbone_rows(micro)
     outputs, grads = _loss_and_grads(micro, ids, labels, num_items, loss_weight)
-    assert seen == ([2, 2, 2] if rows_per_forward == 2 else [4, 2])
+    assert seen == expected_rows
     _assert_same_step(outputs, grads, expected, expected_grads)
 
 
 @pytest.mark.parametrize(
-    ("tokens", "expected_rows"),
-    [(0, [6]), (6 * 24, [6]), (6 * 24 - 1, [5, 1]), (2 * 24, [2, 2, 2]), (24, [1] * 6), (7, [1] * 6)],
-    ids=["unset", "six-rows-exactly", "one-token-short-of-six-rows", "two-rows", "one-row", "under-one-row"],
+    ("rows", "tokens", "expected_rows"),
+    [
+        (6, 0, [6]),
+        (6, 6 * 24, [6]),
+        (6, 36, [1] * 6),
+        (6, 37, [6]),
+        (6, 23, [6]),
+        (8, 48, [2] * 4),
+        (8, 49, [8]),
+        (9, 48, [2, 2, 2, 2, 1]),
+    ],
+    ids=[
+        "unset",
+        "the-whole-batch",
+        "four-bounds-exactly",
+        "a-token-under-four-bounds",
+        "a-row-over-the-bound",
+        "two-rows-four-bounds",
+        "two-rows-a-token-under",
+        "balanced",
+    ],
 )
-def test_the_micro_batch_is_a_rule_on_tokens_per_forward(tokens, expected_rows, monkeypatch):
-    """Rows per forward = tokens // length, at least one: a batch the tokens hold runs as one forward (both sides of
-    the bound), a larger one as whole rows; a bound under one row still runs one row per forward."""
+def test_the_micro_batch_is_a_rule_on_tokens_per_forward(rows, tokens, expected_rows, monkeypatch):
+    """At most tokens // length rows per forward, in the fewest micro-batches, as equal as whole rows allow; one
+    forward when the batch holds fewer than four bounds' tokens or one row is over the bound (both sides of each)."""
     monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, str(tokens))
     model = _installed("muse_glimmer", monkeypatch)
     seen = _backbone_rows(model)
-    ids, labels, supervised = _batch(model, rows=6)
+    ids, labels, supervised = _batch(model, rows=rows)
     _loss_and_grads(model, ids, labels, supervised)
     assert seen == expected_rows
 
@@ -341,19 +361,19 @@ def test_a_call_the_micro_batches_cannot_split_runs_as_one_forward(monkeypatch):
     monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, "24")
     model = _installed("muse_glimmer", monkeypatch)
     seen = _backbone_rows(model)
-    ids, labels, supervised = _batch(model, rows=3)
+    ids, labels, supervised = _batch(model, rows=4)
     with torch.no_grad():
         model(input_ids=ids, labels=labels, use_cache=False)
-    assert seen == [3]
+    assert seen == [4]
     seen.clear()
     model(input_ids=ids, labels=labels, use_cache=False, output_hidden_states=True)
-    assert seen == [3]
+    assert seen == [4]
     seen.clear()
     model(input_ids=ids, labels=labels, use_cache=False, cache_position=torch.arange(ids.size(1)))
-    assert seen == [3]
+    assert seen == [4]
     seen.clear()
     model(input_ids=ids, labels=labels, use_cache=False, attention_mask=torch.ones_like(ids))
-    assert seen == [1, 1, 1]
+    assert seen == [1, 1, 1, 1]
 
 
 def _lora_model(*, checkpointing: bool, dropout: float):
@@ -430,24 +450,32 @@ def test_a_step_whose_dropout_the_stream_cannot_keep_runs_as_one_forward(monkeyp
     monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, str(24))
     base, model = _lora_model(checkpointing=False, dropout=0.05)
     seen = _backbone_rows(base)
-    ids, labels, supervised = _batch(model, rows=2)
+    ids, labels, supervised = _batch(model, rows=4)
     text = base.config.get_text_config()
     text.attention_dropout = 0.1
     _seeded_step(model, ids, labels, supervised)
-    assert seen == [2]
+    assert seen == [4]
     text.attention_dropout = 0.0
     base.extra_dropout = torch.nn.Dropout(0.1)
     _seeded_step(model, ids, labels, supervised)
-    assert seen == [2, 2]
+    assert seen == [4, 4]
     del base.extra_dropout
     _seeded_step(model, ids, labels, supervised)
-    assert seen == [2, 2, 1, 1]
+    assert seen == [4, 4, 1, 1, 1, 1]
 
 
 @pytest.mark.parametrize(
     ("tokens", "expected"),
-    [(None, 6 * 24), (0, 6 * 24), (6 * 24, 6 * 24), (6 * 24 - 1, 5 * 24), (2 * 24, 2 * 24), (7, 24)],
-    ids=["unset", "zero", "six-rows-exactly", "one-token-short-of-six-rows", "two-rows", "under-one-row"],
+    [(None, 6 * 24), (0, 6 * 24), (6 * 24, 6 * 24), (36, 24), (37, 6 * 24), (24, 24), (23, 6 * 24)],
+    ids=[
+        "unset",
+        "zero",
+        "the-whole-batch",
+        "four-bounds-exactly",
+        "a-token-under-four-bounds",
+        "one-row",
+        "over-a-row",
+    ],
 )
 def test_the_plan_prices_the_tokens_one_forward_holds(tokens, expected, monkeypatch):
     """The checkpointing plan's bound on a micro-batch's tokens is one forward's under the same rule as the

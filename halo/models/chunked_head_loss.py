@@ -30,12 +30,17 @@ _NATIVE_LOSS_KWARGS = ("ignore_index", "shift_labels")
 # chunks. Below it the logits plane is small and the chunks' own cost outweighs what freeing it buys; one run keeps
 # one head path, so a smaller micro-batch never meets a dense head the plan did not price.
 MIN_LOGIT_CHUNKS = 8
-# The most tokens one forward of a labelled training forward runs: a micro-batch of more rows than this many tokens hold
-# (``tokens // length``, at least one row) runs as consecutive forward and backward passes of that many whole rows inside
-# the step (:class:`_MicroBatchedLoss`). Unset or 0: one forward, the model's own shape.
+# The most tokens one forward of a labelled training forward runs: a micro-batch holding at least MIN_BOUNDS_PER_BATCH
+# such bounds of rows no longer than the bound runs as consecutive forward and backward passes of whole rows inside the
+# step (:func:`micro_batch_splits`, :class:`_MicroBatchedLoss`). Unset or 0: one forward, the model's own shape.
 MICRO_BATCH_TOKENS_ENV = "HALO_SFT_MICRO_BATCH_TOKENS"
 # Keyword arguments that hold one entry per row of the batch, sliced with the labels; a call passing any other tensor
 # (pixels, a cache, packed-sequence boundaries) runs as one forward.
+# The fewest bounds' worth of tokens a batch must hold to run as micro-batches. Measured on the 30B LoRA row (one H200,
+# FP8 on, a bound of 4,096): every batch of 16,384 tokens or more won (1024x16, 2048x8, 4096x5: 1.07-1.10x), and the
+# 6,144-token 2048x3 lost 17 % split 2 + 1. Lowered only where a smaller batch is measured to win.
+MIN_BOUNDS_PER_BATCH_ENV = "HALO_SFT_MICRO_BATCH_MIN_BOUNDS"
+MIN_BOUNDS_PER_BATCH = 4
 _ROW_KWARGS = ("input_ids", "inputs_embeds", "attention_mask", "position_ids", "token_type_ids")
 # Keyword arguments whose truthy value asks for an output the micro-batches do not assemble.
 _WHOLE_BATCH_OUTPUT_KWARGS = ("output_hidden_states", "output_attentions", "past_key_values")
@@ -170,30 +175,50 @@ class _MicroBatchedLoss(torch.autograd.Function):
         return (None, None, *grads)
 
 
+def micro_batch_splits(micro_batch_tokens: int, batch_rows: int, length: int) -> list[tuple[int, int]] | None:
+    """The row ranges a batch of ``batch_rows`` rows of ``length`` tokens runs as under a bound of
+    ``micro_batch_tokens`` tokens per forward, or None for one forward. One forward when the bound is unset, when one
+    row is over it (a micro-batch could not get under it, and would give up the batch's larger GEMMs), or when the
+    batch holds fewer than :data:`MIN_BOUNDS_PER_BATCH` bounds' tokens (``HALO_SFT_MICRO_BATCH_MIN_BOUNDS`` overrides
+    it). Otherwise the fewest micro-batches of at most ``micro_batch_tokens // length`` rows, their sizes as equal as
+    whole rows allow. The rule is on tokens per forward and per batch, never on a batch's shape."""
+    min_bounds = int(os.environ.get(MIN_BOUNDS_PER_BATCH_ENV) or MIN_BOUNDS_PER_BATCH)
+    if micro_batch_tokens <= 0 or length > micro_batch_tokens or batch_rows * length < min_bounds * micro_batch_tokens:
+        return None
+    count = -(-batch_rows // (micro_batch_tokens // length))
+    base, extra = divmod(batch_rows, count)
+    splits, start = [], 0
+    for index in range(count):
+        stop = start + base + (index < extra)
+        splits.append((start, stop))
+        start = stop
+    return splits
+
+
 def micro_batch_forward_tokens(batch_tokens: int | None, batch_rows: int, length: int | None) -> int | None:
     """The most tokens one forward holds when a micro-batch of ``batch_rows`` rows of ``length`` tokens
-    (``batch_tokens`` in all, after any sequence split) runs under :data:`MICRO_BATCH_TOKENS_ENV`: ``batch_tokens``
-    when the rule keeps one forward. The checkpointing plan prices its step for this many tokens; a step that runs
-    one forward after all measures more and is priced from its own measurement."""
+    (``batch_tokens`` in all, after any sequence split) runs under :data:`MICRO_BATCH_TOKENS_ENV`
+    (:func:`micro_batch_splits`): ``batch_tokens`` when the rule keeps one forward. The checkpointing plan is sized for
+    this many tokens; a step that runs one forward after all measures more and is sized from its own measurement."""
     micro_batch_tokens = int(os.environ.get(MICRO_BATCH_TOKENS_ENV) or 0)
-    if batch_tokens is None or not length or micro_batch_tokens <= 0:
+    if batch_tokens is None or not length:
         return batch_tokens
-    rows = max(1, micro_batch_tokens // length)
-    return batch_tokens if rows >= batch_rows else batch_tokens * rows // batch_rows
+    splits = micro_batch_splits(micro_batch_tokens, batch_rows, length)
+    if splits is None:
+        return batch_tokens
+    return batch_tokens * max(stop - start for start, stop in splits) // batch_rows
 
 
-def _micro_batch_rows(micro_batch_tokens: int, labels: torch.Tensor, kwargs: dict) -> int | None:
-    """Rows per micro-batch when this labelled training forward runs as micro-batches, else None: the batch holds
-    more rows than ``micro_batch_tokens`` tokens fill (the rule is on tokens per forward, never on a batch's shape),
-    gradients are on, one process trains, and every tensor argument holds one entry per row."""
+def _micro_batch_rows(micro_batch_tokens: int, labels: torch.Tensor, kwargs: dict) -> list[tuple[int, int]] | None:
+    """The row ranges this labelled training forward runs as (:func:`micro_batch_splits`), else None: gradients are
+    on, one process trains, and every tensor argument holds one entry per row."""
     if micro_batch_tokens <= 0 or labels.dim() != 2 or not torch.is_grad_enabled():
         return None
     distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
     if distributed and torch.distributed.get_world_size() > 1:
         return None
-    batch_rows, length = labels.shape
-    rows = max(1, micro_batch_tokens // length)
-    if rows >= batch_rows:
+    splits = micro_batch_splits(micro_batch_tokens, *labels.shape)
+    if splits is None:
         return None
     for name, value in kwargs.items():
         if name in _ROW_KWARGS:
@@ -204,7 +229,7 @@ def _micro_batch_rows(micro_batch_tokens: int, labels: torch.Tensor, kwargs: dic
                 return None
         elif torch.is_tensor(value) and name != "num_items_in_batch":
             return None
-    return rows
+    return splits
 
 
 def _queue_row_counts_to_host(mask: torch.Tensor) -> Callable[[], list[int]]:
@@ -243,14 +268,14 @@ def _micro_batched_loss_forward(
     model,
     forward,
     transform,
-    rows_per_forward: int,
+    splits: list[tuple[int, int]],
     labels: torch.Tensor,
     targets: torch.Tensor,
     kwargs: dict,
     dropout: StockDropoutStream,
 ):
     """:func:`_chunked_loss_forward`'s loss and token accuracy for a batch run as micro-batches of
-    ``rows_per_forward`` whole rows (:class:`_MicroBatchedLoss`). The denominator is the whole batch's, so the loss
+    whole rows ``splits`` (:class:`_MicroBatchedLoss`). The denominator is the whole batch's, so the loss
     and its gradient are the one forward's up to the order of the sums, and ``dropout`` draws the one forward's masks.
     Each row's supervised count is copied to the host ahead of the first backbone and read after it, so the host never
     waits for a backbone's forward."""
@@ -270,8 +295,7 @@ def _micro_batched_loss_forward(
     outputs_type = []
 
     def micro_batches() -> Iterator[Callable]:
-        for start in range(0, batch_rows, rows_per_forward):
-            stop = min(start + rows_per_forward, batch_rows)
+        for start, stop in splits:
 
             def score(start=start, stop=stop):
                 micro = {
@@ -308,19 +332,17 @@ def _chunked_loss_forward(
     """A labelled training forward runs the model's own forward for its backbone with one position of logits, then
     scores the next-token loss as ``ForCausalLMLoss`` does (a sum over ``num_items_in_batch`` when given, else the
     mean) and the token accuracy over the supervised positions only. Their count is the one value read back to the
-    host, its copy queued ahead of the backbone, so the host never waits for the backbone's forward. A batch of more
-    rows than ``micro_batch_tokens`` tokens fill runs as micro-batches of whole rows (:func:`_micro_batch_rows`) when
+    host, its copy queued ahead of the backbone, so the host never waits for the backbone's forward. A batch the
+    ``micro_batch_tokens`` bound splits runs as micro-batches of whole rows (:func:`micro_batch_splits`) when
     its dropout can keep the one forward's stream (:class:`StockDropoutStream`). Any other call
     (:func:`_takes_native_forward`) is the model's own, with its arguments as given."""
     if _takes_native_forward(model, args, labels, kwargs):
         return forward(*args, **kwargs) if labels is None else forward(*args, labels=labels, **kwargs)
     targets = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].reshape(-1)
-    rows_per_forward = _micro_batch_rows(micro_batch_tokens, labels, kwargs)
-    dropout = None if rows_per_forward is None else StockDropoutStream.for_model(model, labels.size(0))
+    splits = _micro_batch_rows(micro_batch_tokens, labels, kwargs)
+    dropout = None if splits is None else StockDropoutStream.for_model(model, labels.size(0))
     if dropout is not None:
-        return _micro_batched_loss_forward(
-            model, forward, transform, rows_per_forward, labels, targets, kwargs, dropout
-        )
+        return _micro_batched_loss_forward(model, forward, transform, splits, labels, targets, kwargs, dropout)
     supervised = targets != LABEL_IGNORE_INDEX
     supervised_count = _queue_count_to_host(supervised)
     outputs, hidden = _backbone_hidden(model, forward, kwargs)
