@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import functools
 import inspect
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Iterator
 from dataclasses import field, make_dataclass
 
 import torch
@@ -28,6 +29,15 @@ _NATIVE_LOSS_KWARGS = ("ignore_index", "shift_labels")
 # chunks. Below it the logits plane is small and the chunks' own cost outweighs what freeing it buys; one run keeps
 # one head path, so a smaller micro-batch never meets a dense head the plan did not price.
 MIN_LOGIT_CHUNKS = 8
+# The most tokens one forward of a labelled training forward runs: a micro-batch of more rows than this many tokens hold
+# (``tokens // length``, at least one row) runs as consecutive forward and backward passes of that many whole rows inside
+# the step (:class:`_MicroBatchedLoss`). Unset or 0: one forward, the model's own shape.
+MICRO_BATCH_TOKENS_ENV = "HALO_SFT_MICRO_BATCH_TOKENS"
+# Keyword arguments that hold one entry per row of the batch, sliced with the labels; a call passing any other tensor
+# (pixels, a cache, packed-sequence boundaries) runs as one forward.
+_ROW_KWARGS = ("input_ids", "inputs_embeds", "attention_mask", "position_ids", "token_type_ids")
+# Keyword arguments whose truthy value asks for an output the micro-batches do not assemble.
+_WHOLE_BATCH_OUTPUT_KWARGS = ("output_hidden_states", "output_attentions", "past_key_values")
 
 
 @functools.cache
@@ -116,17 +126,93 @@ def _queue_count_to_host(mask: torch.Tensor) -> Callable[[], int]:
     return read
 
 
-def _chunked_loss_forward(model: nn.Module, forward: Callable, transform: HeadTransform, *args, labels=None, **kwargs):
-    """A labelled training forward runs the model's own forward for its backbone with one position of logits, then
-    scores the next-token loss as ``ForCausalLMLoss`` does (a sum over ``num_items_in_batch`` when given, else the
-    mean) and the token accuracy over the supervised positions only. Their count is the one value read back to the
-    host, its copy queued ahead of the backbone, so the host never waits for the backbone's forward. Any other call
-    (:func:`_takes_native_forward`) is the model's own, with its arguments as given."""
-    if _takes_native_forward(model, args, labels, kwargs):
-        return forward(*args, **kwargs) if labels is None else forward(*args, labels=labels, **kwargs)
-    targets = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].reshape(-1)
-    supervised = targets != LABEL_IGNORE_INDEX
-    supervised_count = _queue_count_to_host(supervised)
+class _MicroBatchedLoss(torch.autograd.Function):
+    """A labelled training forward run as consecutive micro-batches of whole rows: each micro-batch's forward and its
+    backward to the trainable ``parameters`` run here, its gradient taken with ``scale`` (1 / the loss's denominator)
+    as the loss sum's gradient, as :class:`_SupervisedHeadLoss` takes the head's, and added into one fp32 buffer per
+    parameter. Returns the loss sum and argmax hits over every micro-batch; backward hands each parameter its buffer
+    rescaled by the loss's gradient over ``scale`` (1.0 when the loss's gradient is one), cast to the parameter's dtype.
+    A micro-batch's activations are freed before the next one runs, so the step holds one micro-batch's graph."""
+
+    @staticmethod
+    def forward(ctx, micro_batches, scale, *parameters):
+        sums: list[torch.Tensor | None] = [None] * len(parameters)
+        total = scale.new_zeros(())
+        correct = torch.zeros((), dtype=torch.long, device=scale.device)
+        for score in micro_batches:
+            with torch.enable_grad():
+                micro_sum, micro_correct = score()
+            grads = torch.autograd.grad(micro_sum, parameters, scale, allow_unused=True)
+            for index, grad in enumerate(grads):
+                if grad is None:
+                    continue
+                if sums[index] is None:
+                    sums[index] = grad.to(torch.float32, copy=True)
+                else:
+                    sums[index].add_(grad)
+            total, correct = total + micro_sum.detach(), correct + micro_correct
+            del micro_sum, grads
+        ctx.mark_non_differentiable(correct)
+        ctx.sums, ctx.dtypes = sums, [parameter.dtype for parameter in parameters]
+        ctx.save_for_backward(scale)
+        return total, correct
+
+    @staticmethod
+    def backward(ctx, grad_total, _grad_correct):
+        (scale,) = ctx.saved_tensors
+        factor = grad_total / scale
+        grads = tuple(
+            None if summed is None else (summed * factor).to(dtype)
+            for summed, dtype in zip(ctx.sums, ctx.dtypes, strict=True)
+        )
+        ctx.sums = None
+        return (None, None, *grads)
+
+
+def _micro_batch_rows(micro_batch_tokens: int, labels: torch.Tensor, kwargs: dict) -> int | None:
+    """Rows per micro-batch when this labelled training forward runs as micro-batches, else None: the batch holds
+    more rows than ``micro_batch_tokens`` tokens fill (the rule is on tokens per forward, never on a batch's shape),
+    gradients are on, one process trains, and every tensor argument holds one entry per row."""
+    if micro_batch_tokens <= 0 or labels.dim() != 2 or not torch.is_grad_enabled():
+        return None
+    distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
+    if distributed and torch.distributed.get_world_size() > 1:
+        return None
+    batch_rows, length = labels.shape
+    rows = max(1, micro_batch_tokens // length)
+    if rows >= batch_rows:
+        return None
+    for name, value in kwargs.items():
+        if name in _ROW_KWARGS:
+            if value is not None and (not torch.is_tensor(value) or value.shape[:2] != labels.shape):
+                return None
+        elif name in _WHOLE_BATCH_OUTPUT_KWARGS:
+            if value:
+                return None
+        elif torch.is_tensor(value) and name != "num_items_in_batch":
+            return None
+    return rows
+
+
+def _queue_row_counts_to_host(mask: torch.Tensor) -> Callable[[], list[int]]:
+    """A call that returns how many elements of each row of ``mask`` are set, its copy queued as
+    :func:`_queue_count_to_host` queues one count."""
+    counts = mask.sum(dim=1)
+    if not counts.is_cuda:
+        return counts.tolist
+    host = counts.to("cpu", non_blocking=True)
+    copied = torch.cuda.Event()
+    copied.record()
+
+    def read() -> list[int]:
+        copied.synchronize()
+        return host.tolist()
+
+    return read
+
+
+def _backbone_hidden(model: nn.Module, forward: Callable, kwargs: dict):
+    """The model's own forward for its backbone with one position of logits, and its last hidden state as rows."""
     captured = {}
 
     def keep_last_hidden_state(_module, _inputs, output) -> None:
@@ -137,7 +223,80 @@ def _chunked_loss_forward(model: nn.Module, forward: Callable, transform: HeadTr
         outputs = forward(**{**kwargs, "logits_to_keep": 1})
     finally:
         hook.remove()
-    hidden = captured["hidden"].reshape(-1, captured["hidden"].size(-1))
+    return outputs, captured["hidden"].reshape(-1, captured["hidden"].size(-1))
+
+
+def _micro_batched_loss_forward(
+    model, forward, transform, rows_per_forward: int, labels: torch.Tensor, targets: torch.Tensor, kwargs: dict
+):
+    """:func:`_chunked_loss_forward`'s loss and token accuracy for a batch run as micro-batches of
+    ``rows_per_forward`` whole rows (:class:`_MicroBatchedLoss`). The denominator is the whole batch's, so the loss
+    and its gradient are the one forward's up to the order of the sums. Each row's supervised count is copied to the
+    host ahead of the first backbone and read after it, so the host never waits for a backbone's forward."""
+    batch_rows, length = labels.shape
+    head = model.get_output_embeddings()
+    device = head.weight.device
+    supervised = (targets != LABEL_IGNORE_INDEX).view(batch_rows, length).to(device)
+    row_counts = _queue_row_counts_to_host(supervised)
+    targets = targets.to(device)
+    supervised_count = supervised.sum()
+    denominator = kwargs.get("num_items_in_batch")
+    if denominator is None:
+        denominator = supervised_count
+    elif torch.is_tensor(denominator):
+        denominator = denominator.to(device)
+    scale = torch.ones((), dtype=torch.float32, device=device) / denominator
+    outputs_type = []
+
+    def micro_batches() -> Iterator[Callable]:
+        for start in range(0, batch_rows, rows_per_forward):
+            stop = min(start + rows_per_forward, batch_rows)
+
+            def score(start=start, stop=stop):
+                micro = {
+                    name: value[start:stop] if name in _ROW_KWARGS and value is not None else value
+                    for name, value in kwargs.items()
+                }
+                outputs, hidden = _backbone_hidden(model, forward, micro)
+                outputs_type.append(type(outputs))
+                count = sum(row_counts()[start:stop])
+                rows = torch.nonzero_static(supervised[start:stop].reshape(-1), size=count).squeeze(1)
+                micro_targets = targets[start * length : stop * length]
+                return _SupervisedHeadLoss.apply(hidden, rows, micro_targets[rows], scale, head, transform)
+
+            yield score
+
+    parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    loss_sum, correct = _MicroBatchedLoss.apply(micro_batches(), scale, *parameters)
+    return _with_token_accuracy(outputs_type[0])(
+        loss=loss_sum / denominator, logits=None, token_accuracy=correct / supervised_count.clamp(min=1)
+    )
+
+
+def _chunked_loss_forward(
+    model: nn.Module,
+    forward: Callable,
+    transform: HeadTransform,
+    micro_batch_tokens: int,
+    *args,
+    labels=None,
+    **kwargs,
+):
+    """A labelled training forward runs the model's own forward for its backbone with one position of logits, then
+    scores the next-token loss as ``ForCausalLMLoss`` does (a sum over ``num_items_in_batch`` when given, else the
+    mean) and the token accuracy over the supervised positions only. Their count is the one value read back to the
+    host, its copy queued ahead of the backbone, so the host never waits for the backbone's forward. A batch of more
+    rows than ``micro_batch_tokens`` tokens fill runs as micro-batches of whole rows (:func:`_micro_batch_rows`). Any
+    other call (:func:`_takes_native_forward`) is the model's own, with its arguments as given."""
+    if _takes_native_forward(model, args, labels, kwargs):
+        return forward(*args, **kwargs) if labels is None else forward(*args, labels=labels, **kwargs)
+    targets = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].reshape(-1)
+    rows_per_forward = _micro_batch_rows(micro_batch_tokens, labels, kwargs)
+    if rows_per_forward is not None:
+        return _micro_batched_loss_forward(model, forward, transform, rows_per_forward, labels, targets, kwargs)
+    supervised = targets != LABEL_IGNORE_INDEX
+    supervised_count = _queue_count_to_host(supervised)
+    outputs, hidden = _backbone_hidden(model, forward, kwargs)
     # nonzero's rows in its order, sized by the count already on the host: finding them syncs nothing.
     rows = torch.nonzero_static(supervised, size=supervised_count()).squeeze(1).to(hidden.device)
     targets = targets.to(hidden.device)
@@ -165,7 +324,7 @@ def install_chunked_head_loss(model: nn.Module, *, max_micro_batch_rows: int | N
     whose ``loss_function`` is ``ForCausalLMLoss``, take ``labels`` and ``logits_to_keep``, and have a head path
     :func:`resolve_head_transform` verifies, and the run's micro-batch must be able to hold at least
     :data:`MIN_LOGIT_CHUNKS` chunks of rows (``max_micro_batch_rows``, None when unknown); anything else keeps its own
-    forward."""
+    forward. :data:`MICRO_BATCH_TOKENS_ENV`, read here once, bounds the tokens of one forward."""
     if getattr(model.forward, "func", None) is _chunked_loss_forward:
         return True
     if getattr(getattr(model, "config", None), "model_type", None) not in PLAIN_CAUSAL_LOSS_MODEL_TYPES:
@@ -183,7 +342,8 @@ def install_chunked_head_loss(model: nn.Module, *, max_micro_batch_rows: int | N
     except (TypeError, ValueError):
         return False
     forward = model.forward
+    micro_batch_tokens = int(os.environ.get(MICRO_BATCH_TOKENS_ENV) or 0)
     model.forward = functools.update_wrapper(
-        functools.partial(_chunked_loss_forward, model, forward, transform), forward, updated=()
+        functools.partial(_chunked_loss_forward, model, forward, transform, micro_batch_tokens), forward, updated=()
     )
     return True

@@ -14,6 +14,7 @@ from halo.models import chunked_head_loss
 from halo.models.chunked_head_loss import install_chunked_head_loss
 from halo.models.head_transform import resolve_head_transform
 from halo.models.introspection.module_tree import hidden_state_backbone
+from tests.common.fused_lora_block_models import adapted, glimmer
 from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MUSE_GLIMMER_FAMILY, tiny_family_model
 
 FAMILIES = {"qwen3": TINY_DENSE_FAMILY, "muse_glimmer": TINY_MUSE_GLIMMER_FAMILY}
@@ -269,6 +270,121 @@ def test_a_model_outside_the_plain_loss_types_or_with_its_own_loss_keeps_its_for
     dense.loss_function = lambda *args, **kwargs: None
     assert not install_chunked_head_loss(dense, max_micro_batch_rows=None)
     assert getattr(dense.forward, "func", None) is not chunked_head_loss._chunked_loss_forward
+
+
+def _backbone_rows(model) -> list[int]:
+    """The rows of every backbone forward ``model`` runs from here on."""
+    seen = []
+
+    def record(_module, _inputs, output) -> None:
+        seen.append((output[0] if isinstance(output, tuple) else output.last_hidden_state).size(0))
+
+    hidden_state_backbone(model).register_forward_hook(record)
+    return seen
+
+
+def _assert_same_step(outputs, grads, expected, expected_grads):
+    torch.testing.assert_close(outputs.loss, expected.loss, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(outputs.token_accuracy, expected.token_accuracy)
+    assert outputs.logits is None
+    assert grads and grads.keys() == expected_grads.keys()
+    for name, grad in grads.items():
+        torch.testing.assert_close(grad, expected_grads[name], rtol=1e-4, atol=1e-6, msg=name)
+
+
+@pytest.mark.parametrize("loss_weight", [1.0, 0.3], ids=["unit-gradient", "rescaled-gradient"])
+@pytest.mark.parametrize("given_count", [True, False], ids=["sum-over-count", "mean"])
+@pytest.mark.parametrize("family", sorted(FAMILIES))
+@pytest.mark.parametrize("rows_per_forward", [2, 4], ids=["even-split", "uneven-split"])
+def test_micro_batches_of_whole_rows_sum_to_the_one_forwards_loss_and_gradients(
+    family, given_count, loss_weight, rows_per_forward, monkeypatch
+):
+    """Six rows of 24 tokens, at most ``rows_per_forward`` x 24 tokens per forward: the backbone runs on 2+2+2 or 4+2
+    rows, and the loss, the token accuracy and every gradient equal the one forward's up to the order of the sums
+    (the loss's denominator is the whole batch's; a loss gradient other than one rescales the summed gradients)."""
+    monkeypatch.setattr(
+        logprobs, "LOGIT_CHUNK_ELEMENTS", CHUNK_ROWS * _model(family).config.get_text_config().vocab_size
+    )
+    one_forward = _model(family)
+    assert install_chunked_head_loss(one_forward, max_micro_batch_rows=None)
+    ids, labels, supervised = _batch(one_forward, rows=6)
+    num_items = supervised if given_count else None
+    expected, expected_grads = _loss_and_grads(one_forward, ids, labels, num_items, loss_weight)
+    monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, str(rows_per_forward * 24 + 23))
+    micro = _model(family)
+    assert install_chunked_head_loss(micro, max_micro_batch_rows=None)
+    seen = _backbone_rows(micro)
+    outputs, grads = _loss_and_grads(micro, ids, labels, num_items, loss_weight)
+    assert seen == ([2, 2, 2] if rows_per_forward == 2 else [4, 2])
+    _assert_same_step(outputs, grads, expected, expected_grads)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "expected_rows"),
+    [(0, [6]), (6 * 24, [6]), (6 * 24 - 1, [5, 1]), (2 * 24, [2, 2, 2]), (24, [1] * 6), (7, [1] * 6)],
+    ids=["unset", "six-rows-exactly", "one-token-short-of-six-rows", "two-rows", "one-row", "under-one-row"],
+)
+def test_the_micro_batch_is_a_rule_on_tokens_per_forward(tokens, expected_rows, monkeypatch):
+    """Rows per forward = tokens // length, at least one: a batch the tokens hold runs as one forward (both sides of
+    the bound), a larger one as whole rows; a bound under one row still runs one row per forward."""
+    monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, str(tokens))
+    model = _installed("muse_glimmer", monkeypatch)
+    seen = _backbone_rows(model)
+    ids, labels, supervised = _batch(model, rows=6)
+    _loss_and_grads(model, ids, labels, supervised)
+    assert seen == expected_rows
+
+
+def test_a_call_the_micro_batches_cannot_split_runs_as_one_forward(monkeypatch):
+    """No gradient (an evaluation under no_grad), another tensor argument, or an output the micro-batches do not
+    assemble: one forward of the whole batch."""
+    monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, "24")
+    model = _installed("muse_glimmer", monkeypatch)
+    seen = _backbone_rows(model)
+    ids, labels, supervised = _batch(model, rows=3)
+    with torch.no_grad():
+        model(input_ids=ids, labels=labels, use_cache=False)
+    assert seen == [3]
+    seen.clear()
+    model(input_ids=ids, labels=labels, use_cache=False, output_hidden_states=True)
+    assert seen == [3]
+    seen.clear()
+    model(input_ids=ids, labels=labels, use_cache=False, cache_position=torch.arange(ids.size(1)))
+    assert seen == [3]
+    seen.clear()
+    model(input_ids=ids, labels=labels, use_cache=False, attention_mask=torch.ones_like(ids))
+    assert seen == [1, 1, 1]
+
+
+@pytest.mark.parametrize("checkpointing", [False, True], ids=["eager", "checkpointed"])
+def test_a_lora_runs_micro_batches_sum_to_its_one_forward_under_checkpointing(checkpointing, monkeypatch):
+    """The row's shape with its dropout off: LoRA adapters (the only trainable parameters) over a frozen base,
+    installed before the adapters wrap the model as the SFT script installs it, under non-reentrant checkpointing:
+    the micro-batches' adapter gradients equal the one forward's up to the order of the sums."""
+    monkeypatch.setattr(logprobs, "LOGIT_CHUNK_ELEMENTS", CHUNK_ROWS * glimmer().config.get_text_config().vocab_size)
+
+    def lora_model():
+        base = glimmer()
+        base.requires_grad_(False)
+        assert install_chunked_head_loss(base, max_micro_batch_rows=None)
+        model = adapted(base, lora_dropout=0.0)
+        generator = torch.Generator().manual_seed(2)
+        with torch.no_grad():
+            for name, parameter in model.named_parameters():
+                if "lora_B" in name:
+                    parameter.copy_(torch.randn(parameter.shape, generator=generator) * 0.05)
+        if checkpointing:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        return model.train()
+
+    one_forward = lora_model()
+    ids, labels, supervised = _batch(one_forward, rows=4)
+    expected, expected_grads = _loss_and_grads(one_forward, ids, labels, supervised)
+    monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, str(24))
+    micro = lora_model()
+    outputs, grads = _loss_and_grads(micro, ids, labels, supervised)
+    assert all("lora_" in name for name in grads) and len(grads) == len(expected_grads) > 0
+    _assert_same_step(outputs, grads, expected, expected_grads)
 
 
 if __name__ == "__main__":
