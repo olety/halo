@@ -455,13 +455,14 @@ def scratch_dataset_maps(staging_dir: str):
 def save_to_disk_on_threads(dataset: Dataset, path: str, num_shards: int) -> None:
     """Write ``dataset`` into ``path`` as ``dataset.save_to_disk(path, num_shards=num_shards)`` writes it, the same
     files byte for byte, with each shard on its own thread: pyarrow releases the GIL while it copies and writes, and
-    no process is spawned."""
-    # The shard views are made on this thread: datasets fingerprints each one, and its hasher is not known to be
-    # thread-safe.
-    shards = [
-        dataset.shard(num_shards=num_shards, index=index, contiguous=True).with_format("arrow")
-        for index in range(num_shards)
-    ]
+    no process is spawned. A shard is a slice of the dataset's table, cut where ``Dataset.shard(contiguous=True)``
+    cuts it; a dataset with an indices mapping is saved by ``save_to_disk`` itself."""
+    if dataset._indices is not None:
+        dataset.save_to_disk(path, num_shards=num_shards)
+        return
+    table, features = dataset.data.table, dataset.features
+    rows, longer = divmod(len(dataset), num_shards)
+    starts = [index * rows + min(index, longer) for index in range(num_shards + 1)]
     names = [f"data-{index:05d}-of-{num_shards:05d}.arrow" for index in range(num_shards)]
     state_keys = ("_fingerprint", "_format_columns", "_format_kwargs", "_format_type", "_output_all_columns")
     state = {key: vars(dataset)[key] for key in state_keys}
@@ -472,8 +473,8 @@ def save_to_disk_on_threads(dataset: Dataset, path: str, num_shards: int) -> Non
     os.makedirs(path, exist_ok=True)
     with concurrent.futures.ThreadPoolExecutor(num_shards, thread_name_prefix="shard-writer") as pool:
         writes = [
-            pool.submit(_write_shard, shard, os.path.join(path, name))
-            for shard, name in zip(shards, names, strict=True)
+            pool.submit(_write_shard, table.slice(start, end - start), features, os.path.join(path, name))
+            for start, end, name in zip(starts[:-1], starts[1:], names, strict=True)
         ]
         for write in writes:
             write.result()
@@ -484,12 +485,13 @@ def save_to_disk_on_threads(dataset: Dataset, path: str, num_shards: int) -> Non
         json.dump({key: info[key] for key in sorted(info)}, handle, indent=2)
 
 
-def _write_shard(shard: Dataset, path: str) -> None:
+def _write_shard(part: pa.Table, features: datasets.Features, path: str) -> None:
     """One shard file, written in datasets' own batches by datasets' own writer."""
-    writer = ArrowWriter(features=shard.features, path=path, embed_local_files=True)
+    writer = ArrowWriter(features=features, path=path, embed_local_files=True)
+    batch = datasets.config.DEFAULT_MAX_BATCH_SIZE
     try:
-        for table in shard.iter(datasets.config.DEFAULT_MAX_BATCH_SIZE):
-            writer.write_table(table)
+        for offset in range(0, part.num_rows, batch):
+            writer.write_table(part.slice(offset, batch))
         writer.finalize()
     finally:
         writer.close()

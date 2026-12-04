@@ -85,12 +85,15 @@ def test_a_failing_transform_leaves_no_staged_maps_behind(dirs):
     assert _unlocked_entries(cache) == [], os.listdir(cache)
 
 
-@pytest.mark.parametrize("num_shards", [1, 2, 5])
-def test_shards_written_on_threads_are_the_files_save_to_disk_writes(tmp_path, num_shards):
+@pytest.mark.parametrize("num_shards", [1, 2, 3, 5, 7])
+@pytest.mark.parametrize("selected", [False, True])
+def test_shards_written_on_threads_are_the_files_save_to_disk_writes(tmp_path, num_shards, selected):
     rows = 2500  # several of datasets' 1,000-row write batches in a shard
     source = Dataset.from_dict(
         {"ids": [[row] * (row % 7) for row in range(rows)], "text": [f"r{row}" for row in range(rows)]}
     )
+    if selected:  # rows behind an indices mapping
+        source = source.select(range(rows - 1, -1, -2))
     threaded, reference = tmp_path / "threaded", tmp_path / "reference"
 
     save_to_disk_on_threads(source, str(threaded), num_shards)
