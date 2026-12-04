@@ -9,6 +9,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import subprocess
 import weakref
 from pathlib import Path
@@ -28,6 +29,8 @@ _ASCII_PIECE_CHARACTERS = frozenset(chr(code) for code in range(128) if code != 
 _INT32_MAX = (1 << 31) - 1
 # Threads that verify the ASCII pieces' own BPE while the encoder builds.
 _BUILD_THREADS = 16
+# The head of tokenizer.json read for its normalizer and pre-tokenizer, which precede the vocabulary.
+_HEAD_BYTES = 1 << 20
 # gemma_spm_bpe.h's statuses.
 _STATUS_NO_MEMORY = -2
 
@@ -193,6 +196,30 @@ def start_gemma_spm_compile() -> concurrent.futures.Future:
     """Starts compiling the C encoder on a thread, once per process; the future holds the library, or the compile's
     OSError or CalledProcessError."""
     return start_c_library_compile("gemma_spm_bpe", [_SOURCE])
+
+
+def start_gemma_spm_compile_for(tokenizer_json: Path) -> bool:
+    """Starts the compile (:func:`start_gemma_spm_compile`) when ``tokenizer_json`` has the normalizer and the
+    pre-tokenizer this encoder takes, read from its first MiB without parsing its vocabulary; returns whether it
+    started. An unreadable file, or one whose fields are not in that head, starts nothing."""
+    try:
+        with open(tokenizer_json, "rb") as handle:
+            head = handle.read(_HEAD_BYTES).decode("utf-8", errors="ignore")
+    except OSError:
+        return False
+    fields = {}
+    for key in ("normalizer", "pre_tokenizer"):
+        found = re.search(rf'"{key}"\s*:\s*', head)
+        if found is None:
+            return False
+        try:
+            fields[key] = json.JSONDecoder().raw_decode(head, found.end())[0]
+        except json.JSONDecodeError:
+            return False
+    if fields["normalizer"] != _NORMALIZER or not _leaves_text_whole(fields["pre_tokenizer"]):
+        return False
+    start_gemma_spm_compile()
+    return True
 
 
 def _address(array: np.ndarray) -> int:

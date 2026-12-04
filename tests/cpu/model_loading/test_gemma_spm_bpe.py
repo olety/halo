@@ -156,5 +156,20 @@ def test_a_host_where_the_encoder_does_not_build_gets_none_and_the_reason(tokeni
     assert built is None and reason.startswith("gemma_spm_bpe.c did not build")
 
 
+def test_the_compile_starts_early_only_for_a_tokenizer_file_of_the_encoders_shape(tokenizer, tmp_path, monkeypatch):
+    started = []
+    monkeypatch.setattr(gemma_spm_bpe, "start_gemma_spm_compile", lambda: started.append(True))
+    gemma = tmp_path / "gemma.json"
+    tokenizer.backend_tokenizer.save(str(gemma))
+    assert gemma_spm_bpe.start_gemma_spm_compile_for(gemma) and started == [True]
+    other = tmp_path / "other.json"
+    spec = json.loads(gemma.read_text())
+    other.write_text(json.dumps(spec | {"normalizer": {"type": "NFC"}}))
+    assert not gemma_spm_bpe.start_gemma_spm_compile_for(other)
+    assert not gemma_spm_bpe.start_gemma_spm_compile_for(tmp_path / "missing.json")
+    other.write_text('{"version": "1.0", "normalizer": {"type": "Replace", "pattern"')
+    assert not gemma_spm_bpe.start_gemma_spm_compile_for(other) and started == [True]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
