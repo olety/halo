@@ -442,7 +442,9 @@ def sigmoid_gate_eager(attn: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     return attn * torch.sigmoid(gate)
 
 
-@triton.jit(do_not_specialize=["numel"])
+# ``numel`` stays specialized: its divisibility by 16 lets Triton prove the mask constant over 16-byte vectors;
+# unspecialized, every element moved alone (the backward ran 2.3x slower on an H200).
+@triton.jit
 def _sigmoid_gate_fwd_kernel(attn_ptr, gate_ptr, out_ptr, numel, BLOCK: tl.constexpr):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < numel
@@ -472,7 +474,7 @@ def _sigmoid_gate_fp8_fwd_kernel(
         tl.store(scale_t_ptr + groups * m_pad + row, decode, mask=(groups < k_blocks) & (row < n_rows))
 
 
-@triton.jit(do_not_specialize=["numel"])
+@triton.jit
 def _sigmoid_gate_bwd_kernel(attn_ptr, gate_ptr, dout_ptr, dattn_ptr, dgate_ptr, numel, BLOCK: tl.constexpr):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < numel
