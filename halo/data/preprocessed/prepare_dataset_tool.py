@@ -24,6 +24,7 @@ from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, load_parquet_in_memory, split_train_test
+from halo.data.sources.parquet_strings import start_parquet_strings_build
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
@@ -83,7 +84,9 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
-    """The bake's tokenizer; for a raw-text bake, its C encoder starts building while the input loads."""
+    """The bake's tokenizer; for a raw-text bake, its C encoder starts building while the input loads. The input's
+    parquet string decoder compiles while the tokenizer loads."""
+    start_parquet_strings_build()
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_tokenizer_overrides(tokenizer, config)

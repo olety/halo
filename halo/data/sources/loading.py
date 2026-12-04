@@ -20,6 +20,7 @@ from halo.data.render_columns import (
     resolve_declared_render_columns,
 )
 from halo.data.sources.corpus import build_corpus, placeholder_test_split, resolve_dataset_ratios, subset_dataset_dict
+from halo.data.sources.parquet_strings import read_parquet_table
 from halo.data.sources.paths import (
     DATA_FILE_BUILDERS,
     METADATA_FILE,
@@ -36,6 +37,7 @@ from halo.data.sources.paths import (
 from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
+from halo.hardware import available_cpu_count
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.consensus import (
@@ -136,7 +138,7 @@ def load_parquet_in_memory(path: str) -> DatasetDict | None:
         return None
     if is_global_main_process():
         logger.info(f"Loading dataset from local file: {key}")
-    dataset = Dataset(pq.read_table(key, memory_map=True), split=Split.TRAIN, fingerprint=agreed)
+    dataset = Dataset(read_parquet_table(key, available_cpu_count()), split=Split.TRAIN, fingerprint=agreed)
     stamp_cache_key(dataset, f"parquet_{agreed}")
     return DatasetDict({"train": dataset})
 
