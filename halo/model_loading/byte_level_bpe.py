@@ -624,12 +624,12 @@ def _build_encoder_from(
     if (
         reason is not None
         and model
-        and serialized is not None
+        and (serialized is not None or identity is not None)
         and gemma_spm_unsupported_reason(model.spec, model) is None
     ):
         if not fast_path_on(GEMMA_SPM_BPE):
             return None, f"{GEMMA_SPM_BPE} is off"
-        return build_gemma_spm_encoder(tokenizer, serialized, model)
+        return build_gemma_spm_encoder(tokenizer, serialized, model, identity=identity)
     if reason is None and not fast_path_on(BYTE_LEVEL_BPE):
         reason = f"{BYTE_LEVEL_BPE} is off"
     if reason is not None:

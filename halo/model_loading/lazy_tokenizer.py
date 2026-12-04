@@ -65,6 +65,30 @@ _SUPPORTED_SPLIT_PATTERNS = frozenset({_QWEN2_SPLIT_PATTERN, _O200K_SPLIT_PATTER
 _SPLIT_STEP = {"type": "Split", "behavior": "Isolated", "invert": False}
 _BYTE_LEVEL_STEP = {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False}
 _BPE_SETTINGS = {"type": "BPE", "dropout": None, "byte_fallback": False}
+# What GemmaTokenizer.__init__ (transformers 5.24.1, models/gemma/tokenization_gemma.py) builds its backend's steps and
+# BPE as, around the vocabulary, merges, post-processor and added tokens it keeps from tokenizer.json: a file whose own
+# steps are these is what the stock load holds.
+_GEMMA_STEPS = {
+    "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u2581"},
+    "pre_tokenizer": {"type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious", "invert": False},
+    "decoder": {
+        "type": "Sequence",
+        "decoders": [
+            {"type": "Replace", "pattern": {"String": "\u2581"}, "content": " "},
+            {"type": "ByteFallback"},
+            {"type": "Fuse"},
+        ],
+    },
+}
+_GEMMA_BPE_SETTINGS = {
+    "type": "BPE",
+    "dropout": None,
+    "continuing_subword_prefix": None,
+    "end_of_word_suffix": None,
+    "fuse_unk": True,
+    "byte_fallback": True,
+    "ignore_merges": False,
+}
 _ADDED_FLAGS = ("special", "normalized", "lstrip", "rstrip", "single_word")
 
 # Model types where TokenizersBackend._patch_mistral_regex can warn or rewrite pre_tokenizer in transformers 5.24.1.
@@ -413,7 +437,12 @@ def _resolve_local_tokenizer_class(directory: Path, tokenizer_config: dict) -> t
         and resolved.__module__ == "transformers.models.qwen2.tokenization_qwen2"
         and issubclass(resolved, TokenizersBackend)
     )
-    if not (is_plain_backend or is_stock_qwen2):
+    is_stock_gemma = (
+        resolved.__name__ == "GemmaTokenizer"
+        and resolved.__module__ == "transformers.models.gemma.tokenization_gemma"
+        and issubclass(resolved, TokenizersBackend)
+    )
+    if not (is_plain_backend or is_stock_qwen2 or is_stock_gemma):
         return None, f"tokenizer class {resolved.__module__}.{resolved.__name__} has custom __init__"
     if not is_stock_fast_tokenizer_class(resolved):
         return None, f"{resolved.__name__} failed stock fast tokenizer class checks"
@@ -432,6 +461,30 @@ def _class_special_defaults(target_cls: type) -> dict[str, Any]:
         if param is not None and param.default is not inspect.Parameter.empty:
             defaults[key] = param.default
     return defaults
+
+
+def _gemma_steps_reason(spec: dict, tokenizer_config: dict, target_cls: type) -> str | None:
+    """Why the stock GemmaTokenizer's backend would not be ``spec`` itself, or None: its __init__ builds the normalizer,
+    pre-tokenizer, decoder and BPE settings afresh (the BPE's unknown token from the config) and keeps only the file's
+    vocabulary, merges, post-processor and added tokens, so the file's own steps must be those it builds."""
+    for key, built in _GEMMA_STEPS.items():
+        if spec.get(key) != built:
+            return f"tokenizer.json's {key} is not the one GemmaTokenizer builds"
+    settings = spec.get("model") or {}
+    if any(settings.get(key) != value for key, value in _GEMMA_BPE_SETTINGS.items()):
+        return "tokenizer.json's model is not the BPE GemmaTokenizer builds"
+    raw_unk = (
+        tokenizer_config["unk_token"]
+        if "unk_token" in tokenizer_config
+        else _class_special_defaults(target_cls)["unk_token"]
+    )
+    try:
+        unk = _parse_token_entry(raw_unk)
+    except ValueError as exc:
+        return str(exc)
+    if unk is None or settings.get("unk_token") != unk[0]:
+        return "tokenizer.json's BPE unk_token is not the config's, which GemmaTokenizer builds its BPE with"
+    return None
 
 
 def _verify_and_build_state(
@@ -453,35 +506,41 @@ def _verify_and_build_state(
         return None, "tokenizer.json defines non-null padding or truncation"
 
     is_qwen2 = target_cls.__name__ == "Qwen2Tokenizer"
-    normalizer = spec.get("normalizer")
-    if is_qwen2:
-        if normalizer != {"type": "NFC"}:
-            return None, f"Qwen2Tokenizer requires NFC normalizer, got {normalizer!r}"
-        if bool(tokenizer_config.get("add_prefix_space", False)):
-            return None, "Qwen2Tokenizer add_prefix_space=True not served by C encoder"
-    elif normalizer not in (None, {"type": "NFC"}):
-        return None, f"normalizer {normalizer!r} is neither NFC nor absent"
+    is_gemma = target_cls.__name__ == "GemmaTokenizer"
+    if is_gemma:
+        gemma_reason = _gemma_steps_reason(spec, tokenizer_config, target_cls)
+        if gemma_reason is not None:
+            return None, gemma_reason
+    else:
+        normalizer = spec.get("normalizer")
+        if is_qwen2:
+            if normalizer != {"type": "NFC"}:
+                return None, f"Qwen2Tokenizer requires NFC normalizer, got {normalizer!r}"
+            if bool(tokenizer_config.get("add_prefix_space", False)):
+                return None, "Qwen2Tokenizer add_prefix_space=True not served by C encoder"
+        elif normalizer not in (None, {"type": "NFC"}):
+            return None, f"normalizer {normalizer!r} is neither NFC nor absent"
 
-    split_pattern = _extract_split_pattern(spec)
-    if split_pattern is None:
-        return None, "pre_tokenizer is not a supported Split + ByteLevel(use_regex=False)"
-    if is_qwen2 and split_pattern != _QWEN2_SPLIT_PATTERN:
-        return None, "Qwen2Tokenizer tokenizer.json pre_tokenizer differs from Qwen2 regex"
+        split_pattern = _extract_split_pattern(spec)
+        if split_pattern is None:
+            return None, "pre_tokenizer is not a supported Split + ByteLevel(use_regex=False)"
+        if is_qwen2 and split_pattern != _QWEN2_SPLIT_PATTERN:
+            return None, "Qwen2Tokenizer tokenizer.json pre_tokenizer differs from Qwen2 regex"
 
-    model_settings = spec.get("model") or {}
-    if (
-        any(model_settings.get(k) != v for k, v in _BPE_SETTINGS.items())
-        or model_settings.get("continuing_subword_prefix")
-        or model_settings.get("end_of_word_suffix")
-        or not isinstance(model_settings.get("ignore_merges", False), bool)
-    ):
-        return None, "model is not a plain BPE without dropout/byte_fallback/subword affixes"
-    if is_qwen2 and (
-        model_settings.get("unk_token") is not None
-        or bool(model_settings.get("fuse_unk", False))
-        or bool(model_settings.get("ignore_merges", False))
-    ):
-        return None, "Qwen2Tokenizer model settings differ from stock Qwen2 BPE defaults"
+        model_settings = spec.get("model") or {}
+        if (
+            any(model_settings.get(k) != v for k, v in _BPE_SETTINGS.items())
+            or model_settings.get("continuing_subword_prefix")
+            or model_settings.get("end_of_word_suffix")
+            or not isinstance(model_settings.get("ignore_merges", False), bool)
+        ):
+            return None, "model is not a plain BPE without dropout/byte_fallback/subword affixes"
+        if is_qwen2 and (
+            model_settings.get("unk_token") is not None
+            or bool(model_settings.get("fuse_unk", False))
+            or bool(model_settings.get("ignore_merges", False))
+        ):
+            return None, "Qwen2Tokenizer model settings differ from stock Qwen2 BPE defaults"
     if _adds_ids_without_specials(spec.get("post_processor")):
         return None, "post_processor changes sequence ids with add_special_tokens=False"
 
@@ -546,22 +605,29 @@ def _verify_and_build_state(
     in_vocab_ids = [idx for idx in sorted_ids if spec_by_id[idx]["content"] in in_vocab_contents]
     outside_vocab_ids = [idx for idx in sorted_ids if spec_by_id[idx]["content"] not in in_vocab_contents]
 
-    if is_qwen2:
+    # Qwen2Tokenizer and GemmaTokenizer rebuild the backend around the vocabulary and add the added tokens to it, so one
+    # outside the vocabulary gets the next free id: the file's ids must be those.
+    if is_qwen2 or is_gemma:
         if any(idx >= vocab_size for idx in in_vocab_ids):
-            return None, "Qwen2Tokenizer in-vocab added token has id >= vocab_size"
+            return None, f"{target_cls.__name__} in-vocab added token has id >= vocab_size"
         if outside_vocab_ids:
             expected_ids = list(range(vocab_size, vocab_size + len(outside_vocab_ids)))
             if outside_vocab_ids != expected_ids:
-                return None, "Qwen2Tokenizer non-vocab added token IDs are not contiguous after vocab_size"
+                return None, f"{target_cls.__name__} non-vocab added token IDs are not contiguous after vocab_size"
 
-    # Reject custom *_token keys or dict extra_special_tokens (model-specific dynamic special token attrs).
+    # Custom *_token keys name model-specific special tokens: from_pretrained moves each string one to
+    # model_specific_special_tokens in the file's order, before a mapping in extra_special_tokens (transformers 5.24.1,
+    # tokenization_utils_base.py:1857-1863); any other value is left to the stock load.
+    custom_named: dict[str, str] = {}
     for key, val in tokenizer_config.items():
         if key in ("add_bos_token", "add_eos_token"):
             if val:  # the stock load then adds the token to every encoded sequence through its post-processor
                 return None, f"tokenizer_config.json sets {key}"
             continue
         if key not in _SPECIAL_TOKENS_ATTRIBUTES and key.endswith("_token") and val is not None:
-            return None, f"custom special token attribute {key!r} present in tokenizer_config.json"
+            if not isinstance(val, str) or hasattr(LazyByteLevelBpeTokenizer, key):
+                return None, f"custom special token attribute {key!r} present in tokenizer_config.json"
+            custom_named[key] = val
 
     raw_extra = tokenizer_config.get("extra_special_tokens")
     if raw_extra == {}:
@@ -585,6 +651,7 @@ def _verify_and_build_state(
             ):
                 return None, f"extra_special_tokens entry {name!r} is not a new name for a token string"
         named_extra, raw_extra = dict(raw_extra), None
+    named_extra = {**custom_named, **named_extra}
     if raw_extra is None and "additional_special_tokens" in tokenizer_config:
         raw_extra = tokenizer_config.get("additional_special_tokens")
     if raw_extra is None:

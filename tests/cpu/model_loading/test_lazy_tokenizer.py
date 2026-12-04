@@ -5,6 +5,7 @@ once, a mapping of named special tokens (Inkling 2's extra_special_tokens) is se
 checkpoint it cannot prove loads stock."""
 
 import gc
+import hashlib
 import json
 import os
 import pickle
@@ -455,8 +456,144 @@ def test_the_added_tokens_found_in_a_vocab_are_its_keys(model):
     assert _find_added_in_vocab_bytes(vocab_raw, vocab_cleaned, contents) == {c for c in contents if c in vocab}
 
 
-def test_a_gemma_checkpoint_loads_stock():
-    assert try_load_lazy_tokenizer_from_dir(str(_snapshot(GEMMA4_26B_A4B))) is None
+# Gemma 4: GemmaTokenizer rebuilds the backend's steps around the file's vocabulary, merges, post-processor and added
+# tokens, and its tokenizer_config.json names 22 special tokens by *_token keys and one in an extra_special_tokens list.
+_GEMMA_TEXTS = [*_TEXTS, "<start_of_turn>model\n<|turn>user <|image|> ok<turn|>", "▁ a▁b  c", "\U00030ede rare ﬁ"]
+
+
+def test_a_lazy_gemma_tokenizer_answers_as_the_stock_one_without_loading_it(loads):
+    path = str(_snapshot(GEMMA4_26B_A4B))
+    stock = AutoTokenizer.from_pretrained(path)
+    loads.clear()
+    lazy = try_load_lazy_tokenizer_from_dir(path)
+    assert is_lazy_byte_level_bpe_tokenizer(lazy)
+    assert len(lazy) == len(stock)
+    for name in _SERVED:
+        assert getattr(lazy, name) == getattr(stock, name), name
+    assert lazy.extra_special_tokens == stock.extra_special_tokens
+    assert _added(lazy) == _added(stock)
+    assert isinstance(lazy, type(stock)) and type(stock).__name__ == "GemmaTokenizer"
+    assert is_stock_fast_tokenizer(lazy)
+    assert loads == []
+    # What the stock load holds is the file: the lazy tokenizer's own backend encodes as the stock one.
+    assert json.loads(stock.backend_tokenizer.to_str()) == json.loads(
+        (_snapshot(GEMMA4_26B_A4B) / "tokenizer.json").read_text(encoding="utf-8")
+    )
+    ours = lazy.halo_lazy_untruncated_rust_backend().encode_batch_fast(_GEMMA_TEXTS, add_special_tokens=False)
+    theirs = stock.backend_tokenizer.encode_batch_fast(_GEMMA_TEXTS, add_special_tokens=False)
+    assert [encoding.ids for encoding in ours] == [encoding.ids for encoding in theirs]
+    assert loads == []
+    assert lazy.backend_tokenizer.to_str() == stock.backend_tokenizer.to_str()  # the kit's tokenizer_sha256
+    assert loads == [path]
+
+
+def test_the_gemma_encoder_of_a_lazy_tokenizer_encodes_as_the_stock_one_and_pickles_lazy(loads):
+    path = str(_snapshot(GEMMA4_26B_A4B))
+    stock_encoder = resolve_byte_level_bpe_encoder(AutoTokenizer.from_pretrained(path))
+    loads.clear()
+    lazy = try_load_lazy_tokenizer_from_dir(path)
+    prebuild_byte_level_bpe_encoder(lazy)
+    lazy_encoder = resolve_byte_level_bpe_encoder(lazy)
+    assert type(lazy_encoder).__name__ == type(stock_encoder).__name__ == "GemmaSpmEncoder"
+    assert (
+        lazy_encoder.identity
+        == hashlib.sha256((_snapshot(GEMMA4_26B_A4B) / "tokenizer.json").read_bytes()).hexdigest()
+    )
+    column = pa.array(_GEMMA_TEXTS * 8, pa.large_string())
+    for cap in (None, 7):
+        ours = lazy_encoder.encode_column(column, [lazy.eos_token_id], cap, 3)
+        theirs = stock_encoder.encode_column(column, [lazy.eos_token_id], cap, 3)
+        assert all(
+            np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1]) for a, b in zip(ours, theirs, strict=True)
+        ), cap
+    again = pickle.loads(pickle.dumps(lazy_encoder))
+    assert again.identity == lazy_encoder.identity
+    assert [p[0].tolist() for p in again.encode_column(column, [], None, 2)] == [
+        p[0].tolist() for p in lazy_encoder.encode_column(column, [], None, 2)
+    ]
+    assert loads == []
+    assert is_unmaterialized_lazy_tokenizer(lazy)
+
+
+def test_the_bake_of_a_lazy_gemma_tokenizer_gives_the_stock_rows_and_loads_nothing(tmp_path, monkeypatch, loads):
+    source = _source(tmp_path)
+    config = PreprocessingConfig(
+        model_name_or_path=str(_snapshot(GEMMA4_26B_A4B)), mode="text", text_field="text", max_length=16, num_proc=2
+    )
+    try:
+        lazy = prepare_dataset_tool.load_tokenizer(config)
+        assert is_lazy_byte_level_bpe_tokenizer(lazy)
+        lazy_rows = _bake(source, lazy, config)
+        assert loads == []
+        assert is_unmaterialized_lazy_tokenizer(lazy)
+        monkeypatch.setenv(env.LAZY_TOKENIZER, "0")
+        stock = prepare_dataset_tool.load_tokenizer(config)
+        assert not is_lazy_byte_level_bpe_tokenizer(stock)
+        assert lazy_rows == _bake(source, stock, config)
+    finally:
+        join_byte_level_bpe_prebuilds()
+        gc.unfreeze()
+
+
+def _gemma_with_an_added_token_outside_the_vocab(copy: Path, offset: int) -> None:
+    """Adds <outside> as a special added token at the vocabulary's size + ``offset``, named by a custom *_token key."""
+    spec = json.loads((copy / "tokenizer.json").read_text(encoding="utf-8"))
+    config = json.loads((copy / "tokenizer_config.json").read_text(encoding="utf-8"))
+    entry = {"id": len(spec["model"]["vocab"]) + offset, "content": "<outside>", "single_word": False, "lstrip": False}
+    spec["added_tokens"].append({**entry, "rstrip": False, "normalized": False, "special": True})
+    config["outside_token"] = "<outside>"
+    (copy / "tokenizer.json").write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+    (copy / "tokenizer_config.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+
+
+def test_a_gemma_added_token_outside_the_vocab_is_served_at_the_id_the_stock_load_gives_it(tmp_path, loads):
+    copy = _copy(GEMMA4_26B_A4B, tmp_path / "next")
+    _gemma_with_an_added_token_outside_the_vocab(copy, 0)
+    stock = AutoTokenizer.from_pretrained(str(copy))
+    loads.clear()
+    lazy = try_load_lazy_tokenizer_from_dir(str(copy))
+    assert is_lazy_byte_level_bpe_tokenizer(lazy)
+    assert len(lazy) == len(stock) and lazy.all_special_ids == stock.all_special_ids and _added(lazy) == _added(stock)
+    assert loads == []
+    gap = _copy(GEMMA4_26B_A4B, tmp_path / "gap")
+    _gemma_with_an_added_token_outside_the_vocab(gap, 7)
+    assert try_load_lazy_tokenizer_from_dir(str(gap)) is None
+
+
+def test_named_and_listed_special_tokens_are_listed_in_the_stock_order(tmp_path, loads):
+    copy = _copy(GEMMA4_26B_A4B, tmp_path / "copy")
+    config = json.loads((copy / "tokenizer_config.json").read_text(encoding="utf-8"))
+    assert config["extra_special_tokens"] and any(key.endswith("_token") and key not in _SERVED for key in config)
+    stock = AutoTokenizer.from_pretrained(str(copy))
+    loads.clear()
+    lazy = try_load_lazy_tokenizer_from_dir(str(copy))
+    assert lazy.all_special_tokens == stock.all_special_tokens and lazy.all_special_ids == stock.all_special_ids
+    assert loads == []
+
+
+_GEMMA_REFUSED = {
+    "another normalizer": lambda spec, config: spec.update(normalizer={"type": "NFC"}),
+    "a pre-tokenizer that isolates": lambda spec, config: spec["pre_tokenizer"].update(behavior="Isolated"),
+    "another decoder": lambda spec, config: spec["decoder"]["decoders"].pop(),
+    "no fused unknowns": lambda spec, config: spec["model"].update(fuse_unk=False),
+    "an unknown token the config does not name": lambda spec, config: config.update(unk_token="<pad>"),
+    "a named token outside added_tokens": lambda spec, config: config.update(foo_token="<not an added token>"),
+    "a named token that is no string": lambda spec, config: config.update(
+        foo_token={"content": "<bos>", "special": True}
+    ),
+    "a BOS added to every sequence": lambda spec, config: config.update(add_bos_token=True),
+}
+
+
+@pytest.mark.parametrize("change", sorted(_GEMMA_REFUSED))
+def test_a_gemma_checkpoint_the_lazy_tokenizer_cannot_prove_loads_stock(change, tmp_path):
+    copy = _copy(GEMMA4_26B_A4B, tmp_path / "copy")
+    spec = json.loads((copy / "tokenizer.json").read_text(encoding="utf-8"))
+    config = json.loads((copy / "tokenizer_config.json").read_text(encoding="utf-8"))
+    _GEMMA_REFUSED[change](spec, config)
+    (copy / "tokenizer.json").write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+    (copy / "tokenizer_config.json").write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+    assert try_load_lazy_tokenizer_from_dir(str(copy)) is None
 
 
 if __name__ == "__main__":

@@ -23,8 +23,10 @@ from halo.model_loading.bpe_model_json import (
     ParsedBpeModel,
     bpe_model_from_spec,
     parse_bpe_model,
+    parse_bpe_model_bytes,
     start_bpe_model_json_compile,
 )
+from halo.model_loading.lazy_tokenizer import is_unmaterialized_lazy_tokenizer
 from halo.model_loading.native_build import column_rows, row_ranges, row_texts, start_c_library_compile
 from halo.model_loading.tokenizer_backend import encode_text_batches
 
@@ -144,7 +146,13 @@ def gemma_spm_unsupported_reason(spec: dict, model: ParsedBpeModel | None = None
 
 
 def _added_tokens(tokenizer: PreTrainedTokenizer) -> list[tuple]:
-    """The tokenizer's added tokens with every flag the C encoder reads."""
+    """The tokenizer's added tokens with every flag the C encoder reads; an unmaterialized lazy tokenizer's from its
+    proven tokenizer.json, without loading the stock tokenizer."""
+    if is_unmaterialized_lazy_tokenizer(tokenizer):
+        return sorted(
+            (index, content, normalized, lstrip, rstrip, single_word, special)
+            for index, content, special, normalized, lstrip, rstrip, single_word in tokenizer.halo_lazy_added_tokens_tuple()
+        )
     decoder = tokenizer.backend_tokenizer.get_added_tokens_decoder()
     return sorted(
         (index, token.content, token.normalized, token.lstrip, token.rstrip, token.single_word, token.special)
@@ -397,18 +405,20 @@ class GemmaSpmEncoder:
 
 
 def build_gemma_spm_encoder(
-    tokenizer: PreTrainedTokenizer, serialized: str, model: ParsedBpeModel
+    tokenizer: PreTrainedTokenizer, serialized: str | None, model: ParsedBpeModel, *, identity: str | None = None
 ) -> tuple[GemmaSpmEncoder | None, str]:
     """The C encoder of ``tokenizer``, serialized as ``serialized`` and its model read as ``model``
     (:func:`parse_bpe_model`), or None and why not: the shape :func:`gemma_spm_unsupported_reason` names, or a host
-    where gemma_spm_bpe.c does not build."""
+    where gemma_spm_bpe.c does not build. Its identity is ``identity`` where given (the SHA-256 of a lazy tokenizer's
+    ``tokenizer.json``, whose model was read from those bytes), else the MD5 of ``serialized``."""
     reason = gemma_spm_unsupported_reason(model.spec, model)
     if reason is not None:
         return None, reason
     if ctypes.sizeof(ctypes.c_void_p) != 8:
         return None, "this host's pointers are not 64-bit, as the row views gemma_spm_bpe.c reads are laid out"
     compiled = start_gemma_spm_compile()
-    tables, identity = _encoder_tables(model.spec, model), hashlib.md5(serialized.encode()).hexdigest()
+    tables = _encoder_tables(model.spec, model)
+    identity = identity if identity is not None else hashlib.md5(serialized.encode()).hexdigest()
     try:
         return GemmaSpmEncoder(tokenizer, tables, _bound(compiled.result()), identity), ""
     except (OSError, AttributeError, subprocess.CalledProcessError) as exc:
@@ -417,9 +427,15 @@ def build_gemma_spm_encoder(
 
 
 def rebuild_gemma_spm_encoder(tokenizer: PreTrainedTokenizer) -> GemmaSpmEncoder:
-    """The C encoder of ``tokenizer`` as it serializes now; raises where it no longer takes one."""
-    serialized = tokenizer.backend_tokenizer.to_str()
-    encoder, reason = build_gemma_spm_encoder(tokenizer, serialized, parse_bpe_model(serialized, _build_threads()))
+    """The C encoder of ``tokenizer`` as it serializes now (an unmaterialized lazy tokenizer's from its tokenizer.json,
+    still unloaded); raises where it no longer takes one."""
+    if is_unmaterialized_lazy_tokenizer(tokenizer):
+        raw = tokenizer.halo_lazy_raw_json_bytes()
+        model = parse_bpe_model_bytes(raw, _build_threads())
+        encoder, reason = build_gemma_spm_encoder(tokenizer, None, model, identity=hashlib.sha256(raw).hexdigest())
+    else:
+        serialized = tokenizer.backend_tokenizer.to_str()
+        encoder, reason = build_gemma_spm_encoder(tokenizer, serialized, parse_bpe_model(serialized, _build_threads()))
     if encoder is None:
         raise RuntimeError(f"the Gemma C encoder cannot be rebuilt for this tokenizer: {reason}")
     return encoder
