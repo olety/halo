@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
@@ -32,6 +33,7 @@ from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
 from halo.model_loading.byte_level_bpe import prebuild_byte_level_bpe_encoder, start_byte_level_bpe_compile_for
 from halo.model_loading.gc_pause import cyclic_gc_paused
+from halo.model_loading.gemma_spm_bpe import start_gemma_spm_compile_for
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
 logger = logging.getLogger(__name__)
@@ -92,6 +94,7 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     start_parquet_strings_build()
     if config.mode == "text":
         start_byte_level_bpe_compile_for(config.model_name_or_path)
+        start_gemma_spm_compile_for(Path(config.model_name_or_path) / "tokenizer.json")
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     with cyclic_gc_paused():
         tokenizer = AutoTokenizer.from_pretrained(
