@@ -111,6 +111,9 @@ typedef struct {
 
 _Static_assert(sizeof(bpe_vocab_slot_t) == 16, "bpe_vocab_slot_t must be 16 bytes");
 
+/* A byte the ASCII word cut does not read past (ascii_cut_class): outside every lexer's class range. */
+#define BPE_CUT_STOP 8u
+
 /* ---- Merge hash table & BPE Word::merge_all structures ---- */
 #define BPE_STACK_MERGE_MAX 128
 #define BPE_MAX_WORD_BYTES  (INT32_MAX / 4)
@@ -208,6 +211,10 @@ struct bpe_model {
     uint8_t            added_trig[2];
     int32_t            added_n_triggers;
     int32_t            added_single_first; /* >= 0 iff distinct_first == 1, else -1 */
+
+    /* ascii_class over all 256 bytes, every byte past ASCII BPE_CUT_STOP; in [1] also every byte that may start an added
+     * token: the classes the ASCII word cut reads in a row without ([0]) or with ([1]) the added-token check. */
+    uint8_t            ascii_cut_class[2][256];
 };
 
 /* ---- Shared long-word merge cache: one per bpe_encode_chunks call, read and filled by all of its threads ----
@@ -1096,6 +1103,55 @@ static inline int64_t bpe_match_contraction_uni(const uint8_t *t, int64_t pos, i
  * PATTERN 0: QWEN2 LEXERS (pure-ASCII fast path + full Unicode 16.0 + inline added-token trie)
  * ============================================================================================ */
 
+/* The end of the Qwen2 regex's match at t[i] (a byte that is not BPE_CUT_STOP) by its ASCII branches over ``cls`` (one of
+ * the model's ascii_cut_class), or -1 where the cut would read a BPE_CUT_STOP byte: the next byte, or the byte that ends a
+ * run. Every byte it reads before that is ASCII and starts no added token, so the Unicode lexer reads the same bytes, with
+ * the same classes, down the same branch: it cuts the word the same way. */
+static inline int64_t bpe_qwen2_ascii_word_end(const uint8_t *cls, const uint8_t *t, int64_t i, int64_t n) {
+    uint8_t c = t[i];
+    uint8_t k = cls[c];
+    int64_t j;
+
+    if (i + 1 < n && cls[t[i + 1]] == BPE_CUT_STOP) return -1;
+    if (c == '\'') {
+        if (i + 2 < n && cls[t[i + 2]] == BPE_CUT_STOP) return -1;
+        int64_t clen = bpe_match_contraction_ascii(t, i, n);
+        if (clen > 0) return i + clen;
+    }
+
+    if (k == BPE_CLS_LETTER) {
+        j = i + 1;
+        while (j < n && cls[t[j]] == BPE_CLS_LETTER) j++;
+    } else if ((k == BPE_CLS_SPACE || k == BPE_CLS_OTHER) && i + 1 < n && cls[t[i + 1]] == BPE_CLS_LETTER) {
+        j = i + 2;
+        while (j < n && cls[t[j]] == BPE_CLS_LETTER) j++;
+    } else if (k == BPE_CLS_NUMBER) {
+        return i + 1;
+    } else if (k == BPE_CLS_OTHER || (c == ' ' && i + 1 < n && cls[t[i + 1]] == BPE_CLS_OTHER)) {
+        j = (k == BPE_CLS_OTHER) ? i + 1 : i + 2;
+        while (j < n && cls[t[j]] == BPE_CLS_OTHER) j++;
+        while (j < n && cls[t[j]] == BPE_CLS_NEWLINE) j++;
+    } else {
+        int64_t last_nl_end = -1;
+        j = i;
+        while (j < n) {
+            uint8_t kj = cls[t[j]];
+            if (kj == BPE_CLS_NEWLINE) {
+                j++;
+                last_nl_end = j;
+            } else if (kj == BPE_CLS_SPACE) {
+                j++;
+            } else {
+                break;
+            }
+        }
+        if (j < n && cls[t[j]] == BPE_CUT_STOP) return -1;
+        if (last_nl_end != -1) return last_nl_end;
+        return (j < n && j - 1 > i) ? j - 1 : j;
+    }
+    return (j < n && cls[t[j]] == BPE_CUT_STOP) ? -1 : j;
+}
+
 #if BPE_UNIT_HOLDS(3)
 BPE_CROSS_UNIT int bpe_lex_qwen2_ascii_plain(
     const bpe_model_t *m,
@@ -1105,56 +1161,12 @@ BPE_CROSS_UNIT int bpe_lex_qwen2_ascii_plain(
     int64_t            n,
     uint8_t           *fb_reason
 ) {
-    const uint8_t *ac = m->ascii_class;
+    const uint8_t *cls = m->ascii_cut_class[0];
     const uint8_t *row_end = t + n;
 
+    /* An ASCII row holds no BPE_CUT_STOP byte of cls, so every cut ends a word. */
     for (int64_t i = 0; i < n;) {
-        uint8_t c = t[i];
-        uint8_t k = ac[c];
-        int64_t j;
-
-        if (c == '\'') {
-            int64_t clen = bpe_match_contraction_ascii(t, i, n);
-            if (clen > 0) {
-                j = i + clen;
-                goto emit;
-            }
-        }
-
-        if (k == BPE_CLS_LETTER) {
-            j = i + 1;
-            while (j < n && ac[t[j]] == BPE_CLS_LETTER) j++;
-        } else if ((k == BPE_CLS_SPACE || k == BPE_CLS_OTHER) && i + 1 < n && ac[t[i + 1]] == BPE_CLS_LETTER) {
-            j = i + 2;
-            while (j < n && ac[t[j]] == BPE_CLS_LETTER) j++;
-        } else if (k == BPE_CLS_NUMBER) {
-            j = i + 1;
-        } else if (k == BPE_CLS_OTHER || (c == ' ' && i + 1 < n && ac[t[i + 1]] == BPE_CLS_OTHER)) {
-            j = (k == BPE_CLS_OTHER) ? i + 1 : i + 2;
-            while (j < n && ac[t[j]] == BPE_CLS_OTHER) j++;
-            while (j < n && ac[t[j]] == BPE_CLS_NEWLINE) j++;
-        } else {
-            int64_t last_nl_end = -1;
-            j = i;
-            while (j < n) {
-                uint8_t kj = ac[t[j]];
-                if (kj == BPE_CLS_NEWLINE) {
-                    j++;
-                    last_nl_end = j;
-                } else if (kj == BPE_CLS_SPACE) {
-                    j++;
-                } else {
-                    break;
-                }
-            }
-            if (last_nl_end != -1) {
-                j = last_nl_end;
-            } else if (j < n && j - 1 > i) {
-                j = j - 1;
-            }
-        }
-
-    emit:
+        int64_t j = bpe_qwen2_ascii_word_end(cls, t, i, n);
         if (__builtin_expect(j - i > BPE_MAX_WORD_BYTES, 0)) {
             *fb_reason = BPE_FB_WORD_TOO_LONG;
             return 1;
@@ -1178,8 +1190,23 @@ BPE_CROSS_UNIT int bpe_lex_qwen2_unicode(
     uint8_t                 *fb_reason
 ) {
     const uint8_t *row_end = t + n;
+    const uint8_t *cls = m->ascii_cut_class[check_added ? 1 : 0];
 
     for (int64_t i = 0; i < n;) {
+        /* A word on ASCII text is cut by the ASCII branches; one that reaches a byte past ASCII or a possible added token is
+         * cut below, from the same place. */
+        if (cls[t[i]] != BPE_CUT_STOP) {
+            int64_t j = bpe_qwen2_ascii_word_end(cls, t, i, n);
+            if (j >= 0) {
+                if (__builtin_expect(j - i > BPE_MAX_WORD_BYTES, 0)) {
+                    *fb_reason = BPE_FB_WORD_TOO_LONG;
+                    return 1;
+                }
+                if (bpe_emit_word(m, w, sink, t + i, j - i, row_end) != 0) return -1;
+                i = j;
+                continue;
+            }
+        }
         int64_t word_end = i;
         int64_t next_i = i;
         int32_t trailing_added_id = -1;
@@ -2602,6 +2629,11 @@ bpe_model_t *bpe_model_create_ex(
         m->added_mode = BPE_ADDED_MODE_FALLBACK;
     }
 
+    for (int c = 0; c < 256; c++) {
+        uint8_t cls = c < 128 ? m->ascii_class[c] : BPE_CUT_STOP;
+        m->ascii_cut_class[0][c] = cls;
+        m->ascii_cut_class[1][c] = m->added_first[c] ? BPE_CUT_STOP : cls;
+    }
     return m;
 }
 

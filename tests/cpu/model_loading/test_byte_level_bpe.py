@@ -124,6 +124,15 @@ def test_named_texts_beside_a_cut_encode_as_the_rust_backend(tokenizer, encoder)
     assert _rows(encoder, texts) == encode_texts(tokenizer, texts)
 
 
+def test_ascii_words_beside_non_ascii_characters_encode_as_the_rust_backend(tokenizer, encoder):
+    # A row holding a non-ASCII character goes to the Unicode lexer, which cuts a word on ASCII text by the ASCII branches
+    # until they read a byte past ASCII or one an added token may start with: each edge pair on every side of each.
+    pairs = ["".join(pair) for pair in itertools.product(_EDGE, repeat=2)]
+    texts = [text for wide in _WIDE for pair in pairs for text in (pair + wide, wide + pair, pair[0] + wide + pair[1])]
+    texts += [added + pair + "é" for added in _ADDED for pair in pairs]
+    assert _rows(encoder, texts) == encode_texts(tokenizer, texts)
+
+
 def _sent_to_rust(monkeypatch) -> list[str]:
     sent = []
     batches = byte_level_bpe.encode_text_batches
