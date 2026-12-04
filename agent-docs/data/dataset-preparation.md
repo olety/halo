@@ -90,13 +90,22 @@ custom tokenizer, the gigatoken proxy), a vocabulary holding ids past `int32`, a
 `input_ids` or `attention_mask` (the per-row writer tries that column's type for the output column of the same name),
 and a formatted or indexed source.
 
-A byte-level BPE tokenizer with Qwen2's pre-tokenizer regex (the Qwen2 and Qwen3 families: NFC or no normalizer, no
-dropout, byte fallback or ignored merges, added tokens matched before normalization) encodes in the batch map through a
-C encoder (`halo/model_loading/byte_level_bpe.py`) with the same ids. Each process builds `byte_level_bpe.c` once, with
-the host's `cc`, into a temporary directory removed as soon as the library loads, when the map is set up and before it
-forks its workers. The encoder takes a document's ASCII stretches; each non-ASCII stretch, cut where neither the regex
-nor NFC reaches across, and a document holding an added token go to `encode_texts`. Any other tokenizer, or a host
-without a C compiler, keeps the Rust backend alone and logs a warning naming the reason.
+A byte-level BPE tokenizer whose pre-tokenizer is one of three Split regexes (Qwen2's, for the Qwen2 and Qwen3
+families; o200k's, for gpt-oss and the other o200k tokenizers; Tekken's, for Mistral's) followed by a ByteLevel step
+without its own regex, with NFC or no normalizer and a plain BPE (no dropout, no byte fallback, no subword prefix or
+suffix; ignored merges allowed), encodes in a C encoder (`halo/model_loading/byte_level_bpe.py`) with the same ids.
+`byte_level_bpe.c` starts building with the host's `cc` on its own thread as soon as `load_tokenizer` has read the head
+of the model's `tokenizer.json` and found that shape, into a temporary directory removed as soon as the library loads.
+The encoder lexes each document whole, non-ASCII text included, against Unicode class tables. For a tokenizer with the
+NFC normalizer, a document the C side cannot prove NFC is encoded in C again: as it is where Python's `unicodedata`
+finds it NFC and it holds no unassigned code point, otherwise after the tokenizer's own normalizer. A document goes
+whole to `encode_texts` when it holds an added token the C side does not match itself (one with other flags, any added
+token while `split_special_tokens` is on, or one in a document NFC may change), bytes that are not UTF-8 (which raise
+there, as the Rust path raises), or a pre-token past the encoder's length bound. Where the source allows it, the load
+rank bakes the whole text column in one call over its Arrow buffers on the map's worker count of threads and writes one
+cache file per thread, which every rank then reads; otherwise the batch map calls the encoder per batch. Another
+tokenizer keeps the Rust backend alone and logs the reason at INFO; a host where `byte_level_bpe.c` does not build logs
+it as a warning.
 
 Gemma 4's tokenizer (SentencePiece-style BPE: every space replaced by `▁`, the text kept whole, byte fallback, merges
 applied) encodes in the batch map through a second C encoder (`halo/model_loading/gemma_spm_bpe.py`) with the same ids.
