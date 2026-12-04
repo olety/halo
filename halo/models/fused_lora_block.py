@@ -57,6 +57,7 @@ from halo.kernels.fused_lora_block import (
     sigmoid_gate,
     sigmoid_gate_quant_fp8,
 )
+from halo.kernels.lora_up_accumulate import lora_up_accumulate
 from halo.models.gradient_checkpointing import patch_layer_forward
 
 logger = logging.getLogger(__name__)
@@ -182,15 +183,16 @@ class _PackedFrozenLinears(torch.autograd.Function):
 
 
 class _LoRATerm(torch.autograd.Function):
-    """``base + scaling * h @ lora_B^T`` on 2-D rows as one ``addmm`` with alpha ``scaling``. Its backward takes the
-    scaling as the alpha of each rank-wide GEMM too, on the fp32 accumulator: autograd's own ``addmm`` backward rounds
-    the product to the dtype and then scales it, a second rounding only a power-of-two scaling makes exact."""
+    """``base + scaling * h @ lora_B^T`` on 2-D rows with ``addmm``'s result, streamed where
+    :func:`~halo.kernels.lora_up_accumulate.lora_up_accumulate` applies. Its backward takes the scaling as the alpha of
+    each rank-wide GEMM too, on the fp32 accumulator: autograd's own ``addmm`` backward rounds the product to the dtype
+    and then scales it, a second rounding only a power-of-two scaling makes exact."""
 
     @staticmethod
     def forward(ctx, base: torch.Tensor, h: torch.Tensor, lora_b: torch.Tensor, scaling: float) -> torch.Tensor:
         ctx.save_for_backward(h, lora_b)
         ctx.scaling = scaling
-        return torch.addmm(base, h, lora_b.t(), alpha=scaling)
+        return lora_up_accumulate(base, h, lora_b, scaling)
 
     @staticmethod
     def backward(ctx, grad: torch.Tensor):
@@ -445,10 +447,10 @@ class _Census:
 def _lora_output(module: LoraLinear, x: torch.Tensor, base: torch.Tensor) -> torch.Tensor:
     """PEFT's ``Linear.forward`` after its base layer, for one plain adapter: ``x`` cast to the adapter's dtype, its
     dropout module and ``lora_A``, then ``base + lora_B(h) * scaling`` in the base output's dtype. Where the kernels
-    apply and ``base``, ``h`` and ``lora_B`` share a dtype, that sum is one ``addmm`` (out of place, so a matmul
-    output the checkpointing plan keeps is never written): one rounding where eager rounds three times, and neither
-    the ``[tokens, out]`` product nor its gradient is ever held; its backward (:class:`_LoRATerm`) scales the
-    rank-wide gradients in the GEMMs' accumulators."""
+    apply and ``base``, ``h`` and ``lora_B`` share a dtype, that sum is ``addmm``'s (out of place, so a matmul output
+    the checkpointing plan keeps is never written): two roundings where eager rounds three times, and neither the
+    ``[tokens, out]`` product nor its gradient is ever held; its backward (:class:`_LoRATerm`) scales the rank-wide
+    gradients in the GEMMs' accumulators."""
     if module.disable_adapters or module.merged:
         return base
     adapter = module.active_adapters[0]
