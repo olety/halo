@@ -20,7 +20,7 @@ from torch import nn
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.muse_glimmer.modeling_muse_glimmer import eager_attention_forward
 
-from halo.env import env_str, parse_flag
+from halo.env import env_non_negative_int, env_str, parse_flag
 from halo.kernels.frozen_fp8_linear import BLOCK_SIZE as FP8_BLOCK_SIZE
 from halo.kernels.frozen_fp8_linear import (
     FrozenFP8Weight,
@@ -86,6 +86,9 @@ _FP8_PACKED = "_halo_fused_lora_block_fp8_packed"
 FP8_SWITCH = "HALO_FUSED_LORA_BLOCK_FP8"
 FP8 = "fp8"
 FP8_EMULATE = "emulate"
+# A run whose configured tokens per forward are under this keeps the model's own layers; 0 sets no floor.
+MIN_TOKENS_SWITCH = "HALO_FUSED_LORA_BLOCK_MIN_TOKENS"
+MIN_TOKENS_DEFAULT = 2048
 _GIB = 1024**3
 
 
@@ -670,13 +673,26 @@ def fused_decoder_layer_forward(
     return norm_residual_add(mlp_out, residual, norm.weight, norm.eps)
 
 
-def install_fused_lora_blocks(model: nn.Module, *, use_liger_kernel: bool, use_fp8: bool = False) -> str | None:
+def install_fused_lora_blocks(
+    model: nn.Module, *, use_liger_kernel: bool, use_fp8: bool = False, tokens_per_forward: int | None = None
+) -> str | None:
     """Gives every Glimmer text decoder layer of ``model`` the fused block's forward and packs its frozen attention
     input weights, before or after the adapters wrap it. Returns why it installed nothing, or None. Each layer checks
     its adapters at its first call and keeps its own forward if they do not pass (:func:`layer_refusal`); one log line
-    per model then gives the counts of fused, packed and refused layers. Idempotent."""
+    per model then gives the counts of fused, packed and refused layers. Idempotent.
+
+    ``tokens_per_forward``, the run's configured tokens per forward (max_length x per-device batch, fixed for the run),
+    under ``HALO_FUSED_LORA_BLOCK_MIN_TOKENS`` installs nothing: a step that small waits on the host, and the block's
+    extra launches made it slower than the model's own layers (0.97x at 1,024 tokens on the 30B, H200). The layers
+    then stay exactly as they were: their own forward, nothing packed, no FP8."""
     if reason := model_refusal(model, use_liger_kernel=use_liger_kernel, use_fp8=use_fp8):
         return reason
+    floor = env_non_negative_int(MIN_TOKENS_SWITCH, MIN_TOKENS_DEFAULT)
+    if tokens_per_forward is not None and tokens_per_forward < floor:
+        return (
+            f"the run's {tokens_per_forward} tokens per forward (max_length x per-device batch) are under "
+            f"{MIN_TOKENS_SWITCH}={floor}, where the host bounds the step"
+        )
     layers = _decoder_layers(model)
     census = _Census([module for _, module in layers])
     for _, module in layers:

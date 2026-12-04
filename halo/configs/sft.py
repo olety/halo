@@ -340,7 +340,8 @@ class SFTScriptArguments(
         default="auto",
         metadata={
             "help": "auto: a Muse Glimmer LoRA run with Liger off, on CUDA without CP, TP, PP, DeepSpeed or the "
-            "trainer's FSDP, runs each text decoder layer as the fused LoRA block (install_fused_lora_blocks): the "
+            "trainer's FSDP, with at least HALO_FUSED_LORA_BLOCK_MIN_TOKENS (2048) tokens per forward (max_length x "
+            "per-device batch), runs each text decoder layer as the fused LoRA block (install_fused_lora_blocks): the "
             "layer's eager norms, QK norm and RoPE, output gate, SwiGLU and residual sums as Triton kernels, each "
             "adapter's term added in its base GEMM's epilogue, the frozen q, k, v and attention gate weights packed "
             "for one input-gradient GEMM; the adapters, their dropout and the checkpointing plan are unchanged. A "

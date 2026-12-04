@@ -478,7 +478,12 @@ def main():
         elif sft_config.deepspeed or sft_config.fsdp:
             refusal = "it runs without DeepSpeed or the trainer's FSDP"
         else:
-            refusal = install_fused_lora_blocks(model, use_liger_kernel=sft_config.use_liger_kernel)
+            tokens_per_forward = (
+                sft_config.max_length * sft_config.per_device_train_batch_size if sft_config.max_length else None
+            )
+            refusal = install_fused_lora_blocks(
+                model, use_liger_kernel=sft_config.use_liger_kernel, tokens_per_forward=tokens_per_forward
+            )
         if is_global_main_process():
             logger.info(
                 "SFT installs the fused LoRA block on each Muse Glimmer text decoder layer."

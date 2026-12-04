@@ -14,6 +14,8 @@ from peft import LoraConfig, get_peft_model
 
 from halo.models import gradient_checkpointing_plan
 from halo.models.fused_lora_block import (
+    FP8_SWITCH,
+    MIN_TOKENS_SWITCH,
     PACKED_ATTENTION_PROJECTIONS,
     fused_decoder_layer_forward,
     install_fused_lora_blocks,
@@ -22,7 +24,7 @@ from halo.models.fused_lora_block import (
     unpack_frozen_weights,
 )
 from halo.models.gradient_checkpointing_plan import LayerCheckpointingMode, apply_checkpointing_policy
-from tests.common.fused_lora_block_models import adapted, batch, glimmer, installed_pair, pair_findings
+from tests.common.fused_lora_block_models import LAYERS, adapted, batch, glimmer, installed_pair, pair_findings
 from tests.common.fused_lora_block_reference import fused_lora_block_refusal, split_packed_output
 from tests.common.repo import probe_findings
 from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MUSE_GLIMMER_FAMILY, tiny_family_model
@@ -427,6 +429,44 @@ def test_the_block_with_its_kernels_matches_the_eager_layer_under_the_interprete
     within bf16 rounding for a bf16 model under autocast; the census counts every layer fused and packed, and a layer
     whose weights lost their shared storage warns once."""
     assert probe_findings(_PROBE.replace("MARKER", repr(_MARKER)), _MARKER) == []
+
+
+def _storages(model: torch.nn.Module) -> int:
+    return len({parameter.untyped_storage().data_ptr() for parameter in model.parameters()})
+
+
+def test_a_run_under_the_token_floor_keeps_every_layer_as_it_was(monkeypatch):
+    """Under HALO_FUSED_LORA_BLOCK_MIN_TOKENS (2048 by default) the install does nothing, also with the FP8 switch on:
+    each layer keeps its own forward and its own weights (none packed, none quantized), and the step is the eager
+    model's bit for bit."""
+    monkeypatch.delenv(MIN_TOKENS_SWITCH, raising=False)
+    monkeypatch.setenv(FP8_SWITCH, "1")
+    model = glimmer()
+    reason = install_fused_lora_blocks(model, use_liger_kernel=False, tokens_per_forward=1024)
+    assert reason == (
+        f"the run's 1024 tokens per forward (max_length x per-device batch) are under {MIN_TOKENS_SWITCH}=2048, "
+        "where the host bounds the step"
+    )
+    assert not any(hasattr(module, "_halo_fused_lora_block") for module in model.modules())
+    assert _storages(model) == len(list(model.parameters()))
+    fused, reference = adapted(model).train(), adapted().train()
+    assert pair_findings(reference, fused, rtol=0, atol=0) == []
+    assert not any(hasattr(module, "_halo_fused_lora_block_fp8_mode") for module in fused.modules())
+    assert all(parameter.numel() > 0 for parameter in fused.parameters())
+
+
+@pytest.mark.parametrize(("tokens", "floor"), [(2048, None), (1024, "0")], ids=["at_the_floor", "no_floor"])
+def test_a_run_at_the_token_floor_or_with_no_floor_installs_the_block(monkeypatch, tokens, floor):
+    """At the floor, or with HALO_FUSED_LORA_BLOCK_MIN_TOKENS=0 at any size, every layer gets the block and its packed
+    attention input weights."""
+    if floor is None:
+        monkeypatch.delenv(MIN_TOKENS_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(MIN_TOKENS_SWITCH, floor)
+    model = glimmer()
+    assert install_fused_lora_blocks(model, use_liger_kernel=False, tokens_per_forward=tokens) is None
+    assert sum(bool(getattr(module, "_halo_fused_lora_block", False)) for module in model.modules()) == LAYERS
+    assert _storages(model) < len(list(model.parameters()))
 
 
 if __name__ == "__main__":
