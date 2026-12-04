@@ -100,7 +100,7 @@ class FrozenFP8Weight:
 
 
 @triton.jit
-def _on_e4m3_grid(v):
+def on_e4m3_grid(v):
     """``v`` (fp32, within 448) rounded to the nearest even E4M3 value in exact fp32 steps, so the cast that follows
     is exact: Triton's interpreter casts with the carry of a rounding across a power of two dropped (125 to 64)."""
     bits = v.to(tl.int32, bitcast=True)
@@ -119,7 +119,7 @@ def quantize_row_groups(vals):
     safe = tl.maximum(amax, _MIN_AMAX)
     decode = tl.where(amax == 0.0, 1.0, tl.math.div_rn(safe, _FP8_MAX))
     encode = tl.where(amax == 0.0, 0.0, tl.math.div_rn(tl.zeros_like(safe) + _FP8_MAX, safe))
-    codes = tl.clamp(_on_e4m3_grid(vals * encode[:, None]), -_FP8_MAX, _FP8_MAX).to(tl.float8e4nv)
+    codes = tl.clamp(on_e4m3_grid(vals * encode[:, None]), -_FP8_MAX, _FP8_MAX).to(tl.float8e4nv)
     return codes, decode
 
 
@@ -159,7 +159,7 @@ def _quantize_weight_kernel(
         rows = nb * 128 + chunk * ROW_CHUNK + tl.arange(0, ROW_CHUNK)
         mask = (rows[:, None] < n_rows) & (cols[None, :] < k)
         tile = tl.load(w_ptr + rows[:, None] * stride_n + cols[None, :] * stride_k, mask=mask, other=0.0)
-        codes = tl.clamp(_on_e4m3_grid(tile.to(tl.float32) * encode), -_FP8_MAX, _FP8_MAX).to(tl.float8e4nv)
+        codes = tl.clamp(on_e4m3_grid(tile.to(tl.float32) * encode), -_FP8_MAX, _FP8_MAX).to(tl.float8e4nv)
         tl.store(q_ptr + rows[:, None] * k + cols[None, :], codes, mask=mask)
 
 
@@ -399,7 +399,7 @@ def scaled_mm_blockwise(
         return torch.mm(dequantize_activation_1x128(x_fp8, x_scale, rows), w[:k, :n]).to(dtype)
 
 
-def _output_dtype(x: torch.Tensor) -> torch.dtype:
+def linear_output_dtype(x: torch.Tensor) -> torch.dtype:
     """``F.linear``'s output dtype for ``x``: an active bf16 or fp16 autocast's, else ``x``'s."""
     if torch.is_autocast_enabled(x.device.type) and torch.get_autocast_dtype(x.device.type) in (
         torch.bfloat16,
@@ -419,7 +419,7 @@ class _FrozenFP8Linear(torch.autograd.Function):
         if x_fp8 is None:
             x_fp8, x_scale = quantize_activation_1x128(x)
         ctx.weight, ctx.shape, ctx.x_dtype = weight, x.shape, x.dtype
-        out = scaled_mm_blockwise(x_fp8, x_scale, weight.qdata.t(), weight.scale_fwd, _output_dtype(x), rows)
+        out = scaled_mm_blockwise(x_fp8, x_scale, weight.qdata.t(), weight.scale_fwd, linear_output_dtype(x), rows)
         return out.view(*x.shape[:-1], weight.out_features)
 
     @staticmethod
@@ -448,7 +448,7 @@ class _PackedFrozenFP8Linears(torch.autograd.Function):
             x.shape,
             x.dtype,
         )
-        dtype = _output_dtype(x)
+        dtype = linear_output_dtype(x)
         return tuple(
             scaled_mm_blockwise(x_fp8, x_scale, s.qdata.t(), s.scale_fwd, dtype, rows).view(*x.shape[:-1], -1)
             for s in slices
@@ -500,7 +500,7 @@ class _EmulatedFP8Linear(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, weight):
-        dtype = _output_dtype(x)
+        dtype = linear_output_dtype(x)
         ctx.save_for_backward(weight)
         ctx.shape, ctx.x_dtype, ctx.dtype = x.shape, x.dtype, dtype
         with torch.autocast(x.device.type, enabled=False):
@@ -520,7 +520,7 @@ class _EmulatedPackedFP8Linears(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, packed: torch.Tensor, widths: tuple[int, ...]):
-        dtype = _output_dtype(x)
+        dtype = linear_output_dtype(x)
         ctx.save_for_backward(packed)
         ctx.widths, ctx.shape, ctx.x_dtype, ctx.dtype = widths, x.shape, x.dtype, dtype
         rows = _rounded_rows(x, dtype)
