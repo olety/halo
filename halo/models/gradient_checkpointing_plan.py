@@ -176,8 +176,9 @@ def reject_unplannable_run(ctx: PlanContext) -> None:
 
 
 def _matmul_widths(op, args: tuple) -> tuple[int, int] | None:
-    """``(K, N)`` of a 2-D ``aten.mm`` or ``aten.addmm``, the ops a linear layer dispatches to."""
-    if op is torch.ops.aten.mm.default:
+    """``(K, N)`` of a 2-D ``aten.mm`` or ``aten.addmm``, the ops a linear layer dispatches to, or of the block-scaled
+    ``aten._scaled_mm_v2`` a frozen-base FP8 linear runs (``x [M, K]``, ``w [K, N]`` first, as ``aten.mm``)."""
+    if op is torch.ops.aten.mm.default or op is torch.ops.aten._scaled_mm_v2.default:
         operands = args[:2]
     elif op is torch.ops.aten.addmm.default:
         operands = args[1:3]

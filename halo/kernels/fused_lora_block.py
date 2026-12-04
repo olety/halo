@@ -1,7 +1,8 @@
 """Kernels of the fused LoRA decoder block for Muse Glimmer: Triton passes with fp32 math for the eager chains of
 ``MuseGlimmerTextDecoderLayer`` (the norms and residual junctions, the QK norm and RoPE, the output gate), each beside
-the eager form it replaces. They run on CUDA tensors, or on CPU tensors under ``TRITON_INTERPRET=1``; elsewhere, or
-under ``HALO_FUSED_LORA_BLOCK_KERNELS=0``, each function runs its eager form."""
+the eager form it replaces, and variants that also write a frozen-base FP8 GEMM's input as 1x128 E4M3 groups. They run
+on CUDA tensors, or on CPU tensors under ``TRITON_INTERPRET=1``; elsewhere, or under ``HALO_FUSED_LORA_BLOCK_KERNELS=0``,
+each function runs its eager form."""
 
 from __future__ import annotations
 
@@ -12,6 +13,8 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag
+from halo.kernels.frozen_fp8_linear import BLOCK_SIZE as FP8_BLOCK_SIZE
+from halo.kernels.frozen_fp8_linear import empty_fp8_rows, quantize_activation_1x128, quantize_row_groups
 
 # ``HALO_FUSED_LORA_BLOCK_KERNELS=0`` runs every chain eagerly on CUDA too, for a GPU where a kernel fails to build.
 _KERNELS_ENABLED = env_flag("HALO_FUSED_LORA_BLOCK_KERNELS", True)
@@ -40,19 +43,31 @@ def centered_rms_norm_eager(x: torch.Tensor, weight: torch.Tensor, eps: float) -
     return (out * (1.0 + weight.float())).type_as(x)
 
 
-def _norm_launch(width: int) -> dict:
-    """One row per program, the whole row in one block; Glimmer's 6,656 hidden width takes an 8,192-wide block."""
-    block = triton.next_power_of_2(width)
+def _norm_launch(width: int, *, quant_fp8: bool = False) -> dict:
+    """One row per program, the whole row in one block; Glimmer's 6,656 hidden width takes an 8,192-wide block. A row
+    quantized in 1x128 groups takes at least one group's block."""
+    block = max(triton.next_power_of_2(width), FP8_BLOCK_SIZE if quant_fp8 else 1)
     return {"BLOCK": block, "num_warps": 16 if block >= 8192 else 8 if block >= 2048 else 4}
 
 
+@triton.jit
+def _store_row_fp8(val, mask, row, m_pad, width, k_blocks, q_ptr, scale_t_ptr, BLOCK: tl.constexpr):
+    """One rounded row's 1x128 E4M3 codes and decoding scales (the scales transposed, ``[KB, M]``) from registers."""
+    groups = tl.arange(0, BLOCK // 128)
+    codes, decode = quantize_row_groups(tl.reshape(tl.where(mask, val.to(tl.float32), 0.0), (BLOCK // 128, 128)))
+    tl.store(q_ptr + row * width + tl.arange(0, BLOCK), tl.reshape(codes, (BLOCK,)), mask=mask)
+    tl.store(scale_t_ptr + groups * m_pad + row, decode, mask=groups < k_blocks)
+
+
 # ``norm(x)``; with HAS_RES ``residual + norm(x)``, rounding where eager rounds (the norm, then the sum); with HAS_NEXT
-# also the next norm of that sum into ``y``. The row count changes with every micro-batch shape; specialized, each
-# class of it would compile its own binary.
-@triton.jit(do_not_specialize=["n_rows"])
+# also the next norm of that sum into ``y``; with QUANT_FP8 also the 1x128 E4M3 groups of the row it ends with (``y``,
+# else ``out``) as rounded. The row count changes with every micro-batch shape; specialized, each class of it would
+# compile its own binary.
+@triton.jit(do_not_specialize=["n_rows", "m_pad"])
 def _norm_fwd_kernel(
-    x_ptr, res_ptr, w_ptr, next_w_ptr, out_ptr, y_ptr, rstd_ptr, next_rstd_ptr, n_rows, width, eps, next_eps,
-    HAS_RES: tl.constexpr, HAS_NEXT: tl.constexpr, BLOCK: tl.constexpr,
+    x_ptr, res_ptr, w_ptr, next_w_ptr, out_ptr, y_ptr, rstd_ptr, next_rstd_ptr, q_ptr, scale_t_ptr, n_rows, m_pad,
+    width, k_blocks, eps, next_eps, HAS_RES: tl.constexpr, HAS_NEXT: tl.constexpr, QUANT_FP8: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):  # fmt: skip
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
@@ -69,8 +84,13 @@ def _norm_fwd_kernel(
         h = out.to(tl.float32)
         next_rstd = tl.rsqrt(tl.sum(h * h, axis=0) / width + next_eps)
         next_scale = 1.0 + tl.load(next_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        tl.store(y_ptr + row * width + cols, h * next_rstd * next_scale, mask=mask)
+        y = h * next_rstd * next_scale
+        tl.store(y_ptr + row * width + cols, y, mask=mask)
         tl.store(next_rstd_ptr + row, next_rstd)
+        if QUANT_FP8:
+            _store_row_fp8(y.to(y_ptr.dtype.element_ty), mask, row, m_pad, width, k_blocks, q_ptr, scale_t_ptr, BLOCK)
+    elif QUANT_FP8:
+        _store_row_fp8(out.to(out_ptr.dtype.element_ty), mask, row, m_pad, width, k_blocks, q_ptr, scale_t_ptr, BLOCK)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -101,8 +121,8 @@ class _CenteredRMSNorm(torch.autograd.Function):
         out = torch.empty((n_rows, width), device=x.device, dtype=x.dtype)
         rstd = torch.empty(n_rows, device=x.device, dtype=torch.float32)
         _norm_fwd_kernel[(n_rows,)](
-            rows, rows, weight, weight, out, out, rstd, rstd, n_rows, width, eps, eps, HAS_RES=False, HAS_NEXT=False,
-            **_norm_launch(width),
+            rows, rows, weight, weight, out, out, rstd, rstd, rstd, rstd, n_rows, n_rows, width, 0, eps, eps,
+            HAS_RES=False, HAS_NEXT=False, QUANT_FP8=False, **_norm_launch(width),
         )  # fmt: skip
         ctx.save_for_backward(rows, weight, rstd)
         ctx.shape = x.shape
@@ -130,11 +150,48 @@ class _CenteredRMSNorm(torch.autograd.Function):
         return dx.view(ctx.shape), None, None
 
 
+class _CenteredRMSNormFP8(torch.autograd.Function):
+    """:class:`_CenteredRMSNorm`, also returning its output's 1x128 E4M3 codes and scales (no gradient)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float):
+        rows = _as_rows(x)
+        n_rows, width = rows.shape
+        out = torch.empty((n_rows, width), device=x.device, dtype=x.dtype)
+        rstd = torch.empty(n_rows, device=x.device, dtype=torch.float32)
+        qdata, scale_t = empty_fp8_rows(n_rows, width, x.device)
+        _norm_fwd_kernel[(n_rows,)](
+            rows, rows, weight, weight, out, out, rstd, rstd, qdata, scale_t, n_rows, scale_t.shape[1], width,
+            scale_t.shape[0], eps, eps, HAS_RES=False, HAS_NEXT=False, QUANT_FP8=True,
+            **_norm_launch(width, quant_fp8=True),
+        )  # fmt: skip
+        scale = scale_t.t()
+        ctx.save_for_backward(rows, weight, rstd)
+        ctx.shape = x.shape
+        ctx.mark_non_differentiable(qdata, scale)
+        return out.view(x.shape), qdata, scale
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor, _grad_fp8, _grad_scale):
+        return _CenteredRMSNorm.backward(ctx, grad_out)
+
+
 def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """The fused norm for a frozen weight where the kernels apply; the eager math otherwise."""
     if kernels_apply(x) and not weight.requires_grad:
         return _CenteredRMSNorm.apply(x, weight, eps)
     return centered_rms_norm_eager(x, weight, eps)
+
+
+def centered_rms_norm_quant_fp8(
+    x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """:func:`centered_rms_norm` and its output's 1x128 E4M3 codes and scales (no gradient), in one pass where the
+    kernels apply."""
+    if kernels_apply(x) and not weight.requires_grad:
+        return _CenteredRMSNormFP8.apply(x, weight, eps)
+    out = centered_rms_norm_eager(x, weight, eps)
+    return out, *quantize_activation_1x128(out)
 
 
 # --- the residual junctions ---------------------------------------------------------------------------------------
@@ -181,8 +238,8 @@ class _NormResidual(torch.autograd.Function):
         out = torch.empty_like(rows)
         rstd = torch.empty(n_rows, device=x.device, dtype=torch.float32)
         _norm_fwd_kernel[(n_rows,)](
-            rows, res, weight, weight, out, out, rstd, rstd, n_rows, width, eps, eps, HAS_RES=True, HAS_NEXT=False,
-            **_norm_launch(width),
+            rows, res, weight, weight, out, out, rstd, rstd, rstd, rstd, n_rows, n_rows, width, 0, eps, eps,
+            HAS_RES=True, HAS_NEXT=False, QUANT_FP8=False, **_norm_launch(width),
         )  # fmt: skip
         ctx.save_for_backward(rows, weight, rstd)
         ctx.shape = x.shape
@@ -210,8 +267,8 @@ class _NormResidualNorm(torch.autograd.Function):
         h, y = torch.empty_like(rows), torch.empty_like(rows)
         rstd, next_rstd = (torch.empty(n_rows, device=x.device, dtype=torch.float32) for _ in range(2))
         _norm_fwd_kernel[(n_rows,)](
-            rows, res, weight, next_weight, h, y, rstd, next_rstd, n_rows, width, eps, next_eps, HAS_RES=True,
-            HAS_NEXT=True, **_norm_launch(width),
+            rows, res, weight, next_weight, h, y, rstd, next_rstd, rstd, rstd, n_rows, n_rows, width, 0, eps,
+            next_eps, HAS_RES=True, HAS_NEXT=True, QUANT_FP8=False, **_norm_launch(width),
         )  # fmt: skip
         ctx.save_for_backward(rows, h, weight, next_weight, rstd, next_rstd)
         ctx.shape = x.shape
@@ -229,6 +286,32 @@ class _NormResidualNorm(torch.autograd.Function):
             HAS_DH=grad_h is not None, **_norm_launch(width),
         )  # fmt: skip
         return dx.view(ctx.shape), dres.view(ctx.shape), None, None, None, None
+
+
+class _NormResidualNormFP8(torch.autograd.Function):
+    """:class:`_NormResidualNorm`, also returning ``next_norm(h)``'s 1x128 E4M3 codes and scales (no gradient)."""
+
+    @staticmethod
+    def forward(ctx, x, residual, weight, eps: float, next_weight, next_eps: float):
+        rows, res = _as_rows(x), _as_rows(residual)
+        n_rows, width = rows.shape
+        h, y = torch.empty_like(rows), torch.empty_like(rows)
+        rstd, next_rstd = (torch.empty(n_rows, device=x.device, dtype=torch.float32) for _ in range(2))
+        qdata, scale_t = empty_fp8_rows(n_rows, width, x.device)
+        _norm_fwd_kernel[(n_rows,)](
+            rows, res, weight, next_weight, h, y, rstd, next_rstd, qdata, scale_t, n_rows, scale_t.shape[1], width,
+            scale_t.shape[0], eps, next_eps, HAS_RES=True, HAS_NEXT=True, QUANT_FP8=True,
+            **_norm_launch(width, quant_fp8=True),
+        )  # fmt: skip
+        scale = scale_t.t()
+        ctx.save_for_backward(rows, h, weight, next_weight, rstd, next_rstd)
+        ctx.shape = x.shape
+        ctx.mark_non_differentiable(qdata, scale)
+        return h.view(x.shape), y.view(x.shape), qdata, scale
+
+    @staticmethod
+    def backward(ctx, grad_h, grad_y, _grad_fp8, _grad_scale):
+        return _NormResidualNorm.backward(ctx, grad_h, grad_y)
 
 
 def _junction_applies(x: torch.Tensor, residual: torch.Tensor, *weights: torch.Tensor) -> bool:
@@ -261,6 +344,22 @@ def norm_residual_add_norm(
         return _NormResidualNorm.apply(x, residual, weight, eps, next_weight, next_eps)
     h = residual + centered_rms_norm_eager(x, weight, eps)
     return h, centered_rms_norm_eager(h, next_weight, next_eps)
+
+
+def norm_residual_add_norm_quant_fp8(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    next_weight: torch.Tensor,
+    next_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """:func:`norm_residual_add_norm` and the next norm's 1x128 E4M3 codes and scales (no gradient), in one pass where
+    the kernels apply."""
+    if _junction_applies(x, residual, weight, next_weight):
+        return _NormResidualNormFP8.apply(x, residual, weight, eps, next_weight, next_eps)
+    h, y = norm_residual_add_norm(x, residual, weight, eps, next_weight, next_eps)
+    return h, y, *quantize_activation_1x128(y)
 
 
 # --- QK norm, scale and RoPE -------------------------------------------------------------------------------------
@@ -423,6 +522,27 @@ def _sigmoid_gate_fwd_kernel(attn_ptr, gate_ptr, out_ptr, numel, BLOCK: tl.const
     tl.store(out_ptr + offsets, attn * tl.sigmoid(gate), mask=mask)
 
 
+@triton.jit(do_not_specialize=["n_rows", "m_pad"])
+def _sigmoid_gate_fp8_fwd_kernel(
+    attn_ptr, gate_ptr, out_ptr, q_ptr, scale_t_ptr, n_rows, m_pad, width, k_blocks, BLOCK_K: tl.constexpr,
+    ROWS: tl.constexpr,
+):  # fmt: skip
+    """The forward kernel's product by rows, also writing the rounded output's 1x128 E4M3 groups."""
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    cols = tl.program_id(1).to(tl.int64) * BLOCK_K + tl.arange(0, BLOCK_K)
+    groups = tl.program_id(1).to(tl.int64) * (BLOCK_K // 128) + tl.arange(0, BLOCK_K // 128)
+    for r in tl.static_range(ROWS):
+        row = row0 + r
+        mask = (cols < width) & (row < n_rows)
+        attn = tl.load(attn_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+        gate = tl.load(gate_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+        out = (attn * tl.sigmoid(gate)).to(out_ptr.dtype.element_ty)
+        tl.store(out_ptr + row * width + cols, out, mask=mask)
+        codes, decode = quantize_row_groups(tl.reshape(out.to(tl.float32), (BLOCK_K // 128, 128)))
+        tl.store(q_ptr + row * width + cols, tl.reshape(codes, (BLOCK_K,)), mask=mask)
+        tl.store(scale_t_ptr + groups * m_pad + row, decode, mask=(groups < k_blocks) & (row < n_rows))
+
+
 @triton.jit(do_not_specialize=["numel"])
 def _sigmoid_gate_bwd_kernel(attn_ptr, gate_ptr, dout_ptr, dattn_ptr, dgate_ptr, numel, BLOCK: tl.constexpr):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
@@ -458,8 +578,41 @@ class _SigmoidGate(torch.autograd.Function):
         return dattn, dgate
 
 
+class _SigmoidGateFP8(torch.autograd.Function):
+    """:class:`_SigmoidGate`, also returning its output's 1x128 E4M3 codes and scales (no gradient)."""
+
+    @staticmethod
+    def forward(ctx, attn, gate):
+        attn, gate = attn.contiguous(), gate.contiguous()
+        width = attn.shape[-1]
+        n_rows, block_k, row_tile = attn.numel() // width, 512, 4
+        out = torch.empty_like(attn)
+        qdata, scale_t = empty_fp8_rows(n_rows, width, attn.device)
+        _sigmoid_gate_fp8_fwd_kernel[(triton.cdiv(n_rows, row_tile), triton.cdiv(width, block_k))](
+            attn, gate, out, qdata, scale_t, n_rows, scale_t.shape[1], width, scale_t.shape[0], BLOCK_K=block_k,
+            ROWS=row_tile, num_warps=4,
+        )  # fmt: skip
+        scale = scale_t.t()
+        ctx.save_for_backward(attn, gate)
+        ctx.mark_non_differentiable(qdata, scale)
+        return out, qdata, scale
+
+    @staticmethod
+    def backward(ctx, grad_out, _grad_fp8, _grad_scale):
+        return _SigmoidGate.backward(ctx, grad_out)
+
+
 def sigmoid_gate(attn: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     """``attn * sigmoid(gate)`` in one pass (fp32 inside) where the kernels apply."""
     if kernels_apply(attn) and attn.shape == gate.shape:
         return _SigmoidGate.apply(attn, gate)
     return sigmoid_gate_eager(attn, gate)
+
+
+def sigmoid_gate_quant_fp8(attn: torch.Tensor, gate: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """:func:`sigmoid_gate` and its output's 1x128 E4M3 codes and scales (no gradient), in one pass where the kernels
+    apply."""
+    if kernels_apply(attn) and attn.shape == gate.shape and attn.dtype == gate.dtype:
+        return _SigmoidGateFP8.apply(attn, gate)
+    out = sigmoid_gate_eager(attn, gate)
+    return out, *quantize_activation_1x128(out)
