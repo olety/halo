@@ -261,7 +261,7 @@ static inline uint64_t gemma_load_key8(const uint8_t *p, int64_t n, const uint8_
     (void)buf_end;
     return v;
 #else
-    if (__builtin_expect(p + 8 <= buf_end, 1)) {
+    if (__builtin_expect(buf_end - p >= 8, 1)) {
         memcpy(&v, p, 8);
         return v & GEMMA_LEN_MASK[n];
     }
@@ -887,7 +887,7 @@ static inline int gemma_emit_ascii_piece(
         return 0;
     }
 
-    uint64_t h = gemma_hash_bytes_long(p, n);
+    uint64_t h = n <= GEMMA_VOCAB_MAX_KEY_LEN ? gemma_hash_bytes_long(p, n) : 0;  /* no table keys a longer piece */
     if (n <= GEMMA_VOCAB_MAX_KEY_LEN && m->vocab != NULL) {
         uint32_t h32 = (uint32_t)(h >> 32);
         uint64_t vmask = m->vocab_mask;

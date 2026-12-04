@@ -177,6 +177,15 @@ def test_the_tables_from_the_c_reader_equal_those_a_loop_over_the_vocabulary_bui
     assert np.diff(tables["piece_offsets"]).tolist() == list(map(len, want["pieces"]))
 
 
+def test_a_tokenizer_of_the_encoders_shape_with_no_added_token_passes_the_gate_and_builds_its_tables(spec):
+    changed = copy.deepcopy(spec)
+    changed["added_tokens"] = []
+    model = bpe_model_from_spec(changed)
+    assert gemma_spm_unsupported_reason(changed, model) is None
+    tables = gemma_spm_bpe._encoder_tables(changed, model)
+    assert len(tables["added_ids"]) == 0 and tables["largest_id"] == int(model.ids.max())
+
+
 def test_an_unpickled_encoder_is_rebuilt_and_encodes_alike(tokenizer, encoder):
     texts = ["one ▁ two", "\U00030ede rare", "<start_of_turn>model"]
     again = pickle.loads(pickle.dumps(encoder))

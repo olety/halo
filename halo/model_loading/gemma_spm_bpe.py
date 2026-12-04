@@ -120,7 +120,7 @@ def gemma_spm_unsupported_reason(spec: dict, model: ParsedBpeModel | None = None
     if not len(model.ids):
         return "its vocabulary is empty"
     added = spec.get("added_tokens") or []
-    if not 0 <= model.ids.min() <= max(int(model.ids.max()), *(token["id"] for token in added)) <= _INT32_MAX:
+    if not 0 <= model.ids.min() <= max([int(model.ids.max()), *(token["id"] for token in added)]) <= _INT32_MAX:
         return "its vocabulary or added tokens hold ids outside int32"
     if model.find("▁") is None:
         return "its vocabulary lacks '▁'"
@@ -188,7 +188,7 @@ def _encoder_tables(spec: dict, model: ParsedBpeModel) -> dict:
         ),
         "piece_offsets": np.concatenate(([0], np.cumsum(sizes[pieces]))).astype(np.int64),
         "piece_ids": model.ids[pieces].astype(np.int32),
-        "largest_id": max(int(model.ids.max()), *(token["id"] for token in added)),
+        "largest_id": max([int(model.ids.max()), *(token["id"] for token in added)]),
     }
 
 
@@ -387,7 +387,10 @@ class GemmaSpmEncoder:
             rows = [row for row in rows if len(row)]
             if rows:
                 lengths = np.fromiter(map(len, rows), np.int64, len(rows))
-                offsets = np.concatenate(([0], np.cumsum(lengths))).astype(np.int32)
+                offsets = np.concatenate(([0], np.cumsum(lengths)))
+                if offsets[-1] > _INT32_MAX:
+                    raise OverflowError("a row range's ids pass int32 offsets: encode the column in smaller ranges")
+                offsets = offsets.astype(np.int32)
                 pieces.append((np.concatenate(rows).astype(np.int32, copy=False), offsets))
         self._tokenizer._eventual_warn_about_too_long_sequence(range(longest), None, True)
         return pieces
@@ -405,6 +408,8 @@ def build_gemma_spm_encoder(
     reason = gemma_spm_unsupported_reason(model.spec, model)
     if reason is not None:
         return None, reason
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        return None, "this host's pointers are not 64-bit, as the row views gemma_spm_bpe.c reads are laid out"
     compiled = start_gemma_spm_compile()
     tables, identity = _encoder_tables(model.spec, model), hashlib.md5(serialized.encode()).hexdigest()
     try:

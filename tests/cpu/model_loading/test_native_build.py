@@ -2,6 +2,7 @@
 """The shared build of native C libraries: one compile per library and process, its errors through the future, and
 rows split into ranges of about equal bytes."""
 
+import concurrent.futures
 import ctypes
 import subprocess
 
@@ -32,6 +33,26 @@ def test_a_source_that_does_not_compile_raises_through_the_future(tmp_path):
         start_c_library_compile("broken", [source]).result(timeout=120)
 
 
+def test_a_compiler_failing_with_undecodable_output_still_answers_through_the_future(tmp_path, monkeypatch):
+    compiler = tmp_path / "cc"
+    compiler.write_text("#!/bin/sh\nprintf '\\377\\376 broken' >&2\nexit 1\n")
+    compiler.chmod(0o755)
+    monkeypatch.setattr(native_build.shutil, "which", lambda name: str(compiler))
+    source = tmp_path / "undecodable.c"
+    source.write_text("int one(void) { return 1; }\n")
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        start_c_library_compile("undecodable", [source]).result(timeout=60)
+    assert "\ufffd" in raised.value.stderr
+
+
+def test_a_forked_child_starts_again_a_compile_its_parent_left_running(monkeypatch):
+    running, done = concurrent.futures.Future(), concurrent.futures.Future()
+    done.set_result("library")
+    monkeypatch.setattr(native_build, "_compiles", {("running", (), ()): running, ("done", (), ()): done})
+    native_build._forget_unfinished_compiles()
+    assert native_build._compiles == {("done", (), ()): done}
+
+
 def test_a_host_without_a_compiler_raises_oserror_through_the_future(tmp_path, monkeypatch):
     monkeypatch.setattr(native_build.shutil, "which", lambda name: None)
     source = tmp_path / "no_compiler.c"
@@ -48,6 +69,11 @@ def test_row_ranges_cover_every_row_in_ranges_of_about_equal_bytes(threads):
     assert len(bounds) - 1 == threads * 4
     per_range = [int(sizes[a:b].sum()) for a, b in zip(bounds, bounds[1:], strict=False)]
     assert max(per_range) <= sizes.sum() / (threads * 4) + sizes.max()
+
+
+def test_row_ranges_stay_small_for_far_more_threads_than_rows():
+    assert row_ranges(np.array([7], np.int64), 10**6) == [0, 1]
+    assert row_ranges(np.array([3, 4], np.int64), 10**9)[-1] == 2
 
 
 def test_row_ranges_never_split_a_row_and_hold_no_empty_range():
