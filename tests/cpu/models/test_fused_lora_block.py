@@ -4,15 +4,17 @@ log line per model counts what the layers run, and every call the block hands ba
 training step is the eager layer's bit for bit on CPU (also in bf16 under autocast), in every checkpointing-plan mode,
 and within rounding with its Triton kernels under the interpreter."""
 
+import copy
 import functools
 import logging
 
 import pytest
 import torch
 import torch.nn.functional as F
-from peft import LoraConfig, get_peft_model
+from peft import LoraConfig, get_peft_model, inject_adapter_in_model
+from torch import nn
 
-from halo.models import gradient_checkpointing_plan
+from halo.models import fused_lora_block, gradient_checkpointing_plan
 from halo.models.fused_lora_block import (
     FP8_SWITCH,
     MIN_TOKENS_SWITCH,
@@ -353,6 +355,90 @@ def test_the_block_installs_on_glimmer_only_and_without_fp8_or_liger():
     assert "text model type" in install_fused_lora_blocks(tiny_family_model(TINY_DENSE_FAMILY), use_liger_kernel=False)
     assert "FP8" in install_fused_lora_blocks(glimmer(), use_liger_kernel=False, use_fp8=True)
     assert "Liger" in install_fused_lora_blocks(glimmer(), use_liger_kernel=True)
+
+
+# --- the LoRA term: base + scaling * lora_B(lora_A(x)) as one addmm, the scaling the alpha of every GEMM -------------
+
+# rsLoRA's 16 / sqrt(8): not a power of two, so a scaling applied to a rounded bf16 product rounds a second time.
+RSLORA_SCALING = 16 / 8**0.5
+LORA_TERM_GRADIENTS = ("h", "x", "lora_A", "lora_B")
+
+
+def _lora_term_case(scaling: float):
+    """A bf16 adapted projection at the row's rank, lora_B non-zero, its term about the base output's size; an input of
+    512 tokens and an output gradient."""
+    generator = torch.Generator().manual_seed(5)
+    config = LoraConfig(r=64, lora_alpha=128, lora_dropout=0.0, target_modules=["0"])
+    module = inject_adapter_in_model(config, nn.Sequential(nn.Linear(256, 384, bias=False)))[0]
+    module.scaling["default"] = scaling
+    with torch.no_grad():
+        module.get_base_layer().weight.copy_(torch.randn(384, 256, generator=generator) / 16)
+        module.lora_A["default"].weight.copy_(torch.randn(64, 256, generator=generator) / 16)
+        module.lora_B["default"].weight.copy_(torch.randn(384, 64, generator=generator) * 0.02)
+    x, grad = torch.randn(4, 128, 256, generator=generator), torch.randn(4, 128, 384, generator=generator)
+    return module.to(torch.bfloat16), x.to(torch.bfloat16), grad.to(torch.bfloat16)
+
+
+def _lora_term_leg(module, x, grad, kernels: bool, monkeypatch) -> dict[str, torch.Tensor]:
+    """The projection's output over ``x`` and its gradients (``h``: lora_A's output) for ``grad``, with the block's
+    kernel path (the addmm term) or PEFT's eager chain."""
+    monkeypatch.setattr(fused_lora_block, "kernels_apply", lambda _t: kernels)
+    module, x = copy.deepcopy(module), x.detach().clone().requires_grad_(True)
+    ranks = []
+    module.lora_A["default"].register_forward_hook(lambda _m, _i, h: h.retain_grad() or ranks.append(h))
+    out = fused_lora_block._adapted_linear(module, x)
+    out.backward(grad)
+    lora_a, lora_b = module.lora_A["default"].weight, module.lora_B["default"].weight
+    return {"out": out.detach(), "h": ranks[0].grad, "x": x.grad, "lora_A": lora_a.grad, "lora_B": lora_b.grad}
+
+
+def _lora_term_errors(scaling: float, monkeypatch) -> dict[str, tuple[float, float]]:
+    """Per tensor, the largest distance of the addmm term's and of the eager chain's from the fp64 chain."""
+    module, x, grad = _lora_term_case(scaling)
+    fused = _lora_term_leg(module, x, grad, True, monkeypatch)
+    eager = _lora_term_leg(module, x, grad, False, monkeypatch)
+    truth = _lora_term_leg(copy.deepcopy(module).double(), x.double(), grad.double(), False, monkeypatch)
+    return {
+        name: tuple((leg[name].double() - want).abs().max().item() for leg in (fused, eager))
+        for name, want in truth.items()
+    }
+
+
+def _autograds_addmm_term(base, h, lora_b, scaling):
+    """The term with autograd's own addmm backward, which scales each rank-wide product after rounding it."""
+    return torch.addmm(base, h, lora_b.t(), alpha=scaling)
+
+
+@pytest.mark.parametrize("scaling", [2.0, RSLORA_SCALING], ids=["row-scaling", "rslora-scaling"])
+def test_the_lora_term_is_within_eagers_error_from_fp64(scaling, monkeypatch):
+    """The addmm term's output and its input, lora_A and lora_B gradients each at most 1.25x the eager chain's largest
+    distance from fp64, at the row's scaling and at one that is not a power of two."""
+    errors = _lora_term_errors(scaling, monkeypatch)
+    assert errors.keys() == {"out", *LORA_TERM_GRADIENTS}
+    for name, (fused, eager) in errors.items():
+        assert 0 < fused <= 1.25 * eager, f"{name}: {fused:.3g} from fp64, eager {eager:.3g}"
+
+
+def test_the_bound_fails_autograds_addmm_backward_at_a_scaling_not_a_power_of_two(monkeypatch):
+    """The negative control: with autograd's own addmm backward, at rsLoRA's scaling the rank-wide gradients leave the
+    bound above."""
+    monkeypatch.setattr(fused_lora_block._LoRATerm, "apply", _autograds_addmm_term)
+    errors = _lora_term_errors(RSLORA_SCALING, monkeypatch)
+    assert any(errors[name][0] > 1.25 * errors[name][1] for name in ("h", "lora_B")), errors
+
+
+def test_at_the_rows_scaling_the_lora_terms_alpha_changes_no_bit(monkeypatch):
+    """At scaling 2 a scaling commutes with rounding: the output and every gradient equal, bit for bit, autograd's own
+    addmm backward's, and the gradients equal PEFT's eager chain's."""
+    module, x, grad = _lora_term_case(2.0)
+    fused = _lora_term_leg(module, x, grad, True, monkeypatch)
+    eager = _lora_term_leg(module, x, grad, False, monkeypatch)
+    monkeypatch.setattr(fused_lora_block._LoRATerm, "apply", _autograds_addmm_term)
+    autograds = _lora_term_leg(module, x, grad, True, monkeypatch)
+    for name, value in fused.items():
+        assert torch.equal(value, autograds[name]), name
+    for name in LORA_TERM_GRADIENTS:
+        assert torch.equal(fused[name], eager[name]), name
 
 
 _MARKER = "FUSED_BLOCK_MISMATCHES:"

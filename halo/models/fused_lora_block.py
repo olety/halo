@@ -169,6 +169,26 @@ class _PackedFrozenLinears(torch.autograd.Function):
         return torch.mm(torch.cat(parts, dim=1), packed).view(ctx.shape), None, None
 
 
+class _LoRATerm(torch.autograd.Function):
+    """``base + scaling * h @ lora_B^T`` on 2-D rows as one ``addmm`` with alpha ``scaling``. Its backward takes the
+    scaling as the alpha of each rank-wide GEMM too, on the fp32 accumulator: autograd's own ``addmm`` backward rounds
+    the product to the dtype and then scales it, a second rounding only a power-of-two scaling makes exact."""
+
+    @staticmethod
+    def forward(ctx, base: torch.Tensor, h: torch.Tensor, lora_b: torch.Tensor, scaling: float) -> torch.Tensor:
+        ctx.save_for_backward(h, lora_b)
+        ctx.scaling = scaling
+        return torch.addmm(base, h, lora_b.t(), alpha=scaling)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        h, lora_b = ctx.saved_tensors
+        # beta=0: the first operand only gives the output's shape and is never read.
+        h_grad = torch.addmm(h, grad, lora_b, beta=0, alpha=ctx.scaling) if ctx.needs_input_grad[1] else None
+        b_grad = torch.addmm(lora_b, grad.t(), h, beta=0, alpha=ctx.scaling) if ctx.needs_input_grad[2] else None
+        return grad if ctx.needs_input_grad[0] else None, h_grad, b_grad, None
+
+
 # --- the gates -----------------------------------------------------------------------------------------------------
 
 
@@ -409,7 +429,8 @@ def _lora_output(module: LoraLinear, x: torch.Tensor, base: torch.Tensor) -> tor
     dropout module and ``lora_A``, then ``base + lora_B(h) * scaling`` in the base output's dtype. Where the kernels
     apply and ``base``, ``h`` and ``lora_B`` share a dtype, that sum is one ``addmm`` (out of place, so a matmul
     output the checkpointing plan keeps is never written): one rounding where eager rounds three times, and neither
-    the ``[tokens, out]`` product nor its gradient is ever held; its backward scales the rank-wide gradients."""
+    the ``[tokens, out]`` product nor its gradient is ever held; its backward (:class:`_LoRATerm`) scales the
+    rank-wide gradients in the GEMMs' accumulators."""
     if module.disable_adapters or module.merged:
         return base
     adapter = module.active_adapters[0]
@@ -419,7 +440,7 @@ def _lora_output(module: LoraLinear, x: torch.Tensor, base: torch.Tensor) -> tor
     h, scaling = lora_a(module.lora_dropout[adapter](x)), module.scaling[adapter]
     if kernels_apply(base) and base.dtype == h.dtype == lora_b.weight.dtype:
         rows, rank = base.reshape(-1, base.shape[-1]), h.reshape(-1, h.shape[-1])
-        return torch.addmm(rows, rank, lora_b.weight.t(), alpha=scaling).view(base.shape)
+        return _LoRATerm.apply(rows, rank, lora_b.weight, scaling).view(base.shape)
     return (base + lora_b(h) * scaling).to(base.dtype)
 
 
