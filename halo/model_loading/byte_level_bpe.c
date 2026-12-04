@@ -40,11 +40,26 @@
 #define BPE_CROSS_UNIT __attribute__((visibility("hidden")))
 #endif
 
-#include <limits.h>
+/* Each unit reads only the system headers its own code needs: a C library header pulls dozens of others into every
+ * compile, and the units compile at once at the start of a bake (pthread.h alone is 39 files, +38 ms a unit at six at
+ * once; stdlib.h, string.h and limits.h 22 ms more). Only the units that start threads include pthread.h, only those
+ * with atomics stdatomic.h (the compiler's own); the rest of the C library is the prototypes below. */
+#if BPE_UNIT_HOLDS(1) || BPE_UNIT_HOLDS(8)
 #include <pthread.h>
+#endif
+#if BPE_UNIT_HOLDS(1) || BPE_UNIT_HOLDS(9)
 #include <stdatomic.h>
-#include <stdlib.h>
-#include <string.h>
+#endif
+void *malloc(size_t size);
+void *calloc(size_t count, size_t size);
+void *realloc(void *pointer, size_t size);
+void free(void *pointer);
+int posix_memalign(void **pointer, size_t alignment, size_t size);
+void qsort(void *base, size_t count, size_t size, int (*compare)(const void *, const void *));
+void *memcpy(void *restrict to, const void *restrict from, size_t size);
+void *memset(void *to, int value, size_t size);
+int memcmp(const void *left, const void *right, size_t size);
+void *memchr(const void *from, int value, size_t size);
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 typedef char bpe_v32c __attribute__((vector_size(32)));
