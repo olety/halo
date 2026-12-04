@@ -1,8 +1,9 @@
 """The fused LoRA decoder block for Muse Glimmer's text layers: the layer's forward with PEFT's LoRA Linear inlined
 in the eager order, its eager chains run as the kernels of ``halo.kernels.fused_lora_block``, the frozen q, k, v and
 attention gate weights packed for one input-gradient GEMM, and under ``HALO_FUSED_LORA_BLOCK_FP8`` each layer's eight
-frozen base GEMMs in FP8 or in its emulation (``halo.kernels.frozen_fp8_linear``); the gates that refuse what it does
-not reproduce, and one log line per model saying what its layers run."""
+frozen base GEMMs in FP8 (SM90's block scales, ``halo.kernels.frozen_fp8_linear``, or SM100's MXFP8,
+``halo.kernels.frozen_fp8_linear_sm100``) or in its emulation; the gates that refuse what it does not reproduce, and one
+log line per model saying what its layers run."""
 
 from __future__ import annotations
 
@@ -33,6 +34,16 @@ from halo.kernels.frozen_fp8_linear import (
     quantize_weight_128x128,
     round_weight_128x128_,
     swiglu_fp8,
+)
+from halo.kernels.frozen_fp8_linear_sm100 import GROUP as MX_GROUP
+from halo.kernels.frozen_fp8_linear_sm100 import (
+    MXFP8Weight,
+    dequantize_weight_mx,
+    frozen_mx_linear,
+    mxfp8_refusal,
+    packed_frozen_mx_linears,
+    quantize_activation_mx,
+    quantize_weight_mx,
 )
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.kernels.fused_lora_block import (
@@ -85,6 +96,7 @@ _FP8_EMULATED = "_halo_fused_lora_block_fp8_emulated"
 _FP8_PACKED = "_halo_fused_lora_block_fp8_packed"
 FP8_SWITCH = "HALO_FUSED_LORA_BLOCK_FP8"
 FP8 = "fp8"
+FP8_MX = "mxfp8"
 FP8_EMULATE = "emulate"
 # A run whose configured tokens per forward are under this keeps the model's own layers; 0 sets no floor.
 MIN_TOKENS_SWITCH = "HALO_FUSED_LORA_BLOCK_MIN_TOKENS"
@@ -298,14 +310,14 @@ def _frozen_bases(layer: nn.Module) -> list[nn.Module]:
     return [_base_linear(_projection(layer, path)) for path in ADAPTED_PROJECTIONS + UNADAPTED_PROJECTIONS]
 
 
-def _fp8_refusal(layer: nn.Module) -> str | None:
+def _fp8_refusal(layer: nn.Module, multiple: int) -> str | None:
     for base in _frozen_bases(layer):
-        if base.out_features % 16 or base.in_features % 16:
-            return f"frozen base [{base.out_features}, {base.in_features}]: the FP8 GEMM takes dims divisible by 16"
+        if base.out_features % multiple or base.in_features % multiple:
+            return f"frozen base [{base.out_features}, {base.in_features}]: the FP8 GEMM takes dims divisible by {multiple}"
     return None
 
 
-def _release_bf16_weight(linear: nn.Module, weight: FrozenFP8Weight) -> int:
+def _release_bf16_weight(linear: nn.Module, weight: FrozenFP8Weight | MXFP8Weight) -> int:
     """Hands ``linear`` its FP8 weight and swaps its bf16 one for an empty frozen parameter of the same dtype and
     device, so the bf16 storage is freed once nothing else holds it. Returns the bytes let go."""
     released = linear.weight.numel() * linear.weight.element_size()
@@ -315,31 +327,35 @@ def _release_bf16_weight(linear: nn.Module, weight: FrozenFP8Weight) -> int:
 
 
 @torch.no_grad()
-def quantize_frozen_base(layer: nn.Module) -> tuple[int, int]:
-    """The layer's eight frozen base weights as 128x128 E4M3, once, their bf16 storage released: q, k, v and the
-    attention gate as one packed weight when every width is a multiple of 128 (Glimmer's 4,096, 256, 256 and 4,096).
-    Returns the bf16 bytes released and the FP8 bytes held."""
+def quantize_frozen_base(layer: nn.Module, mode: str = FP8) -> tuple[int, int]:
+    """The layer's eight frozen base weights in ``mode``'s format, once, their bf16 storage released: 128x128 E4M3
+    blocks (``FP8``) or MXFP8 32x32 tiles (``FP8_MX``); q, k, v and the attention gate as one packed weight when every
+    width is a multiple of the format's block (Glimmer's 4,096, 256, 256 and 4,096). Returns the bf16 bytes released
+    and the FP8 bytes held."""
+    block, quantize = (FP8_BLOCK_SIZE, quantize_weight_128x128) if mode == FP8 else (MX_GROUP, quantize_weight_mx)
     attention = [_base_linear(_projection(layer, path)) for path in PACKED_ATTENTION_PROJECTIONS]
     widths = [linear.out_features for linear in attention]
     released = held = 0
     packed = None
-    if not any(width % FP8_BLOCK_SIZE for width in widths):
+    if not any(width % block for width in widths):
         weights = [linear.weight for linear in attention]
         whole = packed_weight(weights)
-        packed_fp8 = quantize_weight_128x128(whole if whole is not None else pack_frozen_weights(weights)[0])
+        packed_fp8 = quantize(whole if whole is not None else pack_frozen_weights(weights)[0])
         del weights, whole
         starts = itertools.accumulate([0, *widths[:-1]])
         slices = tuple(packed_fp8.slice_rows(start, width) for start, width in zip(starts, widths, strict=True))
         released += sum(_release_bf16_weight(linear, s) for linear, s in zip(attention, slices, strict=True))
-        held += packed_fp8.nbytes + sum(s.scale_bwd.numel() * s.scale_bwd.element_size() for s in slices)
+        # A slice's codes are views of the packed weight; its own scales are held besides.
+        own = (lambda s: (s.scale_bwd,)) if mode == FP8 else (lambda s: (s.tile_exponents, s.scale_fwd, s.scale_bwd))
+        held += packed_fp8.nbytes + sum(t.numel() * t.element_size() for s in slices for t in own(s))
         packed = (packed_fp8, slices)
     for base in _frozen_bases(layer):
         if getattr(base, _FP8_WEIGHT, None) is None:
-            weight = quantize_weight_128x128(base.weight)
+            weight = quantize(base.weight)
             released += _release_bf16_weight(base, weight)
             held += weight.nbytes
     setattr(layer, _FP8_PACKED, packed)
-    setattr(layer, _FP8_MODE, FP8)
+    setattr(layer, _FP8_MODE, mode)
     return released, held
 
 
@@ -361,7 +377,9 @@ def _dequantized_frozen_base(layer: nn.Module):
     bases = [base for base in _frozen_bases(layer) if getattr(base, _FP8_WEIGHT, None) is not None]
     try:
         for base in bases:
-            base.weight = nn.Parameter(dequantize_weight_128x128(getattr(base, _FP8_WEIGHT)), requires_grad=False)
+            weight = getattr(base, _FP8_WEIGHT)
+            decode = dequantize_weight_mx if isinstance(weight, MXFP8Weight) else dequantize_weight_128x128
+            base.weight = nn.Parameter(decode(weight), requires_grad=False)
         yield
     finally:
         for base in bases:
@@ -395,7 +413,7 @@ class _Census:
             len(fused),
             sum(p for p, _ in fused),
             len(self.outcomes) - len(fused),
-            modes.count(FP8),
+            modes.count(FP8) + modes.count(FP8_MX),
             modes.count(FP8_EMULATE),
         )
         if len(self.fresh) < self.layers:
@@ -458,10 +476,12 @@ def _attention_input_pack(layer: nn.Module, x: torch.Tensor) -> tuple[torch.Tens
 
 def _frozen_linear(linear: nn.Module, x: torch.Tensor, x_fp8: Sequence[torch.Tensor] | None = None) -> torch.Tensor:
     """The frozen base GEMM of ``linear`` (a LoRA layer's base, or a plain linear): in FP8 where its weight was
-    quantized, on ``x``'s 1x128 groups ``x_fp8`` when the kernel that wrote ``x`` wrote them too; emulated where it was
-    rounded; else ``F.linear``."""
+    quantized, on ``x``'s groups ``x_fp8`` in the weight's format (1x128, or MXFP8's 1x32) when the layer quantized
+    ``x`` once for every GEMM that reads it; emulated where it was rounded; else ``F.linear``."""
     base = _base_linear(linear)
     if (weight := getattr(base, _FP8_WEIGHT, None)) is not None:
+        if isinstance(weight, MXFP8Weight):
+            return frozen_mx_linear(x, weight, *(x_fp8 or (None, None)))
         return frozen_fp8_linear(x, weight, *(x_fp8 or (None, None)))
     if getattr(base, _FP8_EMULATED, False):
         return emulated_fp8_linear(x, base.weight)
@@ -486,13 +506,28 @@ def _requested_fp8_mode() -> tuple[str | None, str, bool]:
     return (FP8 if flag else None), f"{FP8_SWITCH}={switch}", False
 
 
+def _resolve_fp8_format(device: torch.device) -> tuple[str, str | None]:
+    """The FP8 format of the frozen base GEMMs on ``device``, chosen by its compute capability here and nowhere else:
+    SM90's (and CPU's) 1x128 x 128x128 blocks, SM100's MXFP8, or a refusal naming why neither runs."""
+    blockwise = blockwise_fp8_refusal(device)
+    if blockwise is None:
+        return FP8, None
+    mxfp8 = mxfp8_refusal(device)
+    if mxfp8 is None:
+        return FP8_MX, None
+    return FP8, f"{blockwise}; and MXFP8: {mxfp8}"
+
+
 def _resolve_frozen_base_fp8(census: _Census, x: torch.Tensor) -> None:
     """Once per model, at the first call of a layer the gates pass: whether the frozen base GEMMs run in bf16 (the
-    default), in FP8 (every passing layer's base quantized and its bf16 copy freed before the step allocates an
-    activation) or in its emulation (the bf16 weights rounded in place); one log line says which and why."""
+    default), in FP8 (every passing layer's base quantized in the device's format and its bf16 copy freed before the
+    step allocates an activation) or in its emulation (the bf16 weights rounded in place); one log line says which and
+    why."""
     census.fp8_resolved = True
     mode, why, invalid = _requested_fp8_mode()
-    refusal = blockwise_fp8_refusal(x.device) if mode == FP8 else None
+    refusal = None
+    if mode == FP8:
+        mode, refusal = _resolve_fp8_format(x.device)
     if mode is None or refusal:
         reason = f"{why}, but {refusal}" if refusal else why
         (logger.warning if invalid or refusal else logger.info)(
@@ -502,7 +537,8 @@ def _resolve_frozen_base_fp8(census: _Census, x: torch.Tensor) -> None:
     layers = [
         layer
         for layer in census.decoder_layers
-        if not layer_refusal(type(layer).__name__, layer) and not _fp8_refusal(layer)
+        if not layer_refusal(type(layer).__name__, layer)
+        and not _fp8_refusal(layer, MX_GROUP if mode == FP8_MX else 16)
     ]
     allocated = torch.cuda.memory_allocated(x.device) if x.is_cuda else 0
     released = held = 0
@@ -514,7 +550,7 @@ def _resolve_frozen_base_fp8(census: _Census, x: torch.Tensor) -> None:
             if mode == FP8_EMULATE:
                 round_frozen_base(layer)
                 continue
-            layer_released, layer_held = quantize_frozen_base(layer)
+            layer_released, layer_held = quantize_frozen_base(layer, mode)
             released, held = released + layer_released, held + layer_held
     counted = f"in {len(layers)} of {len(census.decoder_layers)} layers"
     if mode == FP8_EMULATE:
@@ -528,10 +564,14 @@ def _resolve_frozen_base_fp8(census: _Census, x: torch.Tensor) -> None:
     if x.is_cuda:
         torch.cuda.empty_cache()
         freed = f", {(allocated - torch.cuda.memory_allocated(x.device)) / _GIB:.2f} GiB freed on {x.device}"
+    blocks = (
+        "1x128 activation and 128x128 weight blocks in E4M3"
+        if mode == FP8
+        else "MXFP8: 1x32 activation and 32x32 weight blocks in E4M3 with power-of-two E8M0 scales"
+    )
     logger.info(
-        f"Frozen base GEMMs of the fused LoRA block: FP8 ({why}) {counted}, 1x128 activation and 128x128 weight "
-        f"blocks in E4M3, fp32 accumulation; base weights {released / _GIB:.2f} GiB bf16 -> {held / _GIB:.2f} GiB "
-        f"FP8{freed}."
+        f"Frozen base GEMMs of the fused LoRA block: FP8 ({why}) {counted}, {blocks}, fp32 accumulation; base weights "
+        f"{released / _GIB:.2f} GiB bf16 -> {held / _GIB:.2f} GiB FP8{freed}."
     )
 
 
@@ -572,7 +612,7 @@ def fused_decoder_layer_forward(
                 _resolve_frozen_base_fp8(census, hidden_states)
         if refusal:
             packed = False
-        elif getattr(layer, _FP8_MODE, None) == FP8:
+        elif getattr(layer, _FP8_MODE, None) in (FP8, FP8_MX):
             packed = getattr(layer, _FP8_PACKED) is not None
         else:
             packed = _attention_input_pack(layer, hidden_states) is not None
@@ -598,12 +638,17 @@ def fused_decoder_layer_forward(
     attn, mlp = layer.self_attn, layer.mlp
     residual = hidden_states
     norm = layer.input_layernorm
-    # In FP8 each kernel that writes a base GEMM's input also writes its 1x128 E4M3 groups (``*_fp8``); they are
-    # dropped after their last GEMM, as a [tokens, 19,968] one is 0.6 GiB at 32k tokens.
+    # In FP8 each kernel that writes a base GEMM's input also writes its 1x128 E4M3 groups (``*_fp8``); in MXFP8 each
+    # such input is quantized once, after its kernel, for every GEMM that reads it. Either is dropped after its last
+    # GEMM, as a [tokens, 19,968] one is 0.6 GiB at 32k tokens.
     fp8 = getattr(layer, _FP8_MODE, None) == FP8
+    mx = getattr(layer, _FP8_MODE, None) == FP8_MX
     if fp8:
         x, *x_fp8 = centered_rms_norm_quant_fp8(hidden_states, norm.weight, norm.eps)
         packed = getattr(layer, _FP8_PACKED)
+    elif mx:
+        x = centered_rms_norm(hidden_states, norm.weight, norm.eps)
+        x_fp8, packed = quantize_activation_mx(x), getattr(layer, _FP8_PACKED)
     else:
         x, x_fp8 = centered_rms_norm(hidden_states, norm.weight, norm.eps), None
         # The eager order (each projection's base, then its adapter; the gate after the attention) is the one autograd
@@ -621,6 +666,9 @@ def fused_decoder_layer_forward(
     if packed is not None:
         if fp8:
             q_base, k_base, v_base, gate = packed_frozen_fp8_linears(x, *packed, *x_fp8)
+            del x_fp8
+        elif mx:
+            q_base, k_base, v_base, gate = packed_frozen_mx_linears(x, *packed, *x_fp8)
             del x_fp8
         elif getattr(layer, _FP8_MODE, None) == FP8_EMULATE:
             q_base, k_base, v_base, gate = packed_emulated_fp8_linears(x, *packed)
@@ -665,7 +713,8 @@ def fused_decoder_layer_forward(
     if fp8:
         gated, *gated_fp8 = sigmoid_gate_quant_fp8(attn_output, gate)
     else:
-        gated, gated_fp8 = sigmoid_gate(attn_output, gate), None
+        gated = sigmoid_gate(attn_output, gate)
+        gated_fp8 = quantize_activation_mx(gated) if mx else None
     attn_output = _adapted_linear(attn.o_proj, gated, gated_fp8)
     del gated_fp8
 
@@ -678,7 +727,7 @@ def fused_decoder_layer_forward(
         residual, y = norm_residual_add_norm(
             attn_output, residual, norm.weight, norm.eps, next_norm.weight, next_norm.eps
         )
-        y_fp8 = None
+        y_fp8 = quantize_activation_mx(y) if mx else None
     gate_out = _adapted_linear(mlp.gate_proj, y, y_fp8)
     up_out = _adapted_linear(mlp.up_proj, y, y_fp8)
     del y_fp8
@@ -687,7 +736,7 @@ def fused_decoder_layer_forward(
         activated, *activated_fp8 = swiglu_fp8(gate_out, up_out)
     else:
         activated = combine(gate_out, up_out) if combine is not None else mlp.act_fn(gate_out) * up_out
-        activated_fp8 = None
+        activated_fp8 = quantize_activation_mx(activated) if mx else None
     mlp_out = _adapted_linear(mlp.down_proj, activated, activated_fp8)
     del activated_fp8
     norm = layer.post_feedforward_layernorm
