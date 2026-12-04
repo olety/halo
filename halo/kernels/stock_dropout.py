@@ -1,20 +1,6 @@
-"""Rows of a tensor's dropout, bit for bit the mask and output torch's CUDA ``native_dropout`` draws for the whole tensor
-from the same generator state, without drawing the rest of the tensor.
-
-Torch 2.11's fused dropout kernel (aten/src/ATen/native/cuda/Dropout.cu) launches 256-thread blocks, ``min(SMs x
-maxThreadsPerSM / 256, ceil(n / 256))`` of them for an ``n``-element tensor, and takes ``(offset, increment)`` from the
-generator with increment ``((n - 1) // (threads x 4) + 1) x 4``. Thread ``t`` seeds curand's Philox4x32-10 with the
-generator's seed, subsequence ``t`` and that offset, so its ``c``-th draw of four 32-bit words is the Philox block of
-counter ``(offset / 4 + c, t)``. A dense tensor aligned for ``VEC`` elements (``VEC`` = 16 bytes' worth, halved until
-it divides ``n``) gives thread ``t`` the elements ``VEC x (t + i x threads)`` onward in iteration ``i``: two draws per
-iteration at ``VEC`` 8, one at 4, and one at 2 of which the first two words are used. Any other tensor takes the
-unvectorized kernel: element ``t + threads x (4 i + w)`` takes word ``w`` of draw ``i``. A word ``u`` keeps its element
-when ``u x 2^-32 + 2^-33 < float(1 - p)``, and the output is ``x x keep x float(1 / float(1 - p))`` in fp32, rounded to
-the tensor's dtype.
-
-:func:`dropout_rows` computes that for the elements ``[first, first + rows.numel())`` of an ``n``-element tensor whose
-rows are ``rows``; :func:`replica_matches_device` checks it against ``native_dropout`` on the device before a run relies
-on it."""
+"""Rows of a tensor's dropout, bit for bit the mask and output torch's CUDA ``native_dropout`` draws for the whole
+tensor from the same generator state, without drawing the rest of the tensor: :func:`dropout_rows` computes them and
+:func:`replica_matches_device` checks them against ``native_dropout`` on the device before a run relies on them."""
 
 from __future__ import annotations
 
@@ -208,7 +194,18 @@ def dropout_rows(
     """``(output, mask)`` of the elements ``[first, first + rows.numel())`` of an ``numel``-element tensor laid out and
     aligned as ``rows`` (a dense layout is read in memory order, which for the row-major tensors dropout meets is the
     logical one; any other in logical order), as ``native_dropout(tensor, p, True)`` draws them at generator state
-    ``(seed, offset)``."""
+    ``(seed, offset)``.
+
+    Torch 2.11's fused dropout kernel (aten/src/ATen/native/cuda/Dropout.cu) launches 256-thread blocks, ``min(SMs x
+    maxThreadsPerSM / 256, ceil(n / 256))`` of them for an ``n``-element tensor, and takes ``(offset, increment)`` from
+    the generator with increment ``((n - 1) // (threads x 4) + 1) x 4``. Thread ``t`` seeds curand's Philox4x32-10 with
+    the generator's seed, subsequence ``t`` and that offset, so its ``c``-th draw of four 32-bit words is the Philox
+    block of counter ``(offset / 4 + c, t)``. A dense tensor aligned for ``VEC`` elements (``VEC`` = 16 bytes' worth,
+    halved until it divides ``n``) gives thread ``t`` the elements ``VEC x (t + i x threads)`` onward in iteration
+    ``i``: two draws per iteration at ``VEC`` 8, one at 4, and one at 2 of which the first two words are used. Any
+    other tensor takes the unvectorized kernel: element ``t + threads x (4 i + w)`` takes word ``w`` of draw ``i``. A
+    word ``u`` keeps its element when ``u x 2^-32 + 2^-33 < float(1 - p)``, and the output is ``x x keep x float(1 /
+    float(1 - p))`` in fp32, rounded to the tensor's dtype."""
     keep = keep_probability(p)
     scale = torch.tensor(1.0 / keep, dtype=torch.float32).item()
     threads = launch_threads(numel, rows.device)

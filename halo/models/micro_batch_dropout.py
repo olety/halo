@@ -1,13 +1,6 @@
-"""The one forward's dropout stream in a step run as micro-batches of whole rows (:mod:`halo.models.chunked_head_loss`):
-each LoRA dropout module draws, for a micro-batch's rows, exactly the mask the step's one forward would draw for those
-rows, and the step leaves the generator where the one forward leaves it.
-
-On CUDA the module's first call in the step takes the generator's ``(seed, offset)`` and advances it as
-``native_dropout`` of the whole batch's input would; every call for any micro-batch, and every checkpointed replay,
-then draws its rows from that state with :func:`halo.kernels.stock_dropout.dropout_rows`, so no mask outlives its
-micro-batch. The replica is checked against ``native_dropout`` on the device first; where it differs, the step runs as
-one forward. On the CPU, where dropout is ``input * empty_like(input).bernoulli_(1 - p) / (1 - p)``, the first call
-draws the whole batch's noise and later calls take their rows of it."""
+"""The one forward's dropout stream in a step run as micro-batches of whole rows
+(:mod:`halo.models.chunked_head_loss`): each LoRA dropout module draws, for a micro-batch's rows, exactly the mask the
+step's one forward would draw for those rows, and the step leaves the generator where the one forward leaves it."""
 
 from __future__ import annotations
 
@@ -25,7 +18,14 @@ def _active(module: nn.Module) -> bool:
 
 class StockDropoutStream:
     """Patches each LoRA dropout module's forward on entry and restores it on exit; :meth:`micro_batch` names the rows
-    the calls in between belong to."""
+    the calls in between belong to.
+
+    On CUDA the module's first call in the step takes the generator's ``(seed, offset)`` and advances it as
+    ``native_dropout`` of the whole batch's input would; every call for any micro-batch, and every checkpointed replay,
+    then draws its rows from that state with :func:`halo.kernels.stock_dropout.dropout_rows`, so no mask outlives its
+    micro-batch. The replica is checked against ``native_dropout`` on the device first; where it differs, the step runs
+    as one forward. On the CPU, where dropout is ``input * empty_like(input).bernoulli_(1 - p) / (1 - p)``, the first
+    call draws the whole batch's noise and later calls take their rows of it."""
 
     def __init__(self, modules: list[nn.Dropout], batch_rows: int):
         self._modules = modules

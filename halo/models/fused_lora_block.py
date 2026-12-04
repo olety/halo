@@ -1,9 +1,8 @@
-"""The fused LoRA decoder block for Muse Glimmer's text layers: the layer's forward with PEFT's LoRA Linear inlined
-in the eager order, its eager chains run as the kernels of ``halo.kernels.fused_lora_block``, the frozen q, k, v and
-attention gate weights packed for one input-gradient GEMM, and under ``HALO_FUSED_LORA_BLOCK_FP8`` each layer's eight
-frozen base GEMMs in FP8 (SM90's block scales, ``halo.kernels.frozen_fp8_linear``, or SM100's MXFP8,
-``halo.kernels.frozen_fp8_linear_sm100``) or in its emulation; the gates that refuse what it does not reproduce, and one
-log line per model saying what its layers run."""
+"""The fused LoRA decoder block for Muse Glimmer's text layers: the layer's forward with PEFT's LoRA Linear inlined in
+the eager order, its eager chains run as the kernels of ``halo.kernels.fused_lora_block``, the frozen q, k, v and
+attention gate weights packed for one input-gradient GEMM, under ``HALO_FUSED_LORA_BLOCK_FP8`` the eight frozen base
+GEMMs in FP8 (SM90's block scales or SM100's MXFP8) or its emulation, the gates that refuse what it does not reproduce,
+and one log line per model saying what its layers run."""
 
 from __future__ import annotations
 

@@ -153,3 +153,7 @@ def test_the_op_gives_the_base_shape_and_dtype_on_meta_tensors():
     base, h, lora_b = (t.to("meta") for t in _operands(rows=5, cols=48, rank=16))
     out = torch.ops.halo.lora_up_accumulate(base, h, lora_b, 2.0)
     assert out.shape == (5, 48) and out.dtype == torch.bfloat16 and out.device.type == "meta"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

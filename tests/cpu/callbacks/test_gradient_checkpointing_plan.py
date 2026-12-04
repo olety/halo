@@ -1400,10 +1400,6 @@ def test_sft_hands_the_plan_the_rows_its_collator_builds(tmp_path, yaml_body, pr
     assert captured == {"packed_rows": packed_rows, "multimodal_rows": vlm, "sized_rows": True}
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 def test_both_selective_modes_keep_a_rank_wide_output_of_a_wide_contraction():
     """LoRA's rank-r down projection ``x A^T`` (K = d_in, N = r) is kept by both selective modes, on both sides of each
     width limit; its up projection (K = r) and the full-width matmuls keep their rules."""
@@ -1466,3 +1462,7 @@ def test_a_selective_recompute_replays_the_lora_up_projection_but_not_the_rank_p
             (torch.ops.aten.addmm.default, CheckpointPolicy.PREFER_RECOMPUTE),
         ], mode
         assert all(torch.equal(g, e) for g, e in zip(got, reference, strict=True)), mode
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

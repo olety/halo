@@ -172,3 +172,7 @@ def test_the_device_capability_picks_the_frozen_base_format_through_the_model(ca
         assert line.getMessage().startswith(f"{SWITCH_LINE} FP8 (HALO_FUSED_LORA_BLOCK_FP8=1) in 2 of 2 layers")
         assert all(isinstance(weight, chosen) for weight in weights)
         assert not torch.equal(loss, bf16_loss)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -56,3 +56,7 @@ def test_only_a_measured_capability_runs(monkeypatch, capability, measured):
             reason
             == f"SM{capability[0]}{capability[1]}: the kernel is unmeasured on this device (measured on SM90, SM100)"
         )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

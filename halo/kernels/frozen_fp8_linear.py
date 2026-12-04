@@ -438,17 +438,17 @@ def input_gradient_codes(weight: FrozenFP8Weight, rows: int) -> torch.Tensor:
     keep = rows <= _TRANSPOSE_CACHE_TOKENS
     weight.kept_transpose.append(transposed if keep else None)
     if keep:
-        _WEIGHTS_KEEPING_TRANSPOSES.append(weakref.ref(weight))
+        _weight_refs_keeping_transposes.append(weakref.ref(weight))
     return transposed.t()
 
 
 # The weights that keep transposed codes, so the checkpointing plan can price them at the step it measures and release
 # them where they would change its plan.
-_WEIGHTS_KEEPING_TRANSPOSES: list[weakref.ref[FrozenFP8Weight]] = []
+_weight_refs_keeping_transposes: list[weakref.ref[FrozenFP8Weight]] = []
 
 
 def _weights_keeping_transposes() -> list[FrozenFP8Weight]:
-    return [weight for ref in _WEIGHTS_KEEPING_TRANSPOSES if (weight := ref()) is not None]
+    return [weight for ref in _weight_refs_keeping_transposes if (weight := ref()) is not None]
 
 
 def kept_transpose_bytes() -> int:
@@ -462,7 +462,7 @@ def release_kept_transposes() -> int:
     released = kept_transpose_bytes()
     for weight in _weights_keeping_transposes():
         weight.kept_transpose[0] = None
-    _WEIGHTS_KEEPING_TRANSPOSES.clear()
+    _weight_refs_keeping_transposes.clear()
     return released
 
 

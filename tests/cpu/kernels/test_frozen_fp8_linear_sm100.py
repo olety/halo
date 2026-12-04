@@ -228,10 +228,6 @@ def test_rows_off_the_32_grid_are_refused():
     assert mx.E8M0_DTYPE is None or quantize_activation_mx(torch.randn(4, 64))[1].dtype == mx.E8M0_DTYPE
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 def test_the_unindexed_cuda_device_is_checked_and_probed_as_the_current_one(monkeypatch):
     asked, probed = [], []
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
@@ -277,3 +273,7 @@ def test_the_packed_linears_take_zero_tokens():
     slices = tuple(packed.slice_rows(s, w) for s, w in zip((0, 128, 160, 192), widths, strict=True))
     outs = packed_frozen_mx_linears(torch.zeros(0, 96), packed, slices)
     assert [tuple(o.shape) for o in outs] == [(0, w) for w in widths]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
