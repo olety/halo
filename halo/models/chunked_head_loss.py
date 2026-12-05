@@ -6,6 +6,7 @@ whose labelled forward adds nothing to the causal LM loss."""
 from __future__ import annotations
 
 import functools
+import gc
 import inspect
 import os
 from collections.abc import Callable, Iterator
@@ -16,6 +17,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.loss.loss_utils import ForCausalLMLoss
 
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform
 from halo.models.introspection.module_tree import hidden_state_backbone
@@ -40,6 +42,11 @@ MICRO_BATCH_TOKENS_ENV = "HALO_SFT_MICRO_BATCH_TOKENS"
 # where a smaller batch is measured to win.
 MIN_BOUNDS_PER_BATCH_ENV = "HALO_SFT_MICRO_BATCH_MIN_BOUNDS"
 MIN_BOUNDS_PER_BATCH = 4
+# On CUDA the first micro-batched step moves every object alive then to the cyclic collector's permanent generation
+# (:func:`_freeze_long_lived_objects`): a full collection between micro-batches otherwise walks the whole process (the
+# libraries, the model, the trainer) with the GPU idle. ``0`` leaves the collector as it is.
+GC_FREEZE_ENV = "HALO_SFT_MICRO_BATCH_GC_FREEZE"
+GC_FREEZE = env_flag(GC_FREEZE_ENV, True)
 # Keyword arguments that hold one entry per row of the batch, sliced with the labels; a call passing any other tensor
 # (pixels, a cache, packed-sequence boundaries) runs as one forward.
 _ROW_KWARGS = ("input_ids", "inputs_embeds", "attention_mask", "position_ids", "token_type_ids")
@@ -265,6 +272,21 @@ def _backbone_hidden(model: nn.Module, forward: Callable, kwargs: dict):
     return outputs, captured["hidden"].reshape(-1, captured["hidden"].size(-1))
 
 
+def freezes_collector(device: torch.device) -> bool:
+    """Whether a micro-batched step on ``device`` freezes the collector's long-lived objects: on CUDA, where the host's
+    time between micro-batches leaves the GPU idle, unless :data:`GC_FREEZE_ENV` is ``0``."""
+    return GC_FREEZE and device.type == "cuda"
+
+
+@functools.cache
+def _freeze_long_lived_objects() -> None:
+    """Once per process: collect, then move every surviving object to the cyclic collector's permanent generation
+    (``gc.freeze``), so later collections walk only the objects made since. Reference counting still frees a frozen
+    object; only a reference cycle among objects frozen here outlives its last outside reference."""
+    gc.collect()
+    gc.freeze()
+
+
 def _micro_batched_loss_forward(
     model,
     forward,
@@ -314,6 +336,8 @@ def _micro_batched_loss_forward(
             yield score
 
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    if freezes_collector(device):
+        _freeze_long_lived_objects()
     with dropout:
         loss_sum, correct = _MicroBatchedLoss.apply(micro_batches(), scale, *parameters)
     return _with_token_accuracy(outputs_type[0])(

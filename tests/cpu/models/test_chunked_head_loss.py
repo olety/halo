@@ -489,5 +489,33 @@ def test_the_plan_prices_the_tokens_one_forward_holds(tokens, expected, monkeypa
     assert chunked_head_loss.micro_batch_forward_tokens(6 * 24, 6, None) == 6 * 24
 
 
+def test_a_micro_batched_step_freezes_the_collector_on_cuda_only_and_the_switch_turns_it_off(monkeypatch):
+    assert chunked_head_loss.freezes_collector(torch.device("cuda", 0))
+    assert not chunked_head_loss.freezes_collector(torch.device("cpu"))
+    monkeypatch.setattr(chunked_head_loss, "GC_FREEZE", False)
+    assert not chunked_head_loss.freezes_collector(torch.device("cuda", 0))
+
+
+def test_the_collector_is_frozen_once_per_process_after_a_collection(monkeypatch):
+    calls = []
+    monkeypatch.setattr(chunked_head_loss.gc, "collect", lambda: calls.append("collect"))
+    monkeypatch.setattr(chunked_head_loss.gc, "freeze", lambda: calls.append("freeze"))
+    chunked_head_loss._freeze_long_lived_objects.cache_clear()
+    try:
+        chunked_head_loss._freeze_long_lived_objects()
+        chunked_head_loss._freeze_long_lived_objects()
+    finally:
+        chunked_head_loss._freeze_long_lived_objects.cache_clear()
+    assert calls == ["collect", "freeze"]
+
+
+def test_a_micro_batched_step_on_the_cpu_leaves_the_collector_as_it_is(monkeypatch):
+    monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, "24")
+    model = _installed("muse_glimmer", monkeypatch)
+    ids, labels, _ = _batch(model, rows=4)
+    monkeypatch.setattr(chunked_head_loss.gc, "freeze", lambda: pytest.fail("froze the collector on the CPU"))
+    model(input_ids=ids, labels=labels, use_cache=False).loss.backward()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
