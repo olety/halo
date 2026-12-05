@@ -1,10 +1,10 @@
 """``pack_split`` on the bake's pack pool: the rows, features and format coordinated_pack gives, in its order, for
 every packer and for sizes under, at and over one batch and over the group count. In a fresh interpreter the pool forks
-once, beside the main thread alone, and a live helper thread means no fork and no pool; the switch decides whether a
-pool starts, and the late switch forks it at the pack instead, beside any thread; a failure in the pool, or a dead
-server, packs with coordinated_pack and leaves no group file. Rows the bake encodes into the pool's memory file reach
-the workers unwritten and uncopied and pack as coordinated_pack packs them; the pool holds that file only where its
-switch is set true and the platform gives one."""
+once at the bake's first pack, beside any thread (the default), or, with the late switch off, once at the top of the
+block beside the main thread alone, where a live helper thread means no fork and no pool; the switch decides whether a
+pool starts; a failure in the pool, or a dead server, packs with coordinated_pack and leaves no group file. Rows the
+bake encodes into the pool's memory file reach the workers unwritten and uncopied and pack as coordinated_pack packs
+them; the pool holds that file only where its switch is set true and the platform gives one."""
 
 import json
 import logging
@@ -154,10 +154,12 @@ _FRESH_PROCESS = textwrap.dedent(
 
 @pytest.mark.parametrize("helper", [False, True], ids=["main thread alone", "a helper thread alive"])
 def test_in_a_fresh_process_the_pool_forks_only_beside_the_main_thread(tmp_path, helper):
-    """The bake's process forks the server once, with MainThread alone alive (the server forks its own workers); with a
-    helper thread alive it forks nothing and the split packs in datasets' map. Rows equal either way."""
+    """With HALO_PACK_POOL_LATE_FORK off, the bake's process forks the server once at the top of the block, with
+    MainThread alone alive (the server forks its own workers); with a helper thread alive it forks nothing and the
+    split packs in datasets' map. Rows equal either way."""
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")}
     env.pop("HALO_PACK_POOL", None)
+    env["HALO_PACK_POOL_LATE_FORK"] = "0"
     done = subprocess.run(
         [sys.executable, "-c", _FRESH_PROCESS, str(tmp_path), "helper" if helper else "alone"],
         capture_output=True,
@@ -179,12 +181,12 @@ def test_in_a_fresh_process_the_pool_forks_only_beside_the_main_thread(tmp_path,
 
 
 @pytest.mark.parametrize("helper", [False, True], ids=["main thread alone", "a helper thread alive"])
-def test_in_a_fresh_process_the_late_switch_forks_the_pool_once_at_the_pack_beside_any_thread(tmp_path, helper):
-    """With HALO_PACK_POOL_LATE_FORK set true the block forks nothing at its top; the pack forks the server once, a
-    helper thread alive or not, and packs the rows coordinated_pack packs."""
+def test_in_a_fresh_process_the_pool_forks_once_at_the_pack_beside_any_thread(tmp_path, helper):
+    """With HALO_PACK_POOL_LATE_FORK on (unset: the default) the block forks nothing at its top; the pack forks the
+    server once, a helper thread alive or not, and packs the rows coordinated_pack packs."""
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")}
     env.pop("HALO_PACK_POOL", None)
-    env["HALO_PACK_POOL_LATE_FORK"] = "1"
+    env.pop("HALO_PACK_POOL_LATE_FORK", None)
     done = subprocess.run(
         [sys.executable, "-c", _FRESH_PROCESS, str(tmp_path), "helper" if helper else "alone"],
         capture_output=True,
@@ -201,7 +203,7 @@ def test_in_a_fresh_process_the_late_switch_forks_the_pool_once_at_the_pack_besi
 
 
 @pytest.mark.parametrize(
-    ("switch", "late"), [(None, False), ("0", False), ("1", True), ("true", True), ("yes!", False)]
+    ("switch", "late"), [(None, True), ("0", False), ("false", False), ("1", True), ("yes!", True)]
 )
 def test_the_late_switch_moves_the_pools_start_from_the_top_of_the_block_to_the_pack(monkeypatch, switch, late):
     started = []
@@ -238,6 +240,7 @@ def test_the_late_switch_moves_the_pools_start_from_the_top_of_the_block_to_the_
 def test_the_switch_decides_whether_the_pool_starts(monkeypatch, switch):
     started = []
     monkeypatch.setenv("HALO_PACK_POOL", switch)
+    monkeypatch.setenv("HALO_PACK_POOL_LATE_FORK", "0")
     monkeypatch.setattr(bake_pack_pool.threading, "enumerate", lambda: [threading.main_thread()])
     monkeypatch.setattr(
         bake_pack_pool, "_BakePackPool", lambda workers: started.append(workers) or types.SimpleNamespace(close=dict)

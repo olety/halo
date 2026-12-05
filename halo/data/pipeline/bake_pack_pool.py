@@ -1,8 +1,8 @@
-"""TRL's pack for prepare_dataset.py's bake on the workers of a pack server forked at the top of the bake, beside the
-main thread alone (``HALO_PACK_POOL``), or at its first pack (``HALO_PACK_POOL_LATE_FORK``). Each worker packs
-contiguous groups of 1,000-row batches with coordinated_pack's own batch function and writes each group to one Arrow
-stream file with pyarrow's writer; the split maps the files in order. Without the pool, or on any error in it, the
-split packs with coordinated_pack."""
+"""TRL's pack for prepare_dataset.py's bake on the workers of a pack server (``HALO_PACK_POOL``) forked at the bake's
+first pack (``HALO_PACK_POOL_LATE_FORK``), or, with that switch off, at the top of the bake beside the main thread
+alone. Each worker packs contiguous groups of 1,000-row batches with coordinated_pack's own batch function and writes
+each group to one Arrow stream file with pyarrow's writer; the split maps the files in order. Without the pool, or on
+any error in it, the split packs with coordinated_pack."""
 
 import concurrent.futures
 import contextlib
@@ -398,12 +398,12 @@ _late_workers = 0  # inside a block whose pool forks at the pack (HALO_PACK_POOL
 
 @contextlib.contextmanager
 def bake_pack_pool(workers: int) -> Iterator[None]:
-    """The pack pool for the bake inside the block: started where ``workers`` > 1, ``HALO_PACK_POOL`` is on and the
-    process holds no thread but the main one (a fork beside another thread may copy a lock it holds); closed after.
-    Where ``HALO_PACK_POOL_LATE_FORK`` is set true the block starts none: the bake's first pool pack forks it, beside
-    the bake's threads as datasets' map forks its workers, without a memory file; it closes at the block's end."""
+    """The pack pool for the bake inside the block, where ``workers`` > 1 and ``HALO_PACK_POOL`` is on; closed at the
+    block's end. With ``HALO_PACK_POOL_LATE_FORK`` on, the block starts none: the bake's first pool pack forks it,
+    beside the bake's threads as datasets' map forks its workers, without a memory file. With it off, the block starts
+    it at once where the process holds no thread but the main one (a fork beside another thread may copy a lock)."""
     global _pool, _late_workers
-    if workers > 1 and fast_path_on(PACK_POOL) and env_flag(PACK_POOL_LATE_FORK) and _pool is None:
+    if workers > 1 and fast_path_on(PACK_POOL) and fast_path_on(PACK_POOL_LATE_FORK) and _pool is None:
         _late_workers = workers
         try:
             yield

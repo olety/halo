@@ -187,6 +187,7 @@ UNKEYED_SCRATCH_TRANSFORMS = "HALO_UNKEYED_SCRATCH_TRANSFORMS"
 SCRATCH_TRANSFORM_IN_MEMORY = "HALO_SCRATCH_TRANSFORM_IN_MEMORY"
 ARTIFACT_HARDLINKS = "HALO_ARTIFACT_HARDLINKS"
 PACK_POOL = "HALO_PACK_POOL"
+PACK_POOL_LATE_FORK = "HALO_PACK_POOL_LATE_FORK"
 FAST_PATH_SWITCHES = (
     PARQUET_IN_MEMORY,
     PARQUET_C_DECODER,
@@ -211,6 +212,7 @@ FAST_PATH_SWITCHES = (
     SCRATCH_TRANSFORM_IN_MEMORY,
     ARTIFACT_HARDLINKS,
     PACK_POOL,
+    PACK_POOL_LATE_FORK,
 )
 _switched_off: set[str] = set()
 
@@ -233,10 +235,6 @@ ENCODER_HUGE_PAGES = "HALO_ENCODER_HUGE_PAGES"
 # Off unless set true, and not a fast-path switch: the bake's tokenized rows encoded into a memory file the pack pool's
 # workers map (``bake_pack_pool``). On or off, the rows come out the same.
 PACK_POOL_MEMORY_FILE = "HALO_PACK_POOL_MEMORY_FILE"
-# Off unless set true, and not a fast-path switch: the pack pool forked at the bake's first pack instead of at its top
-# (``bake_pack_pool``), where a node taxes work done in a process after it forks. On or off, the rows come out the
-# same.
-PACK_POOL_LATE_FORK = "HALO_PACK_POOL_LATE_FORK"
 
 
 # Toolkit scratch only (HF caches follow HF_HOME); ``or`` stops an exported-empty value resolving against the cwd.
