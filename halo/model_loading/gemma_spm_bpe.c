@@ -26,6 +26,19 @@ typedef char gemma_v32c __attribute__((vector_size(32)));
 #define GEMMA_HAVE_X86_AVX2_TARGET 0
 #endif
 
+/* The file compiles whole, or as units compiled at once and linked (GEMMA_UNITS, one bit per unit): 1 the encode
+ * path, 2 the chunk dispatcher and its workers, 3 the model build and its accessors, 4 the vocabulary's self-check.
+ * The two functions a unit calls in another are hidden, not static, in a unit build; the whole file is as before. */
+#ifndef GEMMA_UNITS
+#define GEMMA_UNITS 0
+#endif
+#define GEMMA_UNIT_HOLDS(u) (GEMMA_UNITS == 0 || ((GEMMA_UNITS >> (u)) & 1))
+#if GEMMA_UNITS == 0
+#define GEMMA_CROSS_UNIT static
+#else
+#define GEMMA_CROSS_UNIT __attribute__((visibility("hidden")))
+#endif
+
 /* ---- 128 KiB per-thread direct-mapped 16-byte inline multi-token cache ---- */
 #define GEMMA_L1_CACHE_MASK  (GEMMA_L1_CACHE_SLOTS - 1u)
 #define GEMMA_L1_KEY_MAX     8
@@ -286,6 +299,7 @@ static inline int32_t gemma_find_char_vocab(const gemma_model_t *m, uint32_t cp)
     }
 }
 
+#if GEMMA_UNIT_HOLDS(1)
 /* ---- Runtime-dispatched AVX2 ASCII + 0/1/2-trigger pre-scan ---- */
 
 static uint32_t gemma_scan_0_scalar(const uint8_t *p, int64_t n) {
@@ -806,7 +820,7 @@ static int gemma_merge_ascii_core(
     return 0;
 }
 
-static int gemma_is_self_ascii_token(
+GEMMA_CROSS_UNIT int gemma_is_self_ascii_token(
     const gemma_model_t *m, gemma_worker_t *w, const uint8_t *p, int64_t n, int32_t want_id
 ) {
     for (int64_t i = 0; i < n; i++) {
@@ -917,6 +931,9 @@ static inline int gemma_emit_ascii_piece(
 
 /* ---- Strict RFC 3629 UTF-8 decoder ---- */
 
+#endif
+
+#if GEMMA_UNIT_HOLDS(1) || GEMMA_UNIT_HOLDS(3)
 static inline int gemma_decode_utf8(
     const uint8_t *t, int64_t pos, int64_t n, int64_t *step_out, uint32_t *cp_out
 ) {
@@ -958,6 +975,9 @@ static inline int gemma_decode_utf8(
 
 /* ---- Added-token matching (flat sorted-edge UTF-8 trie, LeftmostLongest) ---- */
 
+#endif
+
+#if GEMMA_UNIT_HOLDS(1)
 static inline int64_t gemma_match_added_inline(
     const gemma_model_t *m, const uint8_t *p, int64_t rem, int32_t *out_id
 ) {
@@ -1373,6 +1393,9 @@ int32_t gemma_encode_range(
     return GEMMA_OK;
 }
 
+#endif
+
+#if GEMMA_UNIT_HOLDS(2)
 /* ---- Multi-thread chunk dispatcher ---- */
 
 typedef struct {
@@ -1522,9 +1545,12 @@ void gemma_worker_free(gemma_worker_t *w) {
     free(w);
 }
 
+#endif
+
+#if GEMMA_UNIT_HOLDS(3)
 /* ---- Exact Merge-Barrier Cut Fixpoint (CSR BFS over live MergeMap) ---- */
 
-static uint64_t gemma_pow2_for_load75(uint64_t n) {
+GEMMA_CROSS_UNIT uint64_t gemma_pow2_for_load75(uint64_t n) {
     uint64_t need = n + (n / 3u) + 16u;
     uint64_t cap = 16u;
     while (cap < need) {
@@ -1987,6 +2013,13 @@ gemma_model_t *gemma_model_create(
     return m;
 }
 
+#endif
+
+GEMMA_CROSS_UNIT int gemma_is_self_ascii_token(
+    const gemma_model_t *m, gemma_worker_t *w, const uint8_t *p, int64_t n, int32_t want_id);
+GEMMA_CROSS_UNIT uint64_t gemma_pow2_for_load75(uint64_t n);
+
+#if GEMMA_UNIT_HOLDS(4)
 typedef struct {
     const gemma_model_t *m;
     const uint8_t       *tokens;
@@ -2173,6 +2206,9 @@ int64_t gemma_model_build_ascii_vocab(
     return n_self_stored;
 }
 
+#endif
+
+#if GEMMA_UNIT_HOLDS(3)
 void gemma_model_free(gemma_model_t *m) {
     if (!m) return;
     free(m->char_vocab);
@@ -2229,3 +2265,4 @@ void gemma_build_str_views(
         out_rows[r].len = ends[r] - starts[r];
     }
 }
+#endif

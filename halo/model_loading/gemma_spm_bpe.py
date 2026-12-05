@@ -224,12 +224,18 @@ def _bound(library: ctypes.CDLL) -> ctypes.CDLL:
     return library
 
 
+# gemma_spm_bpe.c's units (GEMMA_UNITS), one compile each, all at once: the encode path, the chunk workers, the model
+# build, the vocabulary's self-check. The encode path is about two thirds of the whole file's compile.
+_UNITS = tuple((f"-DGEMMA_UNITS={1 << unit}",) for unit in (1, 2, 3, 4))
+
+
 def start_gemma_spm_compile() -> concurrent.futures.Future:
-    """Starts compiling the C encoder on a thread, once per process, at -O1 where ``HALO_NATIVE_COMPILE_UNITS`` is on
-    (the encoder's build waits for this compile once the tokenizer loads lazily), else at -O3; the future holds the
-    library, or the compile's OSError or CalledProcessError."""
-    flags = ("-O1", "-pipe") if fast_path_on(NATIVE_COMPILE_UNITS) else ("-O3",)
-    return start_c_library_compile("gemma_spm_bpe", [_SOURCE], flags)
+    """Starts compiling the C encoder on a thread, once per process, in its units at once at -O1 where
+    ``HALO_NATIVE_COMPILE_UNITS`` is on (the encoder's build waits for this compile once the tokenizer loads lazily),
+    else whole at -O3; the future holds the library, or the compile's OSError or CalledProcessError."""
+    if fast_path_on(NATIVE_COMPILE_UNITS):
+        return start_c_library_compile("gemma_spm_bpe", [_SOURCE], ("-O1", "-pipe"), _UNITS)
+    return start_c_library_compile("gemma_spm_bpe", [_SOURCE], ("-O3",))
 
 
 def start_gemma_spm_compile_for(tokenizer_json: Path) -> bool:
