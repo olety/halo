@@ -1,10 +1,14 @@
 """``run_on_persistent_thread``: results and errors reach the future, a thread idles between tasks under its own name
 and is reused, a task waiting on a task it submitted gets a thread of its own, a forked child starts its own threads,
-and a CPU pin that walks /proc/self/task while helper tasks start and end never meets a helper that ended."""
+a CPU pin that walks /proc/self/task while helper tasks start and end never meets a helper that ended, and the
+interpreter's exit waits for a task still running."""
 
 import os
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -97,6 +101,25 @@ def test_a_cpu_pin_walking_the_threads_meets_no_ended_helper():
     helpers |= {thread.native_id for thread in _helper_threads()}
     assert helpers and not vanished & helpers
     assert helpers <= {thread.native_id for thread in _helper_threads()}, "a helper thread ended"
+
+
+def test_the_exit_waits_for_a_task_still_running(tmp_path):
+    """The main thread returns while a helper task sleeps, then writes its marker: a daemon thread cut off at exit
+    never writes it."""
+    marker = tmp_path / "ended"
+    code = (
+        "import time\n"
+        "from halo.model_loading.persistent_threads import run_on_persistent_thread\n"
+        "def task():\n"
+        "    time.sleep(1.0)\n"
+        f"    open({str(marker)!r}, 'w').close()\n"
+        "run_on_persistent_thread('slow-task', task)\n"
+    )
+    root = Path(__file__).resolve().parents[3]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(root), os.environ.get("PYTHONPATH")]))}
+    done = subprocess.run([sys.executable, "-c", code], cwd=root, env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert marker.exists(), "the exit did not wait for the task"
 
 
 if __name__ == "__main__":

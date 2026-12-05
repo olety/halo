@@ -301,7 +301,8 @@ class GemmaSpmEncoder:
         )
         if not model:
             raise MemoryError("gemma_model_create could not allocate the encoder's tables")
-        weakref.finalize(self, library.gemma_model_free, model)
+        # Not at exit: the memory goes with the process, and a build still running on a helper thread may hold it.
+        weakref.finalize(self, library.gemma_model_free, model).atexit = False
         pieces = (tables["pieces"], tables["piece_offsets"], tables["piece_ids"])
         built = library.gemma_model_build_ascii_vocab(
             model,

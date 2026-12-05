@@ -139,7 +139,8 @@ class _Reading:
 
     def __init__(self, library: ctypes.CDLL, out: _ModelJson):
         self.library, self.out = library, out
-        weakref.finalize(self, library.bpe_model_json_free, ctypes.byref(out))
+        # Not at exit: the memory goes with the process, and a build still running on a helper thread may hold it.
+        weakref.finalize(self, library.bpe_model_json_free, ctypes.byref(out)).atexit = False
 
     def find(self, name: str) -> int | None:
         data = name.encode("utf-8", "surrogatepass")

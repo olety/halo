@@ -398,7 +398,8 @@ class ByteLevelBpeEncoder:
             raise RuntimeError(
                 "bpe_model_create_ex refused the encoder's tables: a pattern this build left out, or no memory for them"
             )
-        weakref.finalize(self, library.bpe_model_free, model)
+        # Not at exit: the memory goes with the process, and a build still running on a helper thread may hold it.
+        weakref.finalize(self, library.bpe_model_free, model).atexit = False
         token_ids = tables["token_ids"]
         token_table = _addresses(tables["tokens"], tables["token_offsets"], token_ids)
         if library.bpe_model_build_vocab(model, *token_table, len(token_ids), available_cpu_count()) < 0:
