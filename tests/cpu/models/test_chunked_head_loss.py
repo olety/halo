@@ -3,6 +3,8 @@ rows in row chunks, equal to the model's own loss, gradients and token accuracy,
 no other, and never more rows than a chunk, and reads nothing back to the host after the backbone's forward; every
 other call is the model's own, and a model outside the audited plain-loss types keeps its forward."""
 
+import copy
+
 import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -515,6 +517,28 @@ def test_a_micro_batched_step_on_the_cpu_leaves_the_collector_as_it_is(monkeypat
     ids, labels, _ = _batch(model, rows=4)
     monkeypatch.setattr(chunked_head_loss.gc, "freeze", lambda: pytest.fail("froze the collector on the CPU"))
     model(input_ids=ids, labels=labels, use_cache=False).loss.backward()
+
+
+def test_the_backbone_is_looked_up_once_per_model_and_read_along_its_path(monkeypatch):
+    """Two micro-batched steps look the backbone up once. A module of the same type put at its path is read from
+    there without a new lookup; a module of another type there (a wrapper) is looked up again."""
+    monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, "24")
+    model = _installed("muse_glimmer", monkeypatch)
+    lookups = []
+    real = chunked_head_loss.hidden_state_backbone
+    monkeypatch.setattr(chunked_head_loss, "hidden_state_backbone", lambda m: lookups.append(m) or real(m))
+    ids, labels, _ = _batch(model, rows=4)
+    for _ in range(2):
+        model(input_ids=ids, labels=labels, use_cache=False).loss.backward()
+    assert len(lookups) == 1
+    backbone = chunked_head_loss._backbone(model)
+    parent_path, _, name = chunked_head_loss.find_module_path(model, backbone).rpartition(".")
+    parent = model.get_submodule(parent_path)
+    replacement = copy.deepcopy(backbone)
+    setattr(parent, name, replacement)
+    assert chunked_head_loss._backbone(model) is replacement and len(lookups) == 1
+    replacement.__class__ = type("Wrapped", (type(replacement),), {})
+    assert chunked_head_loss._backbone(model) is replacement and len(lookups) == 2
 
 
 if __name__ == "__main__":

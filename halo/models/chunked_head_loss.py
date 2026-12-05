@@ -9,6 +9,7 @@ import functools
 import gc
 import inspect
 import os
+import weakref
 from collections.abc import Callable, Iterator
 from dataclasses import field, make_dataclass
 
@@ -20,7 +21,7 @@ from transformers.loss.loss_utils import ForCausalLMLoss
 from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform
-from halo.models.introspection.module_tree import hidden_state_backbone
+from halo.models.introspection.module_tree import find_module_path, hidden_state_backbone
 from halo.models.micro_batch_dropout import StockDropoutStream
 
 # The model types whose labelled forward, read in transformers 5.24.1, is the head and then ``loss_function(logits,
@@ -257,6 +258,31 @@ def _queue_row_counts_to_host(mask: torch.Tensor) -> Callable[[], list[int]]:
     return read
 
 
+# Each model's backbone as (its path in the model, its type): hidden_state_backbone peels wrappers by walking every
+# module of the model (on the 30B row's 52 layers ~17 ms of host time on a CPU of the fleet), and a step looks the
+# backbone up once per forward, while the GPU waits.
+_backbone_paths: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _backbone(model: nn.Module) -> nn.Module:
+    """:func:`hidden_state_backbone` of ``model``, looked up once and then read along its path, which touches only the
+    modules on it; a module of another type at that path (a wrapper put there since) is looked up again."""
+    known = _backbone_paths.get(model)
+    if known is not None:
+        path, kind = known
+        try:
+            module = model.get_submodule(path)
+        except AttributeError:
+            module = None
+        if type(module) is kind:
+            return module
+    backbone = hidden_state_backbone(model)
+    path = find_module_path(model, backbone)
+    if path is not None:
+        _backbone_paths[model] = (path, type(backbone))
+    return backbone
+
+
 def _backbone_hidden(model: nn.Module, forward: Callable, kwargs: dict):
     """The model's own forward for its backbone with one position of logits, and its last hidden state as rows."""
     captured = {}
@@ -264,7 +290,7 @@ def _backbone_hidden(model: nn.Module, forward: Callable, kwargs: dict):
     def keep_last_hidden_state(_module, _inputs, output) -> None:
         captured["hidden"] = output[0] if isinstance(output, tuple) else output.last_hidden_state
 
-    hook = hidden_state_backbone(model).register_forward_hook(keep_last_hidden_state)
+    hook = _backbone(model).register_forward_hook(keep_last_hidden_state)
     try:
         outputs = forward(**{**kwargs, "logits_to_keep": 1})
     finally:
