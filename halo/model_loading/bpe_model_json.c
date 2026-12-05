@@ -1,6 +1,7 @@
 /* bpe_model_json.c: see bpe_model_json.h. The top level and the model object are scanned for the spans of "vocab"
  * and "merges" (other values skipped, not checked: the caller parses them in Python); the two values are read strictly,
- * as Python's json.loads(strict=True) reads them, and the merges' names looked up in a hash index of the vocabulary. */
+ * as Python's json.loads(strict=True) reads them, and the merges' names looked up in a hash index of the vocabulary.
+ * The two scans run on two threads at once, and so do the two reads; the answer is the one they give in sequence. */
 #define _POSIX_C_SOURCE 200809L
 
 #include "bpe_model_json.h"
@@ -24,8 +25,16 @@
 
 BMJ_CROSS_UNIT int64_t decode_string(const uint8_t *s, int64_t n, int64_t i, uint8_t *out, int64_t *out_len,
                                      uint32_t *cps, int64_t *n_cps);
-BMJ_CROSS_UNIT int32_t read_merges(const uint8_t *s, int64_t start, int64_t end, int32_t n_threads,
-                                   bpe_model_json_t *m);
+/* The merges as read from their JSON array: their names back to back, each left name right before its right name, and
+ * per merge the bounds map_merges reads (left start, left end = right start, right end). */
+typedef struct {
+    uint8_t *names;
+    int64_t *bounds;
+    int64_t count;
+} merge_text_t;
+
+BMJ_CROSS_UNIT int32_t parse_merges(const uint8_t *s, int64_t start, int64_t end, merge_text_t *text);
+BMJ_CROSS_UNIT int32_t map_merge_text(merge_text_t *text, int32_t n_threads, bpe_model_json_t *m);
 BMJ_CROSS_UNIT int32_t read_vocab(const uint8_t *s, int64_t start, int64_t end, bpe_model_json_t *m);
 
 #if BMJ_UNIT_HOLDS(1) || BMJ_UNIT_HOLDS(2) || BMJ_UNIT_HOLDS(3)
@@ -394,8 +403,8 @@ static void *map_merges(void *arg) {
     return NULL;
 }
 
-BMJ_CROSS_UNIT int32_t read_merges(const uint8_t *s, int64_t start, int64_t end, int32_t n_threads,
-                                   bpe_model_json_t *m) {
+/* Reads the merges' array at s[start:end] into *text, which is cleared, its buffers freed, where it is not read. */
+BMJ_CROSS_UNIT int32_t parse_merges(const uint8_t *s, int64_t start, int64_t end, merge_text_t *text) {
     int64_t span = end - start, cap = span / 4 + 2;
     uint8_t *names = malloc((size_t)span + 1);
     int64_t *bounds = malloc(sizeof(int64_t) * 3 * (size_t)cap);
@@ -455,12 +464,23 @@ BMJ_CROSS_UNIT int32_t read_merges(const uint8_t *s, int64_t start, int64_t end,
         }
     }
     if (skip_ws(s, end, i) != end) goto done;
+    *text = (merge_text_t){names, bounds, k};
+    return BMJ_OK;
+done:
+    free(names);
+    free(bounds);
+    *text = (merge_text_t){NULL, NULL, 0};
+    return status;
+}
+
+/* Looks the merges of *text up in m's vocabulary on n_threads threads into m->merges, then frees and clears *text. */
+BMJ_CROSS_UNIT int32_t map_merge_text(merge_text_t *text, int32_t n_threads, bpe_model_json_t *m) {
+    uint8_t *names = text->names;
+    int64_t *bounds = text->bounds, k = text->count;
+    int32_t status = BMJ_NOMEM;
     m->n_merges = k;
     m->merges = malloc(sizeof(int64_t) * 3 * (size_t)(k ? k : 1));
-    if (!m->merges) {
-        status = BMJ_NOMEM;
-        goto done;
-    }
+    if (!m->merges) goto done;
     if (n_threads < 1) n_threads = 1;
     if (n_threads > 64) n_threads = 64;
     if ((int64_t)n_threads > k / 4096 + 1) n_threads = (int32_t)(k / 4096 + 1);
@@ -483,31 +503,102 @@ BMJ_CROSS_UNIT int32_t read_merges(const uint8_t *s, int64_t start, int64_t end,
 done:
     free(names);
     free(bounds);
+    *text = (merge_text_t){NULL, NULL, 0};
     return status;
 }
 
 #endif
 
 #if BMJ_UNIT_HOLDS(2)
+/* The start of the first value named key in the object at s[i] == '{' (after white space), or -1 where the object does
+ * not scan as far: only the values before it are skipped, nothing after it is checked. */
+static int64_t first_value_of(const uint8_t *s, int64_t n, int64_t i, const char *key) {
+    if (i >= n || s[i] != '{') return -1;
+    i = skip_ws(s, n, i + 1);
+    for (;;) {
+        int64_t key_end;
+        int found = is_key(s, n, i, key, &key_end);
+        if (key_end < 0) return -1;
+        i = skip_ws(s, n, key_end);
+        if (i >= n || s[i] != ':') return -1;
+        int64_t start = skip_ws(s, n, i + 1);
+        if (found) return start;
+        int64_t end = value_end(s, n, start);
+        if (end < 0) return -1;
+        i = skip_ws(s, n, end);
+        if (i >= n || s[i] != ',') return -1;
+        i = skip_ws(s, n, i + 1);
+    }
+}
+
+typedef struct {
+    const uint8_t *s;
+    int64_t n, at, end, vocab[2], merges[2];
+} model_scan_t;
+
+static void *scan_model(void *arg) {
+    model_scan_t *t = arg;
+    t->end = object_spans(t->s, t->n, t->at, "vocab", t->vocab, "merges", t->merges);
+    return NULL;
+}
+
+typedef struct {
+    const uint8_t *s;
+    int64_t start, end;
+    bpe_model_json_t *m;
+    int32_t status;
+} vocab_read_t;
+
+static void *read_vocab_on_thread(void *arg) {
+    vocab_read_t *t = arg;
+    t->status = read_vocab(t->s, t->start, t->end, t->m);
+    return NULL;
+}
+
 int32_t bpe_model_json_read(const uint8_t *json, int64_t n, int32_t n_threads, bpe_model_json_t *out) {
     memset(out, 0, sizeof(*out));
     out->vocab_start = out->vocab_end = out->merges_start = out->merges_end = -1;
     out->first_missing_merge = -1;
-    int64_t model[2], unused[2], vocab[2], merges[2];
+    int64_t model[2], unused[2];
     int64_t i = skip_ws(json, n, 0);
+    /* The model object is scanned on a second thread while this one scans the whole top level; their results are
+     * taken in the order the scans would run one after the other, so the answer is the same. */
+    model_scan_t scan = {json, n, first_value_of(json, n, i, "model"), -1, {-1, -1}, {-1, -1}};
+    pthread_t scanner;
+    int scanned = scan.at >= 0 && json[scan.at] == '{' && pthread_create(&scanner, NULL, scan_model, &scan) == 0;
     int64_t end = object_spans(json, n, i, "model", model, NULL, unused);
+    if (scanned) pthread_join(scanner, NULL);
     if (end == -2) return BMJ_UNSUPPORTED;
     if (end < 0) return BMJ_UNSUPPORTED;
     if (skip_ws(json, n, end) != n) return BMJ_UNSUPPORTED;
     if (model[0] < 0 || json[model[0]] != '{') return BMJ_NOT_FOUND;
-    end = object_spans(json, n, model[0], "vocab", vocab, "merges", merges);
-    if (end == -2) return BMJ_UNSUPPORTED;
-    if (end < 0) return BMJ_UNSUPPORTED;
+    if (!scanned || scan.at != model[0]) {
+        scan.at = model[0];
+        scan_model(&scan);
+    }
+    if (scan.end == -2) return BMJ_UNSUPPORTED;
+    if (scan.end < 0) return BMJ_UNSUPPORTED;
+    const int64_t *vocab = scan.vocab, *merges = scan.merges;
     if (vocab[0] < 0 || merges[0] < 0) return BMJ_NOT_FOUND;
     out->vocab_start = vocab[0], out->vocab_end = vocab[1];
     out->merges_start = merges[0], out->merges_end = merges[1];
-    int32_t status = read_vocab(json, vocab[0], vocab[1], out);
-    if (status == BMJ_OK) status = read_merges(json, merges[0], merges[1], n_threads, out);
+    /* The vocabulary is read on a second thread while this one reads the merges' names; the merges are looked up once
+     * both are read, and the vocabulary's status comes first, as when the vocabulary was read before the merges. */
+    vocab_read_t words = {json, vocab[0], vocab[1], out, BMJ_UNSUPPORTED};
+    pthread_t reader;
+    int read_apart = pthread_create(&reader, NULL, read_vocab_on_thread, &words) == 0;
+    merge_text_t text;
+    int32_t merges_status = parse_merges(json, merges[0], merges[1], &text);
+    if (read_apart) {
+        pthread_join(reader, NULL);
+    } else {
+        read_vocab_on_thread(&words);
+    }
+    int32_t status = words.status;
+    if (status == BMJ_OK) status = merges_status;
+    if (status == BMJ_OK) status = map_merge_text(&text, n_threads, out);
+    free(text.names);
+    free(text.bounds);
     if (status != BMJ_OK) {
         bpe_model_json_free(out);
         out->vocab_start = vocab[0], out->vocab_end = vocab[1];
