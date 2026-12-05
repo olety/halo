@@ -125,7 +125,12 @@ passes its own `cu_seqlens`, or PP, where each stage builds the set of its packe
 does not take it either, because its batch also reaches the teacher.
 
 A batch of several rows or a padded one keeps transformers' mask path, and a multi-document packed row the set of its
-documents. A remote-code forward declaring no `**kwargs` raises on the set at the first step, as it does on a packed
+documents. Under `HALO_SFT_MICRO_BATCH_TOKENS` a batch of several rows can run as micro-batches of one row each; the
+chunked head loss hands each such micro-batch whose row is one document without padding the same set
+(`install_chunked_head_loss(one_document_varlen=...)`, which `scripts/training/sft.py` sets from
+`supports_one_document_varlen_set`), and one host read before the first micro-batch tells the rows apart. Without
+it, flash attention tests the row for packing in every layer, a read back to the host each (260 a step at 4096x5 on
+the 30B LoRA row). A remote-code forward declaring no `**kwargs` raises on the set at the first step, as it does on a packed
 row's.
 
 ### Offline GRPO

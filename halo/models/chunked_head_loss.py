@@ -23,6 +23,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, cross_entropy_sum, logit_c
 from halo.models.head_transform import HeadTransform, resolve_head_transform
 from halo.models.introspection.module_tree import find_module_path, hidden_state_backbone
 from halo.models.micro_batch_dropout import StockDropoutStream
+from halo.models.segment_markers import SegmentMarkers, segment_marker_kwargs
 
 # The model types whose labelled forward, read in transformers 5.24.1, is the head and then ``loss_function(logits,
 # labels, ...)``, nothing more: no router aux loss, z-loss or other labelled term the chunks would leave out.
@@ -313,6 +314,28 @@ def _freeze_long_lived_objects() -> None:
     gc.freeze()
 
 
+def _one_document_rows(kwargs: dict, rows: int, device: torch.device) -> list[bool]:
+    """Per row of the batch, whether it is one document without padding: no position it does not attend and no position
+    that restarts at 0 (:func:`halo.models.segment_markers.single_row_varlen_kwargs`'s rule for a ``[1, S]`` batch),
+    read back to the host in one copy."""
+    one_document = torch.ones(rows, dtype=torch.bool, device=device)
+    attention_mask, position_ids = kwargs.get("attention_mask"), kwargs.get("position_ids")
+    if attention_mask is not None:
+        one_document &= attention_mask.to(device).bool().all(dim=1)
+    if position_ids is not None:
+        one_document &= ~(position_ids.to(device)[:, 1:] == 0).any(dim=1)
+    return one_document.tolist()
+
+
+@functools.cache
+def _one_document_varlen_set(length: int, device: torch.device) -> dict[str, torch.Tensor | int]:
+    """The varlen set of one ``[1, length]`` document without padding on ``device``, the one the collator hands such a
+    batch; made once per length and device, as the attention only reads it."""
+    kwargs = segment_marker_kwargs(torch.arange(length).unsqueeze(0), SegmentMarkers(cu_seq_lens=True))
+    on_device = {id(value): value.to(device) for value in kwargs.values() if isinstance(value, torch.Tensor)}
+    return {key: on_device.get(id(value), value) for key, value in kwargs.items()}
+
+
 def _micro_batched_loss_forward(
     model,
     forward,
@@ -322,17 +345,28 @@ def _micro_batched_loss_forward(
     targets: torch.Tensor,
     kwargs: dict,
     dropout: StockDropoutStream,
+    one_document_varlen: bool,
 ):
     """:func:`_chunked_loss_forward`'s loss and token accuracy for a batch run as micro-batches of
     whole rows ``splits`` (:class:`_MicroBatchedLoss`). The denominator is the whole batch's, so the loss
     and its gradient are the one forward's up to the order of the sums, and ``dropout`` draws the one forward's masks.
     Each row's supervised count is copied to the host ahead of the first backbone and read after it, so the host never
-    waits for a backbone's forward."""
+    waits for a backbone's forward. Under ``one_document_varlen`` a micro-batch of one row that is one document without
+    padding takes that document's varlen set, as the collator hands a one-row batch: a flash attention then runs its
+    varlen kernel instead of testing the row for packing in every layer, a read back to the host each (one host read
+    ahead of the first backbone tells the rows apart)."""
     batch_rows, length = labels.shape
     head = model.get_output_embeddings()
     device = head.weight.device
     supervised = (targets != LABEL_IGNORE_INDEX).view(batch_rows, length).to(device)
     row_counts = _queue_row_counts_to_host(supervised)
+    varlen_sets = [{} for _ in splits]
+    if one_document_varlen and any(stop - start == 1 for start, stop in splits):
+        one_document = _one_document_rows(kwargs, batch_rows, device)
+        varlen_sets = [
+            _one_document_varlen_set(length, device) if stop - start == 1 and one_document[start] else {}
+            for start, stop in splits
+        ]
     targets = targets.to(device)
     supervised_count = supervised.sum()
     denominator = kwargs.get("num_items_in_batch")
@@ -344,13 +378,13 @@ def _micro_batched_loss_forward(
     outputs_type = []
 
     def micro_batches() -> Iterator[Callable]:
-        for start, stop in splits:
+        for (start, stop), varlen_set in zip(splits, varlen_sets, strict=True):
 
-            def score(start=start, stop=stop):
+            def score(start=start, stop=stop, varlen_set=varlen_set):
                 micro = {
                     name: value[start:stop] if name in _ROW_KWARGS and value is not None else value
                     for name, value in kwargs.items()
-                }
+                } | varlen_set
                 dropout.micro_batch(start, stop)
                 outputs, hidden = _backbone_hidden(model, forward, micro)
                 outputs_type.append(type(outputs))
@@ -376,6 +410,7 @@ def _chunked_loss_forward(
     forward: Callable,
     transform: HeadTransform,
     micro_batch_tokens: int,
+    one_document_varlen: bool,
     *args,
     labels=None,
     **kwargs,
@@ -385,7 +420,8 @@ def _chunked_loss_forward(
     mean) and the token accuracy over the supervised positions only. Their count is the one value read back to the
     host, its copy queued ahead of the backbone, so the host never waits for the backbone's forward. A batch the
     ``micro_batch_tokens`` bound splits runs as micro-batches of whole rows (:func:`micro_batch_splits`) when
-    its dropout can keep the one forward's stream (:class:`StockDropoutStream`). Any other call
+    its dropout can keep the one forward's stream (:class:`StockDropoutStream`), a one-row micro-batch of one document
+    with its varlen set under ``one_document_varlen``. Any other call
     (:func:`_takes_native_forward`) is the model's own, with its arguments as given."""
     if _takes_native_forward(model, args, labels, kwargs):
         return forward(*args, **kwargs) if labels is None else forward(*args, labels=labels, **kwargs)
@@ -393,7 +429,9 @@ def _chunked_loss_forward(
     splits = _micro_batch_rows(micro_batch_tokens, labels, kwargs)
     dropout = None if splits is None else StockDropoutStream.for_model(model, labels.size(0))
     if dropout is not None:
-        return _micro_batched_loss_forward(model, forward, transform, splits, labels, targets, kwargs, dropout)
+        return _micro_batched_loss_forward(
+            model, forward, transform, splits, labels, targets, kwargs, dropout, one_document_varlen
+        )
     supervised = targets != LABEL_IGNORE_INDEX
     supervised_count = _queue_count_to_host(supervised)
     outputs, hidden = _backbone_hidden(model, forward, kwargs)
@@ -418,13 +456,17 @@ def _chunked_loss_forward(
     )
 
 
-def install_chunked_head_loss(model: nn.Module, *, max_micro_batch_rows: int | None) -> bool:
+def install_chunked_head_loss(
+    model: nn.Module, *, max_micro_batch_rows: int | None, one_document_varlen: bool = False
+) -> bool:
     """Swap ``model``'s ``forward`` for :func:`_chunked_loss_forward` on this instance, returning whether it is
     installed (a second call changes nothing). The model must be of a type in :data:`PLAIN_CAUSAL_LOSS_MODEL_TYPES`
     whose ``loss_function`` is ``ForCausalLMLoss``, take ``labels`` and ``logits_to_keep``, and have a head path
     :func:`resolve_head_transform` verifies, and the run's micro-batch must be able to hold at least
     :data:`MIN_LOGIT_CHUNKS` chunks of rows (``max_micro_batch_rows``, None when unknown); anything else keeps its own
-    forward. :data:`MICRO_BATCH_TOKENS_ENV`, read here once, bounds the tokens of one forward."""
+    forward. :data:`MICRO_BATCH_TOKENS_ENV`, read here once, bounds the tokens of one forward. ``one_document_varlen``: the
+    model takes a one-document row's varlen set (``supports_one_document_varlen_set``, the collator's rule), so a
+    micro-batch of one such row is handed it too."""
     if getattr(model.forward, "func", None) is _chunked_loss_forward:
         return True
     if getattr(getattr(model, "config", None), "model_type", None) not in PLAIN_CAUSAL_LOSS_MODEL_TYPES:
@@ -444,6 +486,8 @@ def install_chunked_head_loss(model: nn.Module, *, max_micro_batch_rows: int | N
     forward = model.forward
     micro_batch_tokens = int(os.environ.get(MICRO_BATCH_TOKENS_ENV) or 0)
     model.forward = functools.update_wrapper(
-        functools.partial(_chunked_loss_forward, model, forward, transform, micro_batch_tokens), forward, updated=()
+        functools.partial(_chunked_loss_forward, model, forward, transform, micro_batch_tokens, one_document_varlen),
+        forward,
+        updated=(),
     )
     return True

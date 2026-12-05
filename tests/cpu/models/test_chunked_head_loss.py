@@ -323,6 +323,75 @@ def test_micro_batches_of_whole_rows_sum_to_the_one_forwards_loss_and_gradients(
     _assert_same_step(outputs, grads, expected, expected_grads)
 
 
+def _backbone_varlen_lengths(model) -> list[int | None]:
+    """Per backbone forward ``model`` runs from here on, the document length of the varlen set it was handed, else
+    None."""
+    seen = []
+
+    def record(_module, _args, kwargs) -> None:
+        cu_seq_lens = kwargs.get("cu_seq_lens_q")
+        if cu_seq_lens is None:
+            seen.append(None)
+            return
+        assert cu_seq_lens is kwargs["cu_seq_lens_k"] and cu_seq_lens.dtype == torch.int32
+        assert kwargs["max_length_q"] == kwargs["max_length_k"] == int(cu_seq_lens[-1])
+        assert cu_seq_lens.tolist() == [0, kwargs["max_length_q"]]
+        seen.append(kwargs["max_length_q"])
+
+    hidden_state_backbone(model).register_forward_pre_hook(record, with_kwargs=True)
+    return seen
+
+
+@pytest.mark.parametrize(
+    ("tokens", "takes_the_set", "padded_row", "restarted_row", "expected"),
+    [
+        (24, True, None, None, [24] * 8),
+        (24, True, 2, None, [24, 24, None, 24, 24, 24, 24, 24]),
+        (24, True, None, 4, [24, 24, 24, 24, None, 24, 24, 24]),
+        (48, True, None, None, [None] * 4),
+        (24, False, None, None, [None] * 8),
+    ],
+    ids=["one-document-rows", "a-padded-row", "a-row-of-two-documents", "two-rows-a-micro-batch", "not-taken"],
+)
+def test_a_one_row_micro_batch_of_one_document_takes_its_varlen_set(
+    tokens, takes_the_set, padded_row, restarted_row, expected, monkeypatch
+):
+    """Eight rows of 24 tokens: under a bound of 24 each runs alone and, where the model takes the set, a row of one
+    document without padding is handed ``[0, 24]`` (the collator's set for a one-row batch); a padded row or one whose
+    positions restart keeps transformers' own path, as does a micro-batch of two rows. The loss and every gradient stay
+    the one forward's (the eager attention reads no varlen set)."""
+    family = "muse_glimmer"
+    monkeypatch.setattr(
+        logprobs, "LOGIT_CHUNK_ELEMENTS", CHUNK_ROWS * _model(family).config.get_text_config().vocab_size
+    )
+    one_forward = _model(family)
+    assert install_chunked_head_loss(one_forward, max_micro_batch_rows=None, one_document_varlen=takes_the_set)
+    ids, labels, supervised = _batch(one_forward, rows=8)
+    attention_mask = torch.ones_like(ids)
+    position_ids = torch.arange(ids.size(1)).repeat(ids.size(0), 1)
+    if padded_row is not None:
+        attention_mask[padded_row, -1] = 0
+        labels[padded_row, -1] = LABEL_IGNORE_INDEX
+    if restarted_row is not None:
+        position_ids[restarted_row, 12:] = torch.arange(ids.size(1) - 12)
+    supervised = (labels[:, 1:] != LABEL_IGNORE_INDEX).sum()
+    rows = {"attention_mask": attention_mask, "position_ids": position_ids}
+
+    def step(model):
+        model.zero_grad(set_to_none=True)
+        outputs = model(input_ids=ids, labels=labels, use_cache=False, num_items_in_batch=supervised, **rows)
+        outputs.loss.backward()
+        return outputs, {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+
+    expected_step = step(one_forward)
+    monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, str(tokens))
+    micro = _model(family)
+    assert install_chunked_head_loss(micro, max_micro_batch_rows=None, one_document_varlen=takes_the_set)
+    seen = _backbone_varlen_lengths(micro)
+    _assert_same_step(*step(micro), *expected_step)
+    assert seen == expected
+
+
 @pytest.mark.parametrize(
     ("rows", "tokens", "expected_rows"),
     [

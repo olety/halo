@@ -21,6 +21,7 @@ from halo.data.collators.collator_rules import (
     reject_context_parallel_packing,
     reject_multi_document_rows,
     resolve_multi_document_mode,
+    supports_one_document_varlen_set,
 )
 from halo.data.collators.factory import select_data_collator
 from halo.data.collators.tree_packing import DataCollatorWithTreePacking
@@ -461,7 +462,11 @@ def main():
         and not sft_config.use_cpu
         and not (parallelism_config.is_cp_mode or parallelism_config.is_tp_mode or parallelism_config.is_pp_mode)
         and args.mtp_head_request is None
-        and install_chunked_head_loss(model, max_micro_batch_rows=max_micro_batch_rows)
+        and install_chunked_head_loss(
+            model,
+            max_micro_batch_rows=max_micro_batch_rows,
+            one_document_varlen=supports_one_document_varlen_set(model.config),
+        )
         and is_global_main_process()
     ):
         logger.info(
