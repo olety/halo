@@ -1,9 +1,10 @@
-"""``pack_split`` on the bake's pack pool: the rows, features and format coordinated_pack gives, in its order, for every
-packer and for sizes under, at and over one batch and over the group count. In a fresh interpreter the pool forks once,
-beside the main thread alone, and a live helper thread means no fork and no pool; the switch decides whether a pool
-starts; a failure in the pool, or a dead server, packs with coordinated_pack and leaves no group file. Rows the bake
-encodes into the pool's memory file reach the workers unwritten and uncopied and pack as coordinated_pack packs them;
-the pool holds that file only where its switch is set true and the platform gives one."""
+"""``pack_split`` on the bake's pack pool: the rows, features and format coordinated_pack gives, in its order, for
+every packer and for sizes under, at and over one batch and over the group count. In a fresh interpreter the pool forks
+once, beside the main thread alone, and a live helper thread means no fork and no pool; the switch decides whether a
+pool starts, and the late switch forks it at the pack instead, beside any thread; a failure in the pool, or a dead
+server, packs with coordinated_pack and leaves no group file. Rows the bake encodes into the pool's memory file reach
+the workers unwritten and uncopied and pack as coordinated_pack packs them; the pool holds that file only where its
+switch is set true and the platform gives one."""
 
 import json
 import logging
@@ -142,9 +143,11 @@ _FRESH_PROCESS = textwrap.dedent(
         pooled = pack_split(documents, 64, "bfd", "train", 2)
         pooled_rows = pooled.with_format("arrow")[:]
         used_pool = all("-pool-" in entry["filename"] for entry in pooled.cache_files)
+    block_forks = forks[before:]
     os.environ["HF_DATASETS_CACHE"] = folder + "/cache-map"
     mapped = coordinated_pack(documents, 64, "bfd", "train", 2).with_format("arrow")[:]
-    print(json.dumps({"alive": alive, "scope_forks": scope_forks, "pooled": used_pool, "equal": pooled_rows == mapped}))
+    print(json.dumps({"alive": alive, "scope_forks": scope_forks, "block_forks": block_forks, "pooled": used_pool,
+                      "equal": pooled_rows == mapped}))
     """
 )
 
@@ -173,6 +176,62 @@ def test_in_a_fresh_process_the_pool_forks_only_beside_the_main_thread(tmp_path,
         )
         assert report["pooled"], report
     assert report["equal"], report
+
+
+@pytest.mark.parametrize("helper", [False, True], ids=["main thread alone", "a helper thread alive"])
+def test_in_a_fresh_process_the_late_switch_forks_the_pool_once_at_the_pack_beside_any_thread(tmp_path, helper):
+    """With HALO_PACK_POOL_LATE_FORK set true the block forks nothing at its top; the pack forks the server once, a
+    helper thread alive or not, and packs the rows coordinated_pack packs."""
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")}
+    env.pop("HALO_PACK_POOL", None)
+    env["HALO_PACK_POOL_LATE_FORK"] = "1"
+    done = subprocess.run(
+        [sys.executable, "-c", _FRESH_PROCESS, str(tmp_path), "helper" if helper else "alone"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=REPO_ROOT,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    report = json.loads(done.stdout.strip().splitlines()[-1])
+    assert report["scope_forks"] == [], f"the pool forked at the top of the block: {report}"
+    assert len(report["block_forks"]) == 1 and set(report["alive"]) <= set(report["block_forks"][0]), report
+    assert (len(report["alive"]) > 1) == helper, report
+    assert report["pooled"] and report["equal"], report
+
+
+@pytest.mark.parametrize(
+    ("switch", "late"), [(None, False), ("0", False), ("1", True), ("true", True), ("yes!", False)]
+)
+def test_the_late_switch_moves_the_pools_start_from_the_top_of_the_block_to_the_pack(monkeypatch, switch, late):
+    started = []
+    monkeypatch.setenv("HALO_PACK_POOL", "1")
+    if switch is None:
+        monkeypatch.delenv("HALO_PACK_POOL_LATE_FORK", raising=False)
+    else:
+        monkeypatch.setenv("HALO_PACK_POOL_LATE_FORK", switch)
+    monkeypatch.setattr(bake_pack_pool.threading, "enumerate", lambda: [threading.main_thread()])
+
+    class StubPool:
+        def __init__(self, workers, memory_file=True):
+            started.append((workers, memory_file))
+
+        def pack(self, *args):
+            raise RuntimeError("a stub pool packs nothing")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bake_pack_pool, "_BakePackPool", StubPool)
+    monkeypatch.setattr(bake_pack_pool, "coordinated_pack", lambda *args: "packed in the map")
+    with pack_pool_scope(4):
+        at_the_top = list(started)
+        assert bake_pack_pool._late_workers == (4 if late else 0)
+        packed = pack_split(Dataset.from_dict({"input_ids": [[1, 2, 3]]}), 64, "bfd", "train", 4)
+    assert packed == "packed in the map"
+    assert at_the_top == ([] if late else [(4, True)])
+    assert started == ([(4, False)] if late else [(4, True)]), "the late pool forks at the pack, without a memory file"
+    assert bake_pack_pool._pool is None and bake_pack_pool._late_workers == 0
 
 
 @pytest.mark.parametrize("switch", ["0", "1"])

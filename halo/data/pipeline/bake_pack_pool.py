@@ -1,8 +1,8 @@
-"""TRL's pack for prepare_dataset.py's bake on worker processes started at the top of the bake (``HALO_PACK_POOL``): one
-fork, while the process holds no thread but the main one, starts a pack server that forks the workers while the bake
-loads the tokenizer and encodes. Each worker packs contiguous groups of 1,000-row batches with coordinated_pack's own
-batch function and writes each group to one Arrow stream file with pyarrow's writer; the split maps the files in order.
-Without the pool, or on any error in it, the split packs with coordinated_pack."""
+"""TRL's pack for prepare_dataset.py's bake on the workers of a pack server forked at the top of the bake, beside the
+main thread alone (``HALO_PACK_POOL``), or at its first pack (``HALO_PACK_POOL_LATE_FORK``). Each worker packs
+contiguous groups of 1,000-row batches with coordinated_pack's own batch function and writes each group to one Arrow
+stream file with pyarrow's writer; the split maps the files in order. Without the pool, or on any error in it, the
+split packs with coordinated_pack."""
 
 import concurrent.futures
 import contextlib
@@ -37,7 +37,7 @@ from halo.data.pipeline.coordinated_map import (
     restore_documents_format,
 )
 from halo.data.pipeline.map_cache_key import packed_cache_file_name, stamp_cache_key
-from halo.env import PACK_POOL, PACK_POOL_MEMORY_FILE, env_flag, fast_path_on
+from halo.env import PACK_POOL, PACK_POOL_LATE_FORK, PACK_POOL_MEMORY_FILE, env_flag, fast_path_on
 from halo.runtime.ranks import get_global_rank
 
 logger = logging.getLogger(__name__)
@@ -198,13 +198,14 @@ def _memory_file() -> "_RowsMemoryFile | None":
 
 
 class _BakePackPool:
-    """A pack server forked now, holding ``workers`` forked workers and, where ``HALO_PACK_POOL_MEMORY_FILE`` is set
-    true, the memory file the bake encodes its rows into; one request at a time."""
+    """A pack server forked now, holding ``workers`` forked workers and, where ``memory_file`` and
+    ``HALO_PACK_POOL_MEMORY_FILE`` is set true, the memory file the bake encodes its rows into; one request at a
+    time."""
 
-    def __init__(self, workers: int):
+    def __init__(self, workers: int, memory_file: bool = True):
         context = multiprocessing.get_context("fork")
         self.workers = workers
-        self.rows = _memory_file() if env_flag(PACK_POOL_MEMORY_FILE) else None
+        self.rows = _memory_file() if memory_file and env_flag(PACK_POOL_MEMORY_FILE) else None
         self._connection, server_end = context.Pipe()
         self._server = context.Process(
             target=_serve, args=(server_end, self._connection, workers), name="bake-pack-server", daemon=True
@@ -392,11 +393,24 @@ def _pack_group(task: tuple) -> tuple[str, int, list[tuple[float, float, int, in
 _pool: _BakePackPool | None = None
 
 
+_late_workers = 0  # inside a block whose pool forks at the pack (HALO_PACK_POOL_LATE_FORK): its worker count
+
+
 @contextlib.contextmanager
 def bake_pack_pool(workers: int) -> Iterator[None]:
     """The pack pool for the bake inside the block: started where ``workers`` > 1, ``HALO_PACK_POOL`` is on and the
-    process holds no thread but the main one (a fork beside another thread may copy a lock it holds); closed after."""
-    global _pool
+    process holds no thread but the main one (a fork beside another thread may copy a lock it holds); closed after.
+    Where ``HALO_PACK_POOL_LATE_FORK`` is set true the block starts none: the bake's first pool pack forks it, beside
+    the bake's threads as datasets' map forks its workers, without a memory file; it closes at the block's end."""
+    global _pool, _late_workers
+    if workers > 1 and fast_path_on(PACK_POOL) and env_flag(PACK_POOL_LATE_FORK) and _pool is None:
+        _late_workers = workers
+        try:
+            yield
+        finally:
+            _late_workers = 0
+            _close_pool()
+        return
     alive = [thread.name for thread in threading.enumerate()]
     if workers < 2 or not fast_path_on(PACK_POOL) or len(alive) != 1 or _pool is not None:
         if workers > 1 and fast_path_on(PACK_POOL):
@@ -432,6 +446,12 @@ def _close_pool() -> None:
 def pack_split(dataset: Dataset, seq_length: int, strategy: str, split: str, num_proc: int) -> Dataset:
     """``coordinated_pack(dataset, ...)``'s rows, in its order, packed on the bake's pool where one is up; anything
     the pool cannot do, or an error in it, packs with coordinated_pack."""
+    global _pool
+    if _pool is None and _late_workers and len(dataset) and strategy in _TRL_PACKERS:
+        try:
+            _pool = _BakePackPool(_late_workers, memory_file=False)
+        except OSError as error:
+            logger.warning(f"The pack runs in datasets' map: its pool did not start ({error}).")
     pool = _pool
     if pool is None or not len(dataset) or strategy not in _TRL_PACKERS:
         return coordinated_pack(dataset, seq_length, strategy, split, num_proc)

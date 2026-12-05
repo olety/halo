@@ -233,6 +233,10 @@ ENCODER_HUGE_PAGES = "HALO_ENCODER_HUGE_PAGES"
 # Off unless set true, and not a fast-path switch: the bake's tokenized rows encoded into a memory file the pack pool's
 # workers map (``bake_pack_pool``). On or off, the rows come out the same.
 PACK_POOL_MEMORY_FILE = "HALO_PACK_POOL_MEMORY_FILE"
+# Off unless set true, and not a fast-path switch: the pack pool forked at the bake's first pack instead of at its top
+# (``bake_pack_pool``), where a node taxes work done in a process after it forks. On or off, the rows come out the
+# same.
+PACK_POOL_LATE_FORK = "HALO_PACK_POOL_LATE_FORK"
 
 
 # Toolkit scratch only (HF caches follow HF_HOME); ``or`` stops an exported-empty value resolving against the cwd.
