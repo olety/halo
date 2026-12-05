@@ -42,7 +42,13 @@ def is_non_overlapping_and_dense(tensor: torch.Tensor) -> bool:
 
 def launch_threads(numel: int, device: torch.device) -> int:
     """The threads of the dropout kernel's grid for a ``numel``-element tensor on ``device``."""
-    props = torch.cuda.get_device_properties(device)
+    return _launch_threads(numel, device.index if device.index is not None else torch.cuda.current_device())
+
+
+@functools.cache
+def _launch_threads(numel: int, device_index: int) -> int:
+    """:func:`launch_threads` by device index, once per size: a step calls it for every LoRA dropout."""
+    props = torch.cuda.get_device_properties(device_index)
     blocks_per_sm = props.max_threads_per_multi_processor // BLOCK_THREADS
     blocks = min(props.multi_processor_count * blocks_per_sm, (numel + BLOCK_THREADS - 1) // BLOCK_THREADS)
     return BLOCK_THREADS * blocks
@@ -58,7 +64,7 @@ def vector_width(rows: torch.Tensor, numel: int) -> int:
     """The elements one thread loads at once for a ``numel``-element tensor laid out and aligned as ``rows``: the
     dropout kernel's choice from the data pointer's alignment, capped at 16 bytes, halved until it divides ``numel``
     (its output and mask are allocated like the input, so they divide alike)."""
-    if not is_non_overlapping_and_dense(rows):
+    if not (rows.is_contiguous() or is_non_overlapping_and_dense(rows)):
         return 1
     size, address = rows.element_size(), rows.data_ptr()
     width = next((w for w in (8, 4, 2) if address % (w * size) == 0), 1)
@@ -183,9 +189,16 @@ def _dropout_element_kernel(
     _keep_and_store(x_ptr, out_ptr, mask_ptr, offsets, offsets < n, word, keep, scale)
 
 
+@functools.cache
 def keep_probability(p: float) -> float:
     """``float(1 - p)``, the kernel's keep threshold, as a Python float."""
     return torch.tensor(1.0 - p, dtype=torch.float32).item()
+
+
+@functools.cache
+def keep_scale(p: float) -> float:
+    """``float(1 / float(1 - p))``, the scale of a kept element, as a Python float."""
+    return torch.tensor(1.0 / keep_probability(p), dtype=torch.float32).item()
 
 
 def dropout_rows(
@@ -206,8 +219,7 @@ def dropout_rows(
     other tensor takes the unvectorized kernel: element ``t + threads x (4 i + w)`` takes word ``w`` of draw ``i``. A
     word ``u`` keeps its element when ``u x 2^-32 + 2^-33 < float(1 - p)``, and the output is ``x x keep x float(1 /
     float(1 - p))`` in fp32, rounded to the tensor's dtype."""
-    keep = keep_probability(p)
-    scale = torch.tensor(1.0 / keep, dtype=torch.float32).item()
+    keep, scale = keep_probability(p), keep_scale(p)
     threads = launch_threads(numel, rows.device)
     width = vector_width(rows, numel)
     if width > 1 and not rows.is_contiguous():
