@@ -118,8 +118,8 @@ one the route builds without it. With neither packing nor completion masking the
 and `pad_to_multiple_of`. Where the set does not apply it returns `None` there and TRL builds its own.
 
 The set is handed on FA2, FA3 and FA4 only. It is not handed to a model whose GatedDeltaNet layers read it too
-(Qwen3.5/3.6, Qwen3-Next), since the delta rule would take its varlen path, or whose attention FA4's varlen kernels
-refuse (`fa4_varlen_refusal`: Gemma 2's softcap, whose one-document rows keep FA4's dense kernel).
+(Qwen3.5/3.6, Qwen3-Next), since the delta rule would take its varlen path. Nor is it handed to a model whose attention
+FA4's varlen kernels refuse (`fa4_varlen_refusal`: Gemma 2's softcap, whose one-document rows keep FA4's dense kernel).
 `supports_one_document_varlen_set` in `collator_rules.py` is the rule. It is never handed under CP, where Ulysses
 passes its own `cu_seqlens`, or PP, where each stage builds the set of its packed microbatches. Teacher distillation
 does not take it either, because its batch also reaches the teacher.
