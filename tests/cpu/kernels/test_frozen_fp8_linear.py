@@ -241,7 +241,7 @@ def test_the_kept_transposes_are_priced_and_released_for_the_checkpointing_plan(
     """The kept codes count as the weight's codes' bytes (one copy for a packed weight, none for its slices); released,
     they count zero, the weight transposes at every later backward, and the input gradients stay the same bytes."""
     monkeypatch.setattr(fp8, "_TRANSPOSE_CACHE_TOKENS", 14)
-    monkeypatch.setattr(fp8, "_WEIGHTS_KEEPING_TRANSPOSES", [])
+    monkeypatch.setattr(fp8, "_weight_refs_keeping_transposes", [])
     transposes = _spied(monkeypatch, "fp8_transpose")
     torch.manual_seed(9)
     widths = (256, 128, 128, 256)
