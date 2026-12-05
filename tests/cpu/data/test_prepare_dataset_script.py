@@ -17,6 +17,7 @@ from datasets import Dataset, DatasetDict
 from halo.data.preprocessed import prepare_dataset_tool
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.sources.loading import load_preprocessed_dataset
+from halo.model_loading import byte_level_bpe
 from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import word_level_tokenizer
 
@@ -364,12 +365,16 @@ def test_load_tokenizer_moves_what_it_leaves_alive_out_of_the_collectors_scans(t
         assert gc.get_freeze_count() > frozen
         assert not any(tracked is tokenizer for tracked in gc.get_objects()), "the tokenizer is in a generation"
     finally:
+        byte_level_bpe.join_byte_level_bpe_prebuilds()
         gc.unfreeze()
 
 
 def test_load_tokenizer_freezes_what_it_leaves_alive_before_the_collector_resumes(tmp_path, monkeypatch):
     word_level_tokenizer(["a", "b"]).save_pretrained(tmp_path)
     config = PreprocessingConfig(model_name_or_path=str(tmp_path), mode="text", text_field="text")
+    # A prebuild still running from an earlier load holds a pause of its own, and load_tokenizer's pause then leaves
+    # the collector as this test sets it.
+    byte_level_bpe.join_byte_level_bpe_prebuilds()
     collector_on, freeze = [], gc.freeze
     monkeypatch.setattr(gc, "freeze", lambda: collector_on.append(gc.isenabled()) or freeze())
     gc.enable()
@@ -378,6 +383,7 @@ def test_load_tokenizer_freezes_what_it_leaves_alive_before_the_collector_resume
         assert collector_on == [False], "the collector ran again before the freeze"
         assert gc.isenabled()
     finally:
+        byte_level_bpe.join_byte_level_bpe_prebuilds()
         gc.unfreeze()
 
 
