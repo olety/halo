@@ -1135,6 +1135,64 @@ def test_cuda_non_torch_bytes_are_the_device_bytes_the_allocator_does_not_reserv
         assert plan_callback.CUDA_MEMORY.non_torch() == 20 * gib
 
 
+def test_the_cache_is_released_once_as_the_measured_step_begins_and_the_switch_turns_it_off(tmp_path):
+    """The release runs as the measured step begins, before the probe reads the bytes the step starts from, and at no
+    other step; switched off, nothing is released. The ledger has no caching allocator, so the plans are equal."""
+    tracker = _LiveBytes()
+    plans = {}
+    for release in (True, False):
+        callback = GradientCheckpointingPlanCallback(
+            _CLEAN, total_device_bytes=2**40, release_cache_before_measure=release, reader=_reader(tracker)
+        )
+        calls = []
+
+        def record(callback=callback, calls=calls):
+            calls.append((callback._steps_begun, callback._probe is None))
+
+        with mock.patch.object(plan_callback, "release_cached_blocks", side_effect=record):
+            trace, _ = _drive(callback, "dense", tracker, str(tmp_path / f"release-{release}"), 4)
+        assert calls == ([(plan_callback.MEASURE_STEP, True)] if release else [])
+        plans[release] = [modes for _, modes in trace]
+    assert plans[True] == plans[False] == [None, ALL_UNCHECKED, ALL_UNCHECKED, ALL_UNCHECKED]
+
+
+def test_releasing_the_cache_collects_garbage_before_the_allocator_returns_its_blocks():
+    order = []
+    with (
+        mock.patch.object(plan_callback.gc, "collect", side_effect=lambda: order.append("collect")),
+        mock.patch.object(torch.cuda, "empty_cache", side_effect=lambda: order.append("empty_cache")),
+    ):
+        plan_callback.release_cached_blocks()
+    assert order == ["collect", "empty_cache"]
+
+
+@pytest.mark.parametrize(("raw", "expected"), [(None, True), ("1", True), ("0", False)])
+def test_the_builder_reads_the_cache_release_switch_on_by_default(tmp_path, monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv(plan_callback.RELEASE_CACHE_BEFORE_MEASURE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(plan_callback.RELEASE_CACHE_BEFORE_MEASURE_ENV, raw)
+    config = SFTConfig(
+        output_dir=str(tmp_path),
+        bf16=False,
+        use_cpu=True,
+        gradient_checkpointing=True,
+        max_length=SEQ,
+        per_device_train_batch_size=2,
+    )
+    with (
+        mock.patch.object(torch.cuda, "is_available", return_value=True),
+        mock.patch.object(torch.cuda, "current_device", return_value=0),
+        mock.patch.object(torch.cuda, "get_device_properties", return_value=SimpleNamespace(total_memory=2**34)),
+        mock.patch.object(plan_callback, "detect_gpu_model", return_value="B300"),
+        mock.patch.object(plan_callback, "_trains_on_gpu", return_value=True),
+    ):
+        callback = build_gradient_checkpointing_plan_callback(
+            config, _enabled("dense"), ParallelismConfig(), _PlainTrainer, packed_rows=True, multimodal_rows=False
+        )
+    assert callback.release_cache_before_measure is expected
+
+
 def _builder_worker(rank: int, out_dir: str, case: str):
     torch.set_num_threads(1)
     model = _enabled("dense")

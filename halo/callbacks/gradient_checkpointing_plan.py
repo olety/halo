@@ -4,6 +4,7 @@ apply it from the next step, and record it in ``output_dir``, whose unfinished p
 from __future__ import annotations
 
 import functools
+import gc
 import json
 import logging
 import os
@@ -19,6 +20,7 @@ from halo.checkpoint.atomic import staged_file
 from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.data.collators.collator_rules import rank_micro_batch_tokens
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.hardware import detect_gpu_model
 from halo.kernels.frozen_fp8_linear import kept_transpose_bytes, release_kept_transposes
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
@@ -69,6 +71,10 @@ UNPACKED_MIN_MEASURED_SHARE = 0.5
 # The process step measured: the first allocates optimizer moments lazily and runs every JIT warm-up, so the second is
 # the first at the steady-state footprint (a resume counts from its own start).
 MEASURE_STEP = 2
+# Before the measured step the plan collects Python's garbage and returns the caching allocator's free cached blocks to
+# the device, so the step's reservation does not depend on where step 1 left its free blocks: on the 30B LoRA row at
+# 4096x1 (one H200) the measured reservation spread over four launches fell from 3.07 to 0.196 GiB. ``0`` turns it off.
+RELEASE_CACHE_BEFORE_MEASURE_ENV = "HALO_GRADIENT_CHECKPOINTING_PLAN_RELEASE_CACHE"
 # Fixed-point scale of a rank's reserved-to-allocated ratio in the int64 world reduction.
 RESERVED_RATIO_SCALE = 10**6
 # A rank with no unfinished record bounds the relaunch cap's world MIN from above.
@@ -85,6 +91,12 @@ class MemoryReader:
     reserved_peak: Callable[[], int]
     reset_peak: Callable[[], None]
     non_torch: Callable[[], int]
+
+
+def release_cached_blocks() -> None:
+    """Collect Python's garbage, then return the caching allocator's free cached blocks to the device."""
+    gc.collect()
+    torch.cuda.empty_cache()
 
 
 def _cuda_non_torch_bytes() -> int:
@@ -367,9 +379,10 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
     """Measure this process's step :data:`MEASURE_STEP` fully checkpointed and checkpoint each layer only as much as
     the budget needs from the next step on, at ``floor_index``'s budget share and holding less than
     ``failed_layer_modes`` held, the step priced for a micro-batch of ``largest_micro_batch_tokens`` (its attention
-    scores spanning the pack under ``dense_attention``). ``selective_modes`` lets it keep a layer's matmul outputs. The
-    record is written unfinished and train end marks it finished, so the next run knows whether this one survived its
-    plan. A step in which no checkpointed layer recomputed raises under ``refuse_unplannable`` and otherwise keeps the
+    scores spanning the pack under ``dense_attention``). ``selective_modes`` lets it keep a layer's matmul outputs.
+    ``release_cache_before_measure`` runs :func:`release_cached_blocks` as the measured step begins. The record is
+    written unfinished and train end marks it finished, so the next run knows whether this one survived its plan. A
+    step in which no checkpointed layer recomputed raises under ``refuse_unplannable`` and otherwise keeps the
     configured checkpointing."""
 
     def __init__(
@@ -383,6 +396,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         dense_attention: bool = False,
         selective_modes: bool = True,
         refuse_unplannable: bool = True,
+        release_cache_before_measure: bool = True,
         reader: MemoryReader = CUDA_MEMORY,
     ):
         self.context = context
@@ -393,6 +407,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         self.selective_modes = selective_modes
         self.floor_index = floor_index
         self.failed_layer_modes = failed_layer_modes
+        self.release_cache_before_measure = release_cache_before_measure
         self.reader = reader
         self.plan: GradientCheckpointingPlan | None = None
         self._steps_begun = 0
@@ -401,6 +416,8 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         self._steps_begun += 1
         if self.plan is None and self._steps_begun == MEASURE_STEP:
+            if self.release_cache_before_measure:
+                release_cached_blocks()
             self._probe = StepMemoryProbe(model, self.reader, count_matmuls=self.selective_modes)
 
     def on_pre_optimizer_step(self, args, state, control, **kwargs):
@@ -580,4 +597,5 @@ def build_gradient_checkpointing_plan_callback(
         dense_attention=not flash_attention,
         selective_modes=flash_attention,
         refuse_unplannable=refuse_unplannable,
+        release_cache_before_measure=env_flag(RELEASE_CACHE_BEFORE_MEASURE_ENV, True),
     )
