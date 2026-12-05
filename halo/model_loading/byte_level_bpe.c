@@ -114,6 +114,27 @@ _Static_assert(sizeof(bpe_vocab_slot_t) == 16, "bpe_vocab_slot_t must be 16 byte
 /* A byte the ASCII word cut does not read past (ascii_cut_class): outside every lexer's class range. */
 #define BPE_CUT_STOP 8u
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+typedef unsigned char bpe_v16u __attribute__((vector_size(16)));
+typedef char          bpe_v16c __attribute__((vector_size(16)));
+#endif
+
+/* The end of the run from t[j] of bytes b with (b | fold) - first < 26: the ASCII letters for fold 0x20 and first 'a', the
+ * capitals or the small letters for fold 0 and first 'A' or 'a'. Sixteen bytes at a time where they lie inside t[0..n). */
+static inline int64_t bpe_ascii_letter_run_end(const uint8_t *t, int64_t j, int64_t n, uint8_t fold, uint8_t first) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    for (; j + 16 <= n; j += 16) {
+        bpe_v16u v;
+        memcpy(&v, t + j, 16);
+        bpe_v16u offset = (v | fold) - first;
+        unsigned outside = ~(unsigned)__builtin_ia32_pmovmskb128((bpe_v16c)(offset < 26)) & 0xFFFFu;
+        if (outside) return j + __builtin_ctz(outside);
+    }
+#endif
+    while (j < n && (uint8_t)((t[j] | fold) - first) < 26) j++;
+    return j;
+}
+
 /* ---- Merge hash table & BPE Word::merge_all structures ---- */
 #define BPE_STACK_MERGE_MAX 128
 #define BPE_MAX_WORD_BYTES  (INT32_MAX / 4)
@@ -1120,11 +1141,9 @@ static inline int64_t bpe_qwen2_ascii_word_end(const uint8_t *cls, const uint8_t
     }
 
     if (k == BPE_CLS_LETTER) {
-        j = i + 1;
-        while (j < n && cls[t[j]] == BPE_CLS_LETTER) j++;
+        j = bpe_ascii_letter_run_end(t, i + 1, n, 0x20, 'a');
     } else if ((k == BPE_CLS_SPACE || k == BPE_CLS_OTHER) && i + 1 < n && cls[t[i + 1]] == BPE_CLS_LETTER) {
-        j = i + 2;
-        while (j < n && cls[t[j]] == BPE_CLS_LETTER) j++;
+        j = bpe_ascii_letter_run_end(t, i + 2, n, 0x20, 'a');
     } else if (k == BPE_CLS_NUMBER) {
         return i + 1;
     } else if (k == BPE_CLS_OTHER || (c == ' ' && i + 1 < n && cls[t[i + 1]] == BPE_CLS_OTHER)) {
@@ -1432,7 +1451,7 @@ static inline int64_t bpe_cased_ascii_word_end(const uint8_t *cls, const uint8_t
         /* Alt 1 & Alt 2 on ASCII: UPPER/LOWER start, or SPACE/OTHER prefix + UPPER/LOWER, then the contraction. */
         j = (k == BPE_O_UPPER || k == BPE_O_LOWER) ? i : i + 1;
         while (j < n && cls[t[j]] == BPE_O_UPPER) j++;
-        while (j < n && cls[t[j]] == BPE_O_LOWER) j++;
+        j = bpe_ascii_letter_run_end(t, j, n, 0, 'a');
         if (j < n && cls[t[j]] == BPE_CUT_STOP) return -1;
         if (is_o200k && j < n && t[j] == '\'') {
             if ((j + 1 < n && cls[t[j + 1]] == BPE_CUT_STOP) || (j + 2 < n && cls[t[j + 2]] == BPE_CUT_STOP)) return -1;
