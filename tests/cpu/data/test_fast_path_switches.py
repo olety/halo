@@ -150,8 +150,9 @@ def test_lazy_tokenizer_off_loads_the_stock_tokenizer(tmp_path, monkeypatch):
         gc.unfreeze()
 
 
-def _compile_plan(monkeypatch) -> tuple[bool, str, str]:
-    """Whether the encoder compiles in units, and the levels the JSON reader and the parquet decoder compile at."""
+def _compile_plan(monkeypatch) -> tuple[bool, int, str, str]:
+    """Whether the encoder compiles in units, the JSON reader's units, and the levels the reader and the parquet decoder
+    compile at."""
     started, commands = [], []
 
     def refused(command, **kwargs):
@@ -166,13 +167,13 @@ def _compile_plan(monkeypatch) -> tuple[bool, str, str]:
     bpe_model_json.start_bpe_model_json_compile()
     parquet_strings.start_parquet_strings_build()
     assert parquet_strings._build.result() is None
-    return bool(started[0][3]), started[1][2][0], commands[0][1]
+    return bool(started[0][3]), len(started[1][3]) if len(started[1]) > 3 else 0, started[1][2][0], commands[0][1]
 
 
-def test_native_compile_units_off_compiles_one_unit_and_the_reader_and_decoder_at_o2(monkeypatch):
-    assert _compile_plan(monkeypatch) == (True, "-O1", "-O1")
+def test_native_compile_units_off_compiles_the_encoder_and_reader_whole_and_the_reader_and_decoder_at_o2(monkeypatch):
+    assert _compile_plan(monkeypatch) == (True, 4, "-O1", "-O1")
     _off(monkeypatch, env.NATIVE_COMPILE_UNITS)
-    assert _compile_plan(monkeypatch) == (False, "-O2", "-O2")
+    assert _compile_plan(monkeypatch) == (False, 0, "-O2", "-O2")
 
 
 def test_encoder_prebuild_off_starts_no_build_thread(monkeypatch):

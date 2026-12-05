@@ -9,11 +9,33 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* BMJ_UNITS, a bit mask of the units one compile builds (unset or 0: the whole file): unit 1 reads the merges, unit 2
+ * finds the spans and holds the exported functions, unit 3 reads the vocabulary, unit 4 decodes strings. The functions
+ * one unit calls in another are static in the whole file and hidden in a unit. */
+#ifndef BMJ_UNITS
+#define BMJ_UNITS 0
+#endif
+#define BMJ_UNIT_HOLDS(u) (BMJ_UNITS == 0 || ((BMJ_UNITS >> (u)) & 1))
+#if BMJ_UNITS == 0
+#define BMJ_CROSS_UNIT static
+#else
+#define BMJ_CROSS_UNIT __attribute__((visibility("hidden")))
+#endif
+
+BMJ_CROSS_UNIT int64_t decode_string(const uint8_t *s, int64_t n, int64_t i, uint8_t *out, int64_t *out_len,
+                                     uint32_t *cps, int64_t *n_cps);
+BMJ_CROSS_UNIT int32_t read_merges(const uint8_t *s, int64_t start, int64_t end, int32_t n_threads,
+                                   bpe_model_json_t *m);
+BMJ_CROSS_UNIT int32_t read_vocab(const uint8_t *s, int64_t start, int64_t end, bpe_model_json_t *m);
+
+#if BMJ_UNIT_HOLDS(1) || BMJ_UNIT_HOLDS(2) || BMJ_UNIT_HOLDS(3)
 static int64_t skip_ws(const uint8_t *s, int64_t n, int64_t i) {
     while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
     return i;
 }
+#endif
 
+#if BMJ_UNIT_HOLDS(2)
 /* The index after the JSON string starting at s[i] == '"', or -1. */
 static int64_t string_end(const uint8_t *s, int64_t n, int64_t i) {
     if (i >= n || s[i] != '"') return -1;
@@ -98,6 +120,9 @@ static int64_t object_spans(const uint8_t *s, int64_t n, int64_t i, const char *
     }
 }
 
+#endif
+
+#if BMJ_UNIT_HOLDS(4)
 static int hex4(const uint8_t *p, uint32_t *u) {
     uint32_t v = 0;
     for (int k = 0; k < 4; k++) {
@@ -166,8 +191,8 @@ static int utf8_one(const uint8_t *p, int64_t left, uint32_t *cp) {
 /* Decodes the JSON string at s[i] == '"' as Python's strict json.loads does: its bytes into out (*out_len of them)
  * and its code points into cps (*n_cps of them), when either is non-NULL. Returns the index after the closing
  * quote, or -1 for a string strict json.loads refuses (a raw control character, an unknown escape, bad UTF-8). */
-static int64_t decode_string(const uint8_t *s, int64_t n, int64_t i, uint8_t *out, int64_t *out_len, uint32_t *cps,
-                             int64_t *n_cps) {
+BMJ_CROSS_UNIT int64_t decode_string(const uint8_t *s, int64_t n, int64_t i, uint8_t *out, int64_t *out_len,
+                                     uint32_t *cps, int64_t *n_cps) {
     int64_t o = 0, c = 0;
     if (i >= n || s[i] != '"') return -1;
     for (i++; i < n;) {
@@ -219,6 +244,9 @@ static int64_t decode_string(const uint8_t *s, int64_t n, int64_t i, uint8_t *ou
     return -1;
 }
 
+#endif
+
+#if BMJ_UNIT_HOLDS(3)
 /* A plain JSON integer at s[i] (an optional minus, then 0 or a digit run not starting with 0), followed by white
  * space, ',' or the container's end: its value and the index after it; -1 for anything else or past int64. */
 static int64_t read_integer(const uint8_t *s, int64_t n, int64_t i, int64_t *value) {
@@ -237,6 +265,9 @@ static int64_t read_integer(const uint8_t *s, int64_t n, int64_t i, int64_t *val
     return i;
 }
 
+#endif
+
+#if BMJ_UNIT_HOLDS(1) || BMJ_UNIT_HOLDS(2) || BMJ_UNIT_HOLDS(3)
 static uint64_t hash_bytes(const uint8_t *p, int64_t len) {
     uint64_t h = 1469598103934665603ULL;
     for (int64_t k = 0; k < len; k++) {
@@ -245,7 +276,9 @@ static uint64_t hash_bytes(const uint8_t *p, int64_t len) {
     }
     return h ^ (h >> 29);
 }
+#endif
 
+#if BMJ_UNIT_HOLDS(1) || BMJ_UNIT_HOLDS(2)
 /* The entry index holding name[0:len], or -1. */
 static int64_t index_find(const bpe_model_json_t *m, const uint8_t *name, int64_t len) {
     uint64_t mask = (uint64_t)m->n_slots - 1;
@@ -256,7 +289,9 @@ static int64_t index_find(const bpe_model_json_t *m, const uint8_t *name, int64_
         if (b - a == len && memcmp(m->names + a, name, (size_t)len) == 0) return e;
     }
 }
+#endif
 
+#if BMJ_UNIT_HOLDS(3)
 /* Inserts entry e; 0 where its name is already there. */
 static int index_insert(bpe_model_json_t *m, int64_t e) {
     const uint8_t *name = m->names + m->name_offsets[e];
@@ -273,7 +308,7 @@ static int index_insert(bpe_model_json_t *m, int64_t e) {
     }
 }
 
-static int32_t read_vocab(const uint8_t *s, int64_t start, int64_t end, bpe_model_json_t *m) {
+BMJ_CROSS_UNIT int32_t read_vocab(const uint8_t *s, int64_t start, int64_t end, bpe_model_json_t *m) {
     int64_t span = end - start, cap = span / 4 + 2;
     m->names = malloc((size_t)span + 1);
     m->code_points = malloc(sizeof(uint32_t) * ((size_t)span + 1));
@@ -328,6 +363,9 @@ static int32_t read_vocab(const uint8_t *s, int64_t start, int64_t end, bpe_mode
     return BMJ_OK;
 }
 
+#endif
+
+#if BMJ_UNIT_HOLDS(1)
 typedef struct {
     const bpe_model_json_t *m;
     const uint8_t *names;   /* the merges' names back to back, each left name right before its right name */
@@ -356,7 +394,8 @@ static void *map_merges(void *arg) {
     return NULL;
 }
 
-static int32_t read_merges(const uint8_t *s, int64_t start, int64_t end, int32_t n_threads, bpe_model_json_t *m) {
+BMJ_CROSS_UNIT int32_t read_merges(const uint8_t *s, int64_t start, int64_t end, int32_t n_threads,
+                                   bpe_model_json_t *m) {
     int64_t span = end - start, cap = span / 4 + 2;
     uint8_t *names = malloc((size_t)span + 1);
     int64_t *bounds = malloc(sizeof(int64_t) * 3 * (size_t)cap);
@@ -447,6 +486,9 @@ done:
     return status;
 }
 
+#endif
+
+#if BMJ_UNIT_HOLDS(2)
 int32_t bpe_model_json_read(const uint8_t *json, int64_t n, int32_t n_threads, bpe_model_json_t *out) {
     memset(out, 0, sizeof(*out));
     out->vocab_start = out->vocab_end = out->merges_start = out->merges_end = -1;
@@ -495,3 +537,4 @@ void bpe_model_json_free(bpe_model_json_t *m) {
     memset(m, 0, sizeof(*m));
     m->first_missing_merge = missing;
 }
+#endif

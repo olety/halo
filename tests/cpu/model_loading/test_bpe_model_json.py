@@ -8,6 +8,7 @@ import json
 import numpy as np
 import pytest
 
+from halo import env
 from halo.model_loading import bpe_model_json
 from halo.model_loading.bpe_model_json import bpe_model_from_spec, parse_bpe_model, start_bpe_model_json_compile
 from tests.common.models import GEMMA4_26B_A4B, QWEN3_0_6B
@@ -70,6 +71,25 @@ def test_a_tokenizer_serialization_reads_as_json_loads_reads_it(name, threads):
     assert got is not None and got.merges is not None
     vocab = json.loads(serialized)["model"]["vocab"]
     _assert_same(got, bpe_model_from_spec(json.loads(serialized)), [*list(vocab)[::997], "not in it", ""])
+
+
+@pytest.mark.parametrize("name", [QWEN3_0_6B, GEMMA4_26B_A4B])
+def test_the_reader_compiled_in_units_at_o1_reads_as_the_one_whole_at_o2(name, monkeypatch):
+    serialized = load_cached_tokenizer(name).backend_tokenizer.to_str()
+    builds, reads = [], []
+    compile_ = bpe_model_json.start_c_library_compile
+    monkeypatch.setattr(
+        bpe_model_json,
+        "start_c_library_compile",
+        lambda *args: builds.append((args[2][0], len(args[3]) if len(args) > 3 else 0)) or compile_(*args),
+    )
+    for on in (True, False):
+        if not on:
+            monkeypatch.setenv(env.NATIVE_COMPILE_UNITS, "0")
+        reads.append(_c_read(serialized, 4))
+    assert builds == [("-O1", 4), ("-O2", 0)]
+    assert reads[0] is not None and reads[0].merges is not None
+    _assert_same(reads[0], reads[1], [*list(json.loads(serialized)["model"]["vocab"])[::997], "not in it", ""])
 
 
 @pytest.mark.parametrize("text", _TAKEN.values(), ids=_TAKEN.keys())

@@ -70,12 +70,18 @@ class ParsedBpeModel:
     find: Callable[[str], int | None]
 
 
+# bpe_model_json.c's units (BMJ_UNITS), one compile each, all at once: the merges, the spans and the exported
+# functions, the vocabulary, the string decoder.
+_UNITS = tuple((f"-DBMJ_UNITS={1 << unit}",) for unit in (1, 2, 3, 4))
+
+
 def start_bpe_model_json_compile() -> concurrent.futures.Future:
-    """Starts compiling the JSON reader on a thread, once per process (:func:`start_c_library_compile`), at -O1 where
-    ``HALO_NATIVE_COMPILE_UNITS`` is on (the encoder waits for this compile), else at -O2; the future holds the loaded
-    library, or the compile's OSError or CalledProcessError."""
-    level = "-O1" if fast_path_on(NATIVE_COMPILE_UNITS) else "-O2"
-    return start_c_library_compile("bpe_model_json", [_SOURCE], (level, "-pipe"))
+    """Starts compiling the JSON reader on a thread, once per process (:func:`start_c_library_compile`), in its units at
+    once at -O1 where ``HALO_NATIVE_COMPILE_UNITS`` is on (the encoder waits for this compile), else whole at -O2; the
+    future holds the loaded library, or the compile's OSError or CalledProcessError."""
+    if fast_path_on(NATIVE_COMPILE_UNITS):
+        return start_c_library_compile("bpe_model_json", [_SOURCE], ("-O1", "-pipe"), _UNITS)
+    return start_c_library_compile("bpe_model_json", [_SOURCE], ("-O2", "-pipe"))
 
 
 def parse_bpe_model(serialized: str, threads: int) -> ParsedBpeModel:
