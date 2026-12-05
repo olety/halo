@@ -13,8 +13,10 @@ import mmap
 import multiprocessing
 import os
 import pickle
+import resource
 import signal
 import threading
+import time
 import traceback
 import weakref
 from collections.abc import Callable, Iterator
@@ -225,6 +227,7 @@ class _BakePackPool:
             payload = pickle.dumps(("dataset", documents), protocol=pickle.HIGHEST_PROTOCOL)
             if len(payload) > _LARGEST_REQUEST_BYTES:
                 raise ValueError(f"the split pickles to {len(payload):,} bytes: its rows are held in memory")
+        sent = time.perf_counter()
         starts = list(range(0, len(documents), _PACK_BATCH_ROWS))
         groups = min(len(starts), self.workers * _GROUPS_PER_WORKER)
         bounds = [len(starts) * index // groups for index in range(groups + 1)]
@@ -246,7 +249,8 @@ class _BakePackPool:
                 raise RuntimeError("the pack server stopped without an answer") from None
             if kind != "packed":
                 raise RuntimeError(f"the pack server failed:\n{answer}")
-            return answer
+            _log_group_steps(sent, time.perf_counter(), [marks for *_, marks in answer])
+            return [(path, rows) for path, rows, _ in answer]
         except BaseException:
             for _, path in tasks:
                 for leftover in [path, *glob.glob(f"{glob.escape(path)}.*.partial")]:
@@ -317,11 +321,45 @@ def _serve(connection, bake_end, workers: int) -> None:
 _worker_documents: tuple[bytes, Dataset] | None = None
 
 
-def _pack_group(task: tuple) -> tuple[str, int]:
-    """In a worker: the packed rows of one group of batches written to its file (a partial name, then renamed). A split
-    held whole by cache files is read from the files its group touches, one in the memory file is mapped from it; any
-    other split is unpickled whole."""
+def _step_mark() -> tuple[float, float, int, int]:
+    """Now, and this process's CPU seconds, minor page faults and context switches so far."""
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    return time.perf_counter(), usage.ru_utime + usage.ru_stime, usage.ru_minflt, usage.ru_nvcsw + usage.ru_nivcsw
+
+
+def _log_group_steps(sent: float, answered: float, marks: list[list[tuple[float, float, int, int]]]) -> None:
+    """One line on how the workers spent a request: per group the start after the request and the wall of its read
+    (the rows' files opened or unpickled), its pack and its write (median and slowest group), and over all groups each
+    step's CPU, minor page faults and context switches. A node where work in forked processes is dear shows here."""
+
+    def ms(values: list[float]) -> str:
+        ordered = sorted(values)
+        return f"{1e3 * ordered[len(ordered) // 2]:.0f}/{1e3 * ordered[-1]:.0f}"
+
+    steps = ("read", "pack", "write")
+    walls = {step: [group[index + 1][0] - group[index][0] for group in marks] for index, step in enumerate(steps)}
+    used = {
+        step: [sum(group[index + 1][field] - group[index][field] for group in marks) for field in (1, 2, 3)]
+        for index, step in enumerate(steps)
+    }
+    logger.info(
+        f"The pack pool's {len(marks)} groups took {1e3 * (answered - sent):.0f} ms; per group (median/slowest) start "
+        f"+{ms([group[0][0] - sent for group in marks])} ms, "
+        + ", ".join(f"{step} {ms(walls[step])} ms" for step in steps)
+        + "; over all groups CPU / minor faults / context switches: "
+        + ", ".join(
+            f"{step} {1e3 * cpu:.0f} ms / {faults} / {switches}" for step, (cpu, faults, switches) in used.items()
+        )
+        + "."
+    )
+
+
+def _pack_group(task: tuple) -> tuple[str, int, list[tuple[float, float, int, int]]]:
+    """In a worker: the packed rows of one group of batches written to its file (a partial name, then renamed), with
+    :func:`_step_mark` before its read, its pack, its write and after. A split held whole by cache files is read from
+    the files its group touches, one in the memory file is mapped from it; any other split is unpickled whole."""
     global _worker_documents
+    marks = [_step_mark()]
     payload, seq_length, strategy, starts, path = task
     if _worker_documents is not None and _worker_documents[0] == payload:
         rows, batch_starts = _worker_documents[1], pa.table({"batch_start": starts})
@@ -337,7 +375,9 @@ def _pack_group(task: tuple) -> tuple[str, int]:
             else:
                 rows = _table_from_layout(*request[1:5]).slice(starts[0], stop - starts[0])
             batch_starts = pa.table({"batch_start": [start - starts[0] for start in starts]})
+    marks.append(_step_mark())
     table = _pack_batches(batch_starts, rows, seq_length, strategy)
+    marks.append(_step_mark())
     # The schema metadata datasets' ArrowWriter writes, so the file reads back with the same features.
     info = asdict(DatasetInfo(features=Features.from_arrow_schema(table.schema)))
     table = table.replace_schema_metadata({"huggingface": json.dumps({"info": {"features": info["features"]}})})
@@ -345,7 +385,8 @@ def _pack_group(task: tuple) -> tuple[str, int]:
     with pa.OSFile(partial, "wb") as sink, pa.ipc.new_stream(sink, table.schema) as writer:
         writer.write_table(table)
     os.replace(partial, path)
-    return path, table.num_rows
+    marks.append(_step_mark())
+    return path, table.num_rows, marks
 
 
 _pool: _BakePackPool | None = None

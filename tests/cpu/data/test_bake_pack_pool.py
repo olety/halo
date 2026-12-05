@@ -6,7 +6,9 @@ encodes into the pool's memory file reach the workers unwritten and uncopied and
 the pool holds that file only where its switch is set true and the platform gives one."""
 
 import json
+import logging
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -69,6 +71,23 @@ def test_the_pool_packs_the_rows_coordinated_pack_packs_in_its_order(pool, tmp_p
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache-map"))
     mapped = coordinated_pack(documents, _SEQ_LENGTH, strategy, "train", 2)
     assert _packed(pooled) == _packed(mapped)
+
+
+def test_a_pool_pack_logs_its_groups_start_read_pack_and_write(pool, tmp_path, monkeypatch, caplog):
+    documents = _documents(tmp_path / "documents", 2_503, seed=3)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache-pool"))
+    with caplog.at_level(logging.INFO, logger=bake_pack_pool.__name__):
+        pooled = pack_split(documents, _SEQ_LENGTH, "bfd", "train", 2)
+    assert all("-pool-" in entry["filename"] for entry in pooled.cache_files), "the pool did not pack"
+    lines = [record.getMessage() for record in caplog.records if "groups took" in record.getMessage()]
+    assert len(lines) == 1, lines
+    assert re.fullmatch(
+        r"The pack pool's 2 groups took \d+ ms; per group \(median/slowest\) start \+-?\d+/-?\d+ ms, "
+        r"read \d+/\d+ ms, pack \d+/\d+ ms, write \d+/\d+ ms; "
+        r"over all groups CPU / minor faults / context switches: "
+        r"read \d+ ms / \d+ / \d+, pack \d+ ms / \d+ / \d+, write \d+ ms / \d+ / \d+\.",
+        lines[0],
+    ), lines[0]
 
 
 @pytest.mark.parametrize("held", ["three files", "an indices mapping"])
