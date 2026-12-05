@@ -1,7 +1,9 @@
 """``pack_split`` on the bake's pack pool: the rows, features and format coordinated_pack gives, in its order, for every
 packer and for sizes under, at and over one batch and over the group count. In a fresh interpreter the pool forks once,
 beside the main thread alone, and a live helper thread means no fork and no pool; the switch decides whether a pool
-starts; a failure in the pool, or a dead server, packs with coordinated_pack and leaves no group file."""
+starts; a failure in the pool, or a dead server, packs with coordinated_pack and leaves no group file. Rows the bake
+encodes into the pool's memory file reach the workers unwritten and uncopied and pack as coordinated_pack packs them;
+the pool holds that file only where its switch is set true and the platform gives one."""
 
 import json
 import os
@@ -12,14 +14,22 @@ import threading
 import types
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from datasets import Dataset
 
+from halo import env
 from halo.data.pipeline import bake_pack_pool
 from halo.data.pipeline.bake_pack_pool import _BakePackPool, pack_split
 from halo.data.pipeline.bake_pack_pool import bake_pack_pool as pack_pool_scope
-from halo.data.pipeline.coordinated_map import coordinated_pack
+from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
+from halo.data.preprocessed import preparation
+from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.sources.loading import load_dataset_from_source, load_parquet_in_memory
+from tests.common.models import QWEN3_0_6B
 from tests.common.repo import REPO_ROOT
+from tests.common.tokenizers import load_cached_tokenizer
 
 _SEQ_LENGTH = 64
 
@@ -34,8 +44,10 @@ def _documents(path, count: int, seed: int = 0, shards: int = 1) -> Dataset:
 
 
 @pytest.fixture
-def pool():
-    """A pool started directly: pytest's own threads would keep the scope from starting one in this process."""
+def pool(monkeypatch):
+    """A pool started directly, with its memory file: pytest's own threads would keep the scope from starting one in
+    this process."""
+    monkeypatch.setenv("HALO_PACK_POOL_MEMORY_FILE", "1")
     started = _BakePackPool(2)
     bake_pack_pool._pool = started
     yield started
@@ -192,6 +204,139 @@ def test_a_worker_that_dies_fails_the_request_and_the_split_packs_in_the_map(tmp
         bake_pack_pool._close_pool()
     assert not any("-pool-" in entry["filename"] for entry in packed.cache_files)
     assert not [name for name in os.listdir(tmp_path / "cache-fallback") if "-pool-" in name]
+
+
+def _list_column(rows_file, rows: list[list[int]], ranges: int) -> pa.ChunkedArray:
+    """``rows`` as int32 lists, a chunk per range of rows, each range's ids and offsets in buffers ``rows_file`` makes,
+    as the C encoder leaves them."""
+    chunks = []
+    for part in np.array_split(np.arange(len(rows)), ranges):
+        lengths = [len(rows[index]) for index in part]
+        ids, offsets = rows_file.empty(sum(lengths), np.int32), rows_file.empty(len(part) + 1, np.int32)
+        ids[:] = [value for index in part for value in rows[index]]
+        offsets[0], offsets[1:] = 0, np.cumsum(lengths)
+        chunks.append(pa.ListArray.from_arrays(pa.array(offsets), pa.array(ids)))
+    return pa.chunked_array(chunks, pa.list_(pa.int32()))
+
+
+def test_a_table_in_the_memory_file_reads_back_from_it_uncopied_and_one_held_elsewhere_is_copied_in():
+    rows_file = bake_pack_pool._RowsMemoryFile()
+    try:
+        column = _list_column(rows_file, [[1, 2, 3], [], [4], [5, 6], [7, 8, 9, 10]], 2)
+        held = pa.table({"input_ids": pa.chunked_array([*column.chunks, column.chunks[1].slice(1, 2)])})
+        size = rows_file.size
+        layout = rows_file.layout(held)
+        assert rows_file.size == size, "a buffer the file holds was copied"
+        assert bake_pack_pool._table_from_layout(rows_file.fd, rows_file.size, held.schema, layout).equals(held)
+        elsewhere = pa.table(
+            {"input_ids": pa.array([[5, 6], [], [7]], pa.list_(pa.int32())), "length": pa.array([2, 0, 1], pa.int64())}
+        ).slice(1)
+        layout = rows_file.layout(elsewhere)
+        assert rows_file.size > size
+        read = bake_pack_pool._table_from_layout(rows_file.fd, rows_file.size, elsewhere.schema, layout)
+        assert read.equals(elsewhere)
+        assert rows_file.layout(pa.table({"input_ids": pa.array([[1], None], pa.list_(pa.int32()))})) is None
+        assert rows_file.layout(pa.table({"text": ["a"]})) is None
+    finally:
+        rows_file.close()
+
+
+@pytest.mark.parametrize("strategy", ["bfd", "bfd_split", "wrapped"])
+@pytest.mark.parametrize("count", [1, 2_503, 9_100])
+def test_the_pool_packs_rows_in_its_memory_file_as_coordinated_pack_packs_them(
+    pool, tmp_path, monkeypatch, strategy, count
+):
+    """No split is unpickled (any would be refused), so the workers read the rows from the memory file."""
+    rng = np.random.default_rng(count)
+    lengths = np.where(rng.random(count) < 0.1, rng.integers(64, 200, count), rng.integers(1, 40, count))
+    rows = [rng.integers(1, 1000, n).tolist() for n in lengths]
+    ids = _list_column(pool.rows, rows, 3)
+    mask = pa.chunked_array(
+        [
+            pa.ListArray.from_arrays(chunk.offsets, pa.array(np.ones(len(chunk.values), np.int8)))
+            for chunk in ids.chunks
+        ]
+    )
+    documents = Dataset(pa.table({"input_ids": ids, "attention_mask": mask}))
+    monkeypatch.setattr(bake_pack_pool, "_LARGEST_REQUEST_BYTES", 0)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache-pool"))
+    pooled = pack_split(documents, _SEQ_LENGTH, strategy, "train", 2)
+    assert pooled.cache_files and all("-pool-" in entry["filename"] for entry in pooled.cache_files), "no pool pack"
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache-map"))
+    assert _packed(pooled) == _packed(coordinated_pack(documents, _SEQ_LENGTH, strategy, "train", 2))
+
+
+@pytest.mark.parametrize(
+    ("switch", "held"), [(None, False), ("0", False), ("1", True), ("true", True), ("yes!", False)]
+)
+def test_the_pool_holds_a_memory_file_only_where_its_switch_is_set_true(monkeypatch, switch, held):
+    if switch is None:
+        monkeypatch.delenv("HALO_PACK_POOL_MEMORY_FILE", raising=False)
+    else:
+        monkeypatch.setenv("HALO_PACK_POOL_MEMORY_FILE", switch)
+    bake_pack_pool._pool = _BakePackPool(2)
+    try:
+        assert (bake_pack_pool._pool.rows is not None) == held
+        assert (bake_pack_pool.find_pack_pool_allocator() is not None) == held
+    finally:
+        bake_pack_pool._close_pool()
+    assert bake_pack_pool.find_pack_pool_allocator() is None
+
+
+def test_a_platform_that_refuses_a_memory_file_packs_on_the_pool_from_files(monkeypatch):
+    def refused(*_args):
+        raise OSError(38, "Function not implemented")
+
+    monkeypatch.setenv("HALO_PACK_POOL_MEMORY_FILE", "1")
+    monkeypatch.setattr(os, "memfd_create", refused)
+    bake_pack_pool._pool = _BakePackPool(2)
+    try:
+        assert bake_pack_pool._pool.rows is None
+        assert bake_pack_pool.find_pack_pool_allocator() is None
+    finally:
+        bake_pack_pool._close_pool()
+
+
+def _baked_and_packed(tmp_path, monkeypatch, memory_file: str) -> tuple:
+    """The packed train split the bake's tokenize and pack give on a pool with the memory file switch at
+    ``memory_file``, and whether every id the pack read lay in the memory file."""
+    monkeypatch.setattr(env, "_switched_off", set())
+    monkeypatch.setenv("HALO_PACK_POOL_MEMORY_FILE", memory_file)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / f"hf-datasets-{memory_file}"))
+    path = str(tmp_path / "source.parquet")
+    texts = [f"w{n % 13} said: it's {n} times naive, yes {'x' * (n % 40)} {'word ' * (n % 23)}" for n in range(2_600)]
+    pq.write_table(pa.table({"text": texts}), path)
+    source = (load_parquet_in_memory(path) or load_dataset_from_source(path))["train"]
+    config = PreprocessingConfig(
+        model_name_or_path="test/model", mode="text", max_length=64, num_proc=2, pack_sequences=True
+    )
+    held = []
+
+    def pack_and_check(rows, **kwargs):
+        rows_file = bake_pack_pool._pool.rows
+        chunks = [] if rows.cache_files or rows_file is None else rows.data.table.column("input_ids").chunks
+        ids = [chunk.values for chunk in chunks]
+        held.append(
+            bool(ids) and all(rows_file._offset_of(i.buffers()[1], (i.offset + len(i)) * 4) is not None for i in ids)
+        )
+        return bake_pack_pool.pack_split(rows, **kwargs)
+
+    monkeypatch.setattr(preparation, "pack_split", pack_and_check)
+    bake_pack_pool._pool = _BakePackPool(2)
+    try:
+        with scratch_dataset_maps(str(tmp_path / f"scratch-{memory_file}")):
+            packed = preparation._tokenize_splits({"train": source}, load_cached_tokenizer(QWEN3_0_6B), config, None)
+            return _packed(packed["train"]), held
+    finally:
+        bake_pack_pool._close_pool()
+
+
+def test_the_bake_encodes_into_the_memory_file_and_packs_the_rows_it_packs_from_files(tmp_path, monkeypatch):
+    in_memory_file, held = _baked_and_packed(tmp_path, monkeypatch, "1")
+    assert held == [True], "the tokenized rows were not held in the memory file"
+    from_files, held = _baked_and_packed(tmp_path, monkeypatch, "0")
+    assert held == [False]
+    assert in_memory_file == from_files
 
 
 if __name__ == "__main__":

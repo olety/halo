@@ -9,14 +9,17 @@ import contextlib
 import glob
 import json
 import logging
+import mmap
 import multiprocessing
 import os
 import pickle
 import signal
 import threading
 import traceback
-from collections.abc import Iterator
+import weakref
+from collections.abc import Callable, Iterator
 
+import numpy as np
 import pyarrow as pa
 from datasets import Dataset, DatasetInfo, Features, concatenate_datasets
 from datasets.table import ConcatenationTable, MemoryMappedTable
@@ -32,7 +35,7 @@ from halo.data.pipeline.coordinated_map import (
     restore_documents_format,
 )
 from halo.data.pipeline.map_cache_key import packed_cache_file_name, stamp_cache_key
-from halo.env import PACK_POOL, fast_path_on
+from halo.env import PACK_POOL, PACK_POOL_MEMORY_FILE, env_flag, fast_path_on
 from halo.runtime.ranks import get_global_rank
 
 logger = logging.getLogger(__name__)
@@ -45,6 +48,8 @@ _LARGEST_REQUEST_BYTES = 64 << 20
 # The replays that leave a cache file's rows as they are, but for the columns kept: a worker reads the file and keeps
 # the same columns.
 _COLUMN_REPLAYS = frozenset({"replace_schema_metadata", "drop", "remove_column", "select"})
+# Arrow's buffer alignment, kept by a buffer copied into the memory file.
+_BUFFER_ALIGNMENT = 64
 
 
 def _cache_file_rows(documents: Dataset) -> list[tuple[str, int]] | None:
@@ -78,12 +83,126 @@ def _rows_between(files: list[tuple[str, int]], columns: list[str], first: int, 
     return pa.concat_tables(parts)
 
 
+def _is_list(data_type: pa.DataType) -> bool:
+    return pa.types.is_list(data_type) or pa.types.is_large_list(data_type)
+
+
+def _array_buffers(array: pa.Array) -> list[tuple[pa.Buffer | None, int]] | None:
+    """The bytes ``array`` reads of its one data or offsets buffer, then its values' for a list; None where it holds a
+    null or anything but fixed-width numbers or lists of them."""
+    if array.null_count:
+        return None
+    if _is_list(array.type):
+        values = _array_buffers(array.values)
+        width = 8 if pa.types.is_large_list(array.type) else 4
+        return None if values is None else [(array.buffers()[1], (array.offset + len(array) + 1) * width), *values]
+    if pa.types.is_integer(array.type) or pa.types.is_floating(array.type):
+        return [(array.buffers()[1], (array.offset + len(array)) * array.type.bit_width // 8)]
+    return None
+
+
+def _array_layout(array: pa.Array, places: Iterator[tuple[int, int]]) -> tuple:
+    """``array``'s type, length and offset, its buffer's place in the memory file, and its values' layout for a list,
+    the places taken in :func:`_array_buffers`' order."""
+    place = next(places)
+    values = _array_layout(array.values, places) if _is_list(array.type) else None
+    return array.type, len(array), array.offset, place, values
+
+
+def _array_from_layout(view: pa.Buffer, layout: tuple) -> pa.Array:
+    data_type, length, offset, (start, size), values = layout
+    children = None if values is None else [_array_from_layout(view, values)]
+    return pa.Array.from_buffers(data_type, length, [None, view.slice(start, size)], 0, offset, children)
+
+
+def _table_from_layout(fd: int, size: int, schema: pa.Schema, layout: list[list[tuple]]) -> pa.Table:
+    """In a worker: the table :meth:`_RowsMemoryFile.layout` laid out, its buffers mapped from the memory file, not
+    copied."""
+    view = pa.py_buffer(mmap.mmap(fd, size, access=mmap.ACCESS_READ) if size else b"")
+    columns = [
+        pa.chunked_array([_array_from_layout(view, chunk) for chunk in chunks], field.type)
+        for field, chunks in zip(schema, layout, strict=True)
+    ]
+    return pa.Table.from_arrays(columns, schema=schema)
+
+
+class _RowsMemoryFile:
+    """A memory file made before the pack server forks, so the server and its workers hold its descriptor: an array
+    allocated in it is read by the workers in place, never written to a file or copied."""
+
+    def __init__(self):
+        self.fd = os.memfd_create("halo-bake-rows")
+        self.size = 0
+        # Per allocation: its address, its offset in the file, its bytes and its mapping (dead once no array uses it).
+        self._mappings: list[tuple[int, int, int, weakref.ref]] = []
+
+    def empty(self, count: int, dtype: type) -> np.ndarray:
+        """``np.empty(count, dtype)``, on pages of the file of its own."""
+        size = -(-max(count * np.dtype(dtype).itemsize, 1) // mmap.ALLOCATIONGRANULARITY) * mmap.ALLOCATIONGRANULARITY
+        offset = self.size
+        os.ftruncate(self.fd, offset + size)
+        self.size = offset + size
+        mapping = mmap.mmap(self.fd, size, offset=offset)
+        array = np.frombuffer(mapping, dtype, count)
+        self._mappings.append((array.ctypes.data, offset, size, weakref.ref(mapping)))
+        return array
+
+    def layout(self, table: pa.Table) -> list[list[tuple]] | None:
+        """Each column's chunks as :func:`_table_from_layout` reads them back from the file, a buffer held elsewhere
+        copied in; None where a column holds a null or anything but fixed-width numbers or lists of them."""
+        buffers = []
+        for column in table.columns:
+            for chunk in column.chunks:
+                if (chunk_buffers := _array_buffers(chunk)) is None:
+                    return None
+                buffers += chunk_buffers
+        places = [self._offset_of(buffer, size) for buffer, size in buffers]
+        outside = [index for index, place in enumerate(places) if place is None]
+        if outside:
+            sizes = [-(-buffers[index][1] // _BUFFER_ALIGNMENT) * _BUFFER_ALIGNMENT for index in outside]
+            block = self.empty(sum(sizes), np.uint8)
+            start = self._offset_of(pa.py_buffer(block), len(block))
+            for index, size in zip(outside, sizes, strict=True):
+                buffer, used = buffers[index]
+                block[:used] = np.frombuffer(buffer, np.uint8, used)
+                places[index], block, start = start, block[size:], start + size
+        placed = iter([(place, size) for place, (_, size) in zip(places, buffers, strict=True)])
+        return [[_array_layout(chunk, placed) for chunk in column.chunks] for column in table.columns]
+
+    def close(self) -> None:
+        os.close(self.fd)
+
+    def _offset_of(self, buffer: pa.Buffer | None, size: int) -> int | None:
+        """Where ``size`` bytes from ``buffer``'s start lie in the file; None where they lie elsewhere."""
+        if not size:
+            return 0
+        address = buffer.address
+        for start, offset, length, mapping in self._mappings:
+            if start <= address and address + size <= start + length and mapping() is not None:
+                return offset + address - start
+        return None
+
+
+def _memory_file() -> "_RowsMemoryFile | None":
+    """The memory file for the bake's rows; None where the platform has none or refuses one, and the rows go to cache
+    files on the same pool."""
+    if not hasattr(os, "memfd_create"):
+        return None
+    try:
+        return _RowsMemoryFile()
+    except OSError as error:
+        logger.info(f"The bake's rows go to cache files: no memory file ({error}).")
+        return None
+
+
 class _BakePackPool:
-    """A pack server forked now, holding ``workers`` forked workers; one request at a time."""
+    """A pack server forked now, holding ``workers`` forked workers and, where ``HALO_PACK_POOL_MEMORY_FILE`` is set
+    true, the memory file the bake encodes its rows into; one request at a time."""
 
     def __init__(self, workers: int):
         context = multiprocessing.get_context("fork")
         self.workers = workers
+        self.rows = _memory_file() if env_flag(PACK_POOL_MEMORY_FILE) else None
         self._connection, server_end = context.Pipe()
         self._server = context.Process(
             target=_serve, args=(server_end, self._connection, workers), name="bake-pack-server", daemon=True
@@ -95,8 +214,13 @@ class _BakePackPool:
         """Each group file written for ``documents``, in row order, with its packed row count. On any failure no
         group file of this request is left behind."""
         files = _cache_file_rows(documents)
+        table = documents.data.table
+        held = files is None and self.rows is not None and documents._indices is None
+        layout = self.rows.layout(table) if held else None
         if files is not None:
             payload = pickle.dumps(("files", files, documents.column_names, len(documents)))
+        elif layout is not None:
+            payload = pickle.dumps(("memory file", self.rows.fd, self.rows.size, table.schema, layout, len(documents)))
         else:
             payload = pickle.dumps(("dataset", documents), protocol=pickle.HIGHEST_PROTOCOL)
             if len(payload) > _LARGEST_REQUEST_BYTES:
@@ -142,6 +266,8 @@ class _BakePackPool:
             # The workers are in the server's process group: a server that did not stop by itself leaves none behind.
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(self._server.pid, signal.SIGKILL)
+        if self.rows is not None:
+            self.rows.close()  # the arrays in it stay mapped until they are freed
 
 
 def _serve(connection, bake_end, workers: int) -> None:
@@ -193,7 +319,8 @@ _worker_documents: tuple[bytes, Dataset] | None = None
 
 def _pack_group(task: tuple) -> tuple[str, int]:
     """In a worker: the packed rows of one group of batches written to its file (a partial name, then renamed). A split
-    held whole by cache files is read from the files its group touches; any other split is unpickled whole."""
+    held whole by cache files is read from the files its group touches, one in the memory file is mapped from it; any
+    other split is unpickled whole."""
     global _worker_documents
     payload, seq_length, strategy, starts, path = task
     if _worker_documents is not None and _worker_documents[0] == payload:
@@ -204,8 +331,11 @@ def _pack_group(task: tuple) -> tuple[str, int]:
             _worker_documents = (payload, request[1].with_format("arrow"))
             rows, batch_starts = _worker_documents[1], pa.table({"batch_start": starts})
         else:
-            _, files, columns, total = request
-            rows = _rows_between(files, columns, starts[0], min(starts[-1] + _PACK_BATCH_ROWS, total))
+            stop = min(starts[-1] + _PACK_BATCH_ROWS, request[-1])
+            if request[0] == "files":
+                rows = _rows_between(request[1], request[2], starts[0], stop)
+            else:
+                rows = _table_from_layout(*request[1:5]).slice(starts[0], stop - starts[0])
             batch_starts = pa.table({"batch_start": [start - starts[0] for start in starts]})
     table = _pack_batches(batch_starts, rows, seq_length, strategy)
     # The schema metadata datasets' ArrowWriter writes, so the file reads back with the same features.
@@ -242,6 +372,13 @@ def bake_pack_pool(workers: int) -> Iterator[None]:
         yield
     finally:
         _close_pool()
+
+
+def find_pack_pool_allocator() -> Callable[[int, type], np.ndarray] | None:
+    """Where the bake's pack pool is up with its memory file, the ``np.empty`` whose arrays its workers read in place;
+    None otherwise."""
+    pool = _pool
+    return None if pool is None or pool.rows is None else pool.rows.empty
 
 
 def _close_pool() -> None:

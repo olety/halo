@@ -339,12 +339,15 @@ def _bake_in_one_call(
     split_name: str,
     early_key: "_EarlyCacheKey | None" = None,
     keep_rows_in_memory: bool = False,
+    allocate: Callable[[int, type], np.ndarray] | None = None,
 ) -> Dataset:
     """The batch map's rows, baked by the load rank in one call on the map's worker count of threads and written to
     the cache as one file per thread (one file where ``HALO_BAKE_WRITE_SHARDS`` is off), keyed by the input, the
     tokenizer, the knobs and the bake's code (the encoder left out); every rank then reads those files."""
     threads = resolve_map_num_proc(config.num_proc)
-    bake = functools.partial(bake_text_rows, dataset, tokenizer, encoder, **_one_call_knobs(config), threads=threads)
+    bake = functools.partial(
+        bake_text_rows, dataset, tokenizer, encoder, **_one_call_knobs(config), threads=threads, allocate=allocate
+    )
 
     def extras() -> dict | str:
         return early_key.fingerprint() if early_key is not None else _one_call_key_extras(tokenizer, config)
@@ -404,12 +407,14 @@ def tokenize_dataset(
     *,
     eos_token_ids: frozenset[int] | None = None,
     keep_rows_in_memory: bool = True,
+    allocate: Callable[[int, type], np.ndarray] | None = None,
 ) -> Dataset:
     """Input_ids and attention_mask, plus labels under ``train_on_completions_only``; resolves unset terminators.
     Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
     the baked rows renders none of them. In a single-process scratch scope the one-call bake's rows stay in memory,
     unwritten, where they fit (``coordinated_dataset_transform``'s ``hold_in_memory``); ``keep_rows_in_memory=False``
-    keeps them in cache files for a caller that reads them by path."""
+    keeps them in cache files for a caller that reads them by path. ``allocate(count, np.int32)``, where given, makes
+    the one-call bake's id and offset buffers."""
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
     if config.mode != "text" and eos_token_ids is None:
@@ -462,7 +467,7 @@ def tokenize_dataset(
         # Every rank takes the path the others take, so their coordinated operations stay in step.
         if batched and rank_consensus(one_call_reason is None).all_ok:
             tokenized = _bake_in_one_call(
-                dataset, tokenizer, encoder, config, split_name, early_key, keep_rows_in_memory
+                dataset, tokenizer, encoder, config, split_name, early_key, keep_rows_in_memory, allocate
             )
         else:
             if not keyed:

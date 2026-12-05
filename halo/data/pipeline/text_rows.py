@@ -300,12 +300,14 @@ def bake_text_rows(
     append_eos: bool,
     truncate: bool,
     threads: int,
+    allocate: Callable[[int, type], np.ndarray] | None = None,
 ) -> Dataset:
     """The rows :func:`build_text_batch_processor`'s map writes for ``dataset`` (no selection of rows), in memory, from
-    one call of ``byte_level_bpe_encoder`` on ``threads`` threads over the Arrow buffers of ``text_field``. Fingerprinted
-    by the input's, the encoder's serialization and the knobs."""
+    one call of ``byte_level_bpe_encoder`` on ``threads`` threads over the Arrow buffers of ``text_field``, its ids and
+    offsets in ``allocate``'s buffers where it is given. Fingerprinted by the input's, the encoder's serialization
+    and the knobs."""
     eos, cap = _eos_and_cap(tokenizer, max_length, append_eos, truncate)
-    pieces = byte_level_bpe_encoder.encode_column(dataset.data.column(text_field), eos, cap, threads)
+    pieces = byte_level_bpe_encoder.encode_column(dataset.data.column(text_field), eos, cap, threads, allocate)
     table = _text_rows_table(_encoded_lists(pieces, TEXT_ROW_VALUE_TYPES), TEXT_ROW_VALUE_TYPES)
     info = DatasetInfo(features=build_text_row_features(TEXT_ROW_VALUE_TYPES))
     key = f"{dataset._fingerprint}|{byte_level_bpe_encoder.identity}|{text_field}|{eos}|{cap}"

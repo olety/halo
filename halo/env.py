@@ -230,6 +230,9 @@ def fast_path_on(switch: str) -> bool:
 # Off unless set true, and not a fast-path switch: the C encoders' id buffers as huge-page mappings
 # (``native_build.id_buffer``). On or off, the rows come out the same.
 ENCODER_HUGE_PAGES = "HALO_ENCODER_HUGE_PAGES"
+# Off unless set true, and not a fast-path switch: the bake's tokenized rows encoded into a memory file the pack pool's
+# workers map (``bake_pack_pool``). On or off, the rows come out the same.
+PACK_POOL_MEMORY_FILE = "HALO_PACK_POOL_MEMORY_FILE"
 
 
 # Toolkit scratch only (HF caches follow HF_HOME); ``or`` stops an exported-empty value resolving against the cwd.

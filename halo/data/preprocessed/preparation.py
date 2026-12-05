@@ -9,7 +9,7 @@ from typing import Any
 from datasets import Dataset, DatasetDict
 
 from halo.data.chat_render import resolve_final_turn_closers
-from halo.data.pipeline.bake_pack_pool import pack_split
+from halo.data.pipeline.bake_pack_pool import find_pack_pool_allocator, pack_split
 from halo.data.pipeline.coordinated_map import resolve_map_num_proc
 from halo.data.pipeline.linked_save import save_dataset_dict
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
@@ -128,14 +128,15 @@ def _tokenize_splits(
     config: PreprocessingConfig,
     eos_token_ids: frozenset[int] | None,
 ) -> dict[str, Dataset]:
-    # The bake keeps its tokenized rows in cache files: the artifact is made from them and the pack reads them by path.
-    tokenize = (
-        tokenize_vlm_dataset if config.is_vlm else functools.partial(tokenize_dataset, keep_rows_in_memory=False)
-    )
     tokenized = {}
     for split, split_data in splits.items():
         if split_data is None:
             continue
+        # Packed on the pack pool, the tokenized rows stay in its memory file, unwritten; otherwise they stay in cache
+        # files: an unpacked artifact is made from them and the pack reads them by path.
+        allocate = find_pack_pool_allocator() if config.pack_sequences else None
+        held = {"keep_rows_in_memory": True, "allocate": allocate} if allocate else {"keep_rows_in_memory": False}
+        tokenize = tokenize_vlm_dataset if config.is_vlm else functools.partial(tokenize_dataset, **held)
         rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
         if config.pack_sequences:
             rows = pack_split(

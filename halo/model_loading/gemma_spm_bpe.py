@@ -11,6 +11,7 @@ import json
 import re
 import subprocess
 import weakref
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -316,14 +317,20 @@ class GemmaSpmEncoder:
         self._added_tokens, self.identity, self.largest_id = _added_tokens(tokenizer), identity, tables["largest_id"]
 
     def encode_column(
-        self, column: pa.Array | pa.ChunkedArray, eos: list[int], cap: int | None, threads: int
+        self,
+        column: pa.Array | pa.ChunkedArray,
+        eos: list[int],
+        cap: int | None,
+        threads: int,
+        allocate: Callable[[int, type], np.ndarray] | None = None,
     ) -> list[tuple[np.ndarray, np.ndarray]]:
         """Each non-empty string of ``column`` encoded as :func:`encode_texts` encodes it, on ``threads`` threads, as
         ``ids[:cap] + eos``; a null, an empty string or a row left empty yields no row. Returns the kept rows in order
-        as pieces, each its int32 ids back to back and their int32 offsets from 0: a C row range's own buffers,
-        uncopied, unless it left a row to the Rust backend or holds a row left empty. Warns of a text over
-        ``model_max_length`` as the tokenizer's call does; raises where the tokenizer's added tokens changed since
-        the encoder was built, and UnicodeDecodeError where a row is not UTF-8."""
+        as pieces, each its int32 ids back to back and their int32 offsets from 0: a C row range's own buffers (made by
+        ``allocate(count, np.int32)`` where it is given), uncopied, unless it left a row to the Rust backend or holds a
+        row left empty.
+        Warns of a text over ``model_max_length`` as the tokenizer's call does; raises where the tokenizer's added
+        tokens changed since the encoder was built, and UnicodeDecodeError where a row is not UTF-8."""
         if _added_tokens(self._tokenizer) != self._added_tokens:
             raise RuntimeError("the tokenizer's added tokens changed after its C encoder was built; build it again")
         # gemma_spm_bpe.h's gemma_str_t per row, into the chunks held until the encode returns.
@@ -336,8 +343,11 @@ class GemmaSpmEncoder:
         for index, (first, last) in enumerate(itertools.pairwise(bounds)):
             # A byte gives at most one id (a character in the vocabulary, or a byte token), and a row its EOS ids.
             capacity = int(rows[first:last, 1].sum()) + (last - first) * len(eos)
-            ids = id_buffer(capacity)
-            row_offsets, fallback = np.empty(last - first + 1, np.int32), np.empty(last - first, np.int64)
+            ids = id_buffer(capacity) if allocate is None else allocate(capacity, np.int32)
+            row_offsets = (
+                np.empty(last - first + 1, np.int32) if allocate is None else allocate(last - first + 1, np.int32)
+            )
+            fallback = np.empty(last - first, np.int64)
             outputs[index] = _RangeOutput(
                 first,
                 last,

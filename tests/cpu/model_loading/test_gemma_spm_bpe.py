@@ -62,6 +62,22 @@ def _rows(encoder, texts, eos=(), cap=None, threads=1):
     return rows
 
 
+def test_encode_column_writes_ids_and_offsets_into_the_buffers_allocate_makes(encoder):
+    texts = [f"row {n}: " + "abc def, " * (n % 17) for n in range(500)]
+    made = []
+
+    def allocate(count, dtype):
+        made.append(np.empty(count, dtype))
+        return made[-1]
+
+    pieces = encoder.encode_column(pa.array(texts, pa.large_string()), [7], None, 4, allocate)
+    rows = [ids[start:end].tolist() for ids, offsets in pieces for start, end in itertools.pairwise(offsets)]
+    assert rows == _rows(encoder, texts, eos=[7], threads=4)
+    assert made and all(
+        any(np.shares_memory(part, buffer) for buffer in made) for piece in pieces for part in piece
+    ), "a piece is not in the buffers allocate made"
+
+
 def _category_edges() -> list[str]:
     """Each code point where the Unicode general category changes, and the one before, inside text."""
     texts, previous = [], None

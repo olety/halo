@@ -18,6 +18,7 @@ import subprocess
 import threading
 import unicodedata
 import weakref
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -428,27 +429,41 @@ class ByteLevelBpeEncoder:
         self._added_first = frozenset(content[0] for content in self._added_contents)
 
     def encode_column(
-        self, column: pa.Array | pa.ChunkedArray, eos: list[int], cap: int | None, threads: int
+        self,
+        column: pa.Array | pa.ChunkedArray,
+        eos: list[int],
+        cap: int | None,
+        threads: int,
+        allocate: Callable[[int, type], np.ndarray] | None = None,
     ) -> list[tuple[np.ndarray, np.ndarray]]:
         """Each non-empty string of ``column`` encoded as :func:`encode_texts` encodes it, on ``threads`` threads, as
         ``ids[:cap] + eos``; a null, an empty string or a row left empty yields no row. Returns the kept rows in order
-        as pieces, each its int32 ids back to back and their int32 offsets from 0 (see :meth:`_assemble`). Warns of a
-        text over ``model_max_length`` as the tokenizer's call does; raises where the tokenizer's added tokens changed
-        since the encoder was built, and UnicodeDecodeError where a row is not UTF-8."""
+        as pieces, each its int32 ids back to back and their int32 offsets from 0 (see :meth:`_assemble`), in buffers
+        ``allocate(count, np.int32)`` makes where it is given (an id buffer and np.empty's otherwise). Warns of a text
+        over ``model_max_length`` as the tokenizer's call does;
+        raises where the tokenizer's added tokens changed since the encoder was built, and UnicodeDecodeError where a
+        row is not UTF-8."""
         if _added_tokens(self._tokenizer) != self._added_tokens:
             raise RuntimeError("the tokenizer's added tokens changed after its C encoder was built; build it again")
         # byte_level_bpe.h's bpe_str_t per row, into the chunks held until the encode returns.
         rows, _chunks = column_rows(column)
         if not len(rows):
             return []
-        bounds, outputs, buffers = self._encode_rows(rows, eos, cap, threads, text_is_nfc=False)
+        bounds, outputs, buffers = self._encode_rows(rows, eos, cap, threads, text_is_nfc=False, allocate=allocate)
         return self._assemble(rows, eos, cap, threads, bounds, outputs, buffers)
 
     def _encode_rows(
-        self, rows: np.ndarray, eos: list[int], cap: int | None, threads: int, text_is_nfc: bool
+        self,
+        rows: np.ndarray,
+        eos: list[int],
+        cap: int | None,
+        threads: int,
+        text_is_nfc: bool,
+        allocate: Callable[[int, type], np.ndarray] | None = None,
     ) -> tuple[list[int], ctypes.Array, list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
         """``rows`` (bpe_str_t pairs) encoded in C, in row ranges on ``threads`` threads: the ranges' bounds, their
-        outputs, and their ids, offsets, fallback rows and fallback reasons."""
+        outputs, and their ids, offsets (in ``allocate``'s buffers where it is given), fallback rows and fallback
+        reasons."""
         # Cut by bytes and EOS ids, as a range's capacity counts them: none passes _RANGE_BYTES but by a single row.
         bounds = _row_ranges(rows[:, 1] + len(eos), threads)
         outputs, buffers = (_RangeOutput * (len(bounds) - 1))(), []
@@ -456,8 +471,8 @@ class ByteLevelBpeEncoder:
             # Every byte gives at most one id, and every row its EOS ids: the range never outgrows its buffer.
             capacity = int(rows[first:last, 1].sum()) + (last - first) * len(eos)
             ids, row_offsets, fallback, reasons = (
-                id_buffer(capacity),
-                np.empty(last - first + 1, np.int32),
+                id_buffer(capacity) if allocate is None else allocate(capacity, np.int32),
+                np.empty(last - first + 1, np.int32) if allocate is None else allocate(last - first + 1, np.int32),
                 np.empty(last - first, np.int64),
                 np.empty(last - first, np.uint8),
             )
