@@ -20,6 +20,11 @@ def _helper_threads() -> list[threading.Thread]:
     return [thread for thread in threading.enumerate() if thread.name.startswith("persistent-helper")]
 
 
+def _helper_ids() -> set[int]:
+    """The native ids of the helper threads; a thread started but not yet running has none and is left out."""
+    return {thread.native_id for thread in _helper_threads() if thread.native_id is not None}
+
+
 def test_a_task_runs_under_its_name_and_its_thread_idles_and_is_reused():
     seen = []
     first = run_on_persistent_thread("a-named-task", lambda: seen.append(threading.current_thread()) or 7)
@@ -89,7 +94,7 @@ def test_a_cpu_pin_walking_the_threads_meets_no_ended_helper():
     vanished: set[int] = set()
     try:
         for _ in range(300):
-            helpers |= {thread.native_id for thread in _helper_threads()}
+            helpers |= _helper_ids()
             for task in map(int, os.listdir("/proc/self/task")):
                 try:
                     os.sched_setaffinity(task, cpus)
@@ -98,9 +103,9 @@ def test_a_cpu_pin_walking_the_threads_meets_no_ended_helper():
     finally:
         stop.set()
         submitter.join()
-    helpers |= {thread.native_id for thread in _helper_threads()}
+    helpers |= _helper_ids()
     assert helpers and not vanished & helpers
-    assert helpers <= {thread.native_id for thread in _helper_threads()}, "a helper thread ended"
+    assert helpers <= _helper_ids(), "a helper thread ended"
 
 
 def test_the_exit_waits_for_a_task_still_running(tmp_path):
