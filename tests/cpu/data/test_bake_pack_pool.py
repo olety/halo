@@ -3,19 +3,22 @@ every packer and for sizes under, at and over one batch and over the group count
 start or at the first request. In a fresh interpreter (the default) the block forks the server once at its top beside
 the main thread alone, and beside a helper thread the bake's first pack forks it; with the late switch off the block
 forks the whole pool once at its top beside the main thread alone, where a live helper thread means no fork and no
-pool; the switch decides whether a pool starts; a failure in the pool, or a dead server, packs with coordinated_pack
-and leaves no group file. Rows the bake encodes into the pool's memory file reach the workers unwritten and uncopied
-and pack as coordinated_pack packs them; the pool holds that file only where its switch is set true and the platform
-gives one."""
+pool; the switch decides whether a pool starts, and another whether the server forks its workers as it starts or at
+the first request; a failure in the pool, or a dead server, packs with coordinated_pack and leaves no group file. The
+bake's tokenized rows, held in memory and written into the pool's memory file at the pack, or encoded straight into it,
+reach the workers without a cache file and pack as coordinated_pack packs them; the pool holds that file unless its
+switch reads false and the platform gives one."""
 
 import json
 import logging
+import mmap
 import os
 import re
 import subprocess
 import sys
 import textwrap
 import threading
+import time
 import types
 
 import numpy as np
@@ -217,9 +220,9 @@ def test_in_a_fresh_process_the_server_forks_at_the_top_beside_the_main_thread_a
 def test_the_late_switch_moves_the_workers_or_the_whole_pool_from_the_top_of_the_block_to_the_pack(
     monkeypatch, switch, late, threads
 ):
-    """Late, beside the main thread alone the block starts the server with its workers at the first request, beside
-    a helper thread the pack starts the whole pool; neither holds a memory file. Not late, the block starts the whole
-    pool with its memory file beside the main thread alone and none beside a helper thread."""
+    """Late, beside the main thread alone the block starts the server with its memory file and its workers at its
+    start, beside a helper thread the pack starts the whole pool without one. Not late, the block starts the whole pool
+    with its memory file beside the main thread alone and none beside a helper thread."""
     started = []
     monkeypatch.setenv("HALO_PACK_POOL", "1")
     if switch is None:
@@ -247,13 +250,63 @@ def test_the_late_switch_moves_the_workers_or_the_whole_pool_from_the_top_of_the
         packed = pack_split(Dataset.from_dict({"input_ids": [[1, 2, 3]]}), 64, "bfd", "train", 4)
     assert packed == "packed in the map"
     expected = {
-        (True, 1): ([(4, False, True)], [(4, False, True)]),
+        (True, 1): ([(4, True, False)], [(4, True, False)]),
         (True, 2): ([], [(4, False, False)]),
         (False, 1): ([(4, True, False)], [(4, True, False)]),
         (False, 2): ([], []),
     }[(late, threads)]
     assert (at_the_top, started) == expected
     assert bake_pack_pool._pool is None and bake_pack_pool._late_workers == 0
+
+
+@pytest.mark.parametrize(("switch", "at_first_request"), [(None, False), ("1", False), ("0", True)])
+def test_the_early_workers_switch_decides_when_the_late_server_forks_its_workers(monkeypatch, switch, at_first_request):
+    started = []
+    monkeypatch.setenv("HALO_PACK_POOL", "1")
+    monkeypatch.delenv("HALO_PACK_POOL_LATE_FORK", raising=False)
+    if switch is None:
+        monkeypatch.delenv("HALO_PACK_POOL_EARLY_WORKERS", raising=False)
+    else:
+        monkeypatch.setenv("HALO_PACK_POOL_EARLY_WORKERS", switch)
+    monkeypatch.setattr(bake_pack_pool.threading, "active_count", lambda: 1)
+    monkeypatch.setattr(
+        bake_pack_pool,
+        "_BakePackPool",
+        lambda workers, memory_file=True, workers_at_first_request=False: started.append(workers_at_first_request)
+        or types.SimpleNamespace(close=dict),
+    )
+    with pack_pool_scope(4):
+        pass
+    assert started == [at_first_request]
+
+
+def _pool_workers(server: int) -> list[int]:
+    """The processes the server forked: its children that run its command line (a helper process execs another)."""
+    with open(f"/proc/{server}/cmdline", "rb") as handle:
+        command = handle.read()
+    workers = []
+    for entry in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{entry}/stat") as stat, open(f"/proc/{entry}/cmdline", "rb") as cmdline:
+                parent = int(stat.read().rsplit(")", 1)[1].split()[1])
+                if parent == server and cmdline.read() == command:
+                    workers.append(int(entry))
+        except (OSError, IndexError, ValueError):
+            continue
+    return workers
+
+
+@pytest.mark.parametrize("at_first_request", [False, True], ids=["as it starts", "at the first request"])
+def test_the_server_forks_its_workers_as_it_starts_or_at_the_first_request(at_first_request):
+    """As it starts, the workers are up before any request; at the first request, none is."""
+    started = _BakePackPool(2, memory_file=False, workers_at_first_request=at_first_request)
+    try:
+        deadline = time.monotonic() + (1 if at_first_request else 60)
+        while len(_pool_workers(started._server.pid)) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert len(_pool_workers(started._server.pid)) == (0 if at_first_request else 2)
+    finally:
+        started.close()
 
 
 @pytest.mark.parametrize("switch", ["0", "1"])
@@ -320,7 +373,10 @@ def _list_column(rows_file, rows: list[list[int]], ranges: int) -> pa.ChunkedArr
     return pa.chunked_array(chunks, pa.list_(pa.int32()))
 
 
-def test_a_table_in_the_memory_file_reads_back_from_it_uncopied_and_one_held_elsewhere_is_copied_in():
+def test_a_table_in_the_memory_file_reads_back_from_it_uncopied_and_one_held_elsewhere_is_copied_in(monkeypatch):
+    """A buffer held elsewhere is written in, in writes of at most _WRITE_BYTES (64 here, so in several), aligned;
+    the file stays whole allocation units long, so an array made in it later lies in it."""
+    monkeypatch.setattr(bake_pack_pool, "_WRITE_BYTES", 64)
     rows_file = bake_pack_pool._RowsMemoryFile()
     try:
         column = _list_column(rows_file, [[1, 2, 3], [], [4], [5, 6], [7, 8, 9, 10]], 2)
@@ -336,6 +392,22 @@ def test_a_table_in_the_memory_file_reads_back_from_it_uncopied_and_one_held_els
         assert rows_file.size > size
         read = bake_pack_pool._table_from_layout(rows_file.fd, rows_file.size, elsewhere.schema, layout)
         assert read.equals(elsewhere)
+        rng = np.random.default_rng(5)
+        lengths = rng.integers(0, 90, 400)
+        large = pa.table(
+            {
+                "input_ids": pa.ListArray.from_arrays(
+                    pa.array(np.concatenate([[0], np.cumsum(lengths)]).astype(np.int32)),
+                    pa.array(rng.integers(0, 1 << 30, int(lengths.sum())).astype(np.int32)),
+                )
+            }
+        )
+        layout = rows_file.layout(large)
+        assert rows_file.size % mmap.ALLOCATIONGRANULARITY == 0
+        assert bake_pack_pool._table_from_layout(rows_file.fd, rows_file.size, large.schema, layout).equals(large)
+        later = rows_file.empty(3, np.int32)
+        later[:] = [7, 8, 9]
+        assert rows_file._offset_of(pa.py_buffer(later), later.nbytes) is not None
         assert rows_file.layout(pa.table({"input_ids": pa.array([[1], None], pa.list_(pa.int32()))})) is None
         assert rows_file.layout(pa.table({"text": ["a"]})) is None
     finally:
@@ -368,20 +440,33 @@ def test_the_pool_packs_rows_in_its_memory_file_as_coordinated_pack_packs_them(
 
 
 @pytest.mark.parametrize(
-    ("switch", "held"), [(None, False), ("0", False), ("1", True), ("true", True), ("yes!", False)]
+    ("held_rows", "memory_file", "holds", "allocates"),
+    [
+        (None, None, True, False),
+        ("0", None, False, False),
+        (None, "0", True, False),
+        (None, "1", True, True),
+        ("0", "true", True, True),
+        (None, "yes!", True, False),
+    ],
 )
-def test_the_pool_holds_a_memory_file_only_where_its_switch_is_set_true(monkeypatch, switch, held):
-    if switch is None:
-        monkeypatch.delenv("HALO_PACK_POOL_MEMORY_FILE", raising=False)
-    else:
-        monkeypatch.setenv("HALO_PACK_POOL_MEMORY_FILE", switch)
+def test_the_pool_holds_a_memory_file_unless_its_switch_reads_false_and_is_encoded_into_where_set_true(
+    monkeypatch, held_rows, memory_file, holds, allocates
+):
+    """HALO_PACK_POOL_HELD_ROWS (on unless false) or HALO_PACK_POOL_MEMORY_FILE set true gives the pool its memory
+    file; only the latter has the encoder write into it."""
+    for name, value in (("HALO_PACK_POOL_HELD_ROWS", held_rows), ("HALO_PACK_POOL_MEMORY_FILE", memory_file)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
     bake_pack_pool._pool = _BakePackPool(2)
     try:
-        assert (bake_pack_pool._pool.rows is not None) == held
-        assert (bake_pack_pool.find_pack_pool_allocator() is not None) == held
+        assert (bake_pack_pool._pool.rows is not None) == holds == bake_pack_pool.pack_pool_holds_rows()
+        assert (bake_pack_pool.find_pack_pool_allocator() is not None) == allocates
     finally:
         bake_pack_pool._close_pool()
-    assert bake_pack_pool.find_pack_pool_allocator() is None
+    assert bake_pack_pool.find_pack_pool_allocator() is None and not bake_pack_pool.pack_pool_holds_rows()
 
 
 def test_a_platform_that_refuses_a_memory_file_packs_on_the_pool_from_files(monkeypatch):
@@ -393,17 +478,29 @@ def test_a_platform_that_refuses_a_memory_file_packs_on_the_pool_from_files(monk
     bake_pack_pool._pool = _BakePackPool(2)
     try:
         assert bake_pack_pool._pool.rows is None
-        assert bake_pack_pool.find_pack_pool_allocator() is None
+        assert bake_pack_pool.find_pack_pool_allocator() is None and not bake_pack_pool.pack_pool_holds_rows()
     finally:
         bake_pack_pool._close_pool()
 
 
-def _baked_and_packed(tmp_path, monkeypatch, memory_file: str) -> tuple:
-    """The packed train split the bake's tokenize and pack give on a pool with the memory file switch at
-    ``memory_file``, and whether every id the pack read lay in the memory file."""
+_HANDOFFS = {
+    "encoded into the memory file": {"HALO_PACK_POOL_MEMORY_FILE": "1"},
+    "held in memory": {},
+    "cache files": {"HALO_PACK_POOL_HELD_ROWS": "0"},
+}
+
+
+def _baked_and_packed(tmp_path, monkeypatch, handoff: str) -> tuple:
+    """The packed train split the bake's tokenize and pack give on a pool under ``handoff``'s switches, and where the
+    ids the pack read lay: the memory file, memory or cache files. No split is unpickled (any would be refused)."""
     monkeypatch.setattr(env, "_switched_off", set())
-    monkeypatch.setenv("HALO_PACK_POOL_MEMORY_FILE", memory_file)
-    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / f"hf-datasets-{memory_file}"))
+    for name in ("HALO_PACK_POOL_MEMORY_FILE", "HALO_PACK_POOL_HELD_ROWS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in _HANDOFFS[handoff].items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(bake_pack_pool, "_LARGEST_REQUEST_BYTES", 0)
+    folder = handoff.replace(" ", "-")
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / f"hf-datasets-{folder}"))
     path = str(tmp_path / "source.parquet")
     texts = [f"w{n % 13} said: it's {n} times naive, yes {'x' * (n % 40)} {'word ' * (n % 23)}" for n in range(2_600)]
     pq.write_table(pa.table({"text": texts}), path)
@@ -411,33 +508,41 @@ def _baked_and_packed(tmp_path, monkeypatch, memory_file: str) -> tuple:
     config = PreprocessingConfig(
         model_name_or_path="test/model", mode="text", max_length=64, num_proc=2, pack_sequences=True
     )
-    held = []
+    places = []
 
     def pack_and_check(rows, **kwargs):
         rows_file = bake_pack_pool._pool.rows
-        chunks = [] if rows.cache_files or rows_file is None else rows.data.table.column("input_ids").chunks
-        ids = [chunk.values for chunk in chunks]
-        held.append(
-            bool(ids) and all(rows_file._offset_of(i.buffers()[1], (i.offset + len(i)) * 4) is not None for i in ids)
+        ids = [] if rows.cache_files else [chunk.values for chunk in rows.data.table.column("input_ids").chunks]
+        in_file = rows_file is not None and all(
+            rows_file._offset_of(i.buffers()[1], (i.offset + len(i)) * 4) is not None for i in ids
         )
-        return bake_pack_pool.pack_split(rows, **kwargs)
+        places.append("cache files" if rows.cache_files else "memory file" if ids and in_file else "memory")
+        packed = bake_pack_pool.pack_split(rows, **kwargs)
+        assert all("-pool-" in entry["filename"] for entry in packed.cache_files), "the pool did not pack"
+        return packed
 
     monkeypatch.setattr(preparation, "pack_split", pack_and_check)
     bake_pack_pool._pool = _BakePackPool(2)
     try:
-        with scratch_dataset_maps(str(tmp_path / f"scratch-{memory_file}")):
+        with scratch_dataset_maps(str(tmp_path / f"scratch-{folder}")):
             packed = preparation._tokenize_splits({"train": source}, load_cached_tokenizer(QWEN3_0_6B), config, None)
-            return _packed(packed["train"]), held
+            return _packed(packed["train"]), places
     finally:
         bake_pack_pool._close_pool()
 
 
-def test_the_bake_encodes_into_the_memory_file_and_packs_the_rows_it_packs_from_files(tmp_path, monkeypatch):
-    in_memory_file, held = _baked_and_packed(tmp_path, monkeypatch, "1")
-    assert held == [True], "the tokenized rows were not held in the memory file"
-    from_files, held = _baked_and_packed(tmp_path, monkeypatch, "0")
-    assert held == [False]
-    assert in_memory_file == from_files
+def test_the_bake_hands_its_rows_to_the_pool_held_in_memory_or_in_the_memory_file_and_packs_what_files_pack(
+    tmp_path, monkeypatch
+):
+    packed = {}
+    for handoff, place in [
+        ("held in memory", "memory"),
+        ("encoded into the memory file", "memory file"),
+        ("cache files", "cache files"),
+    ]:
+        packed[handoff], places = _baked_and_packed(tmp_path, monkeypatch, handoff)
+        assert places == [place], f"{handoff}: the pack read the rows from {places}"
+    assert packed["held in memory"] == packed["encoded into the memory file"] == packed["cache files"]
 
 
 if __name__ == "__main__":

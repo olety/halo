@@ -1,8 +1,10 @@
-"""TRL's pack for prepare_dataset.py's bake on the workers of a pack server (``HALO_PACK_POOL``) forked at the bake's
-first pack (``HALO_PACK_POOL_LATE_FORK``), or, with that switch off, at the top of the bake beside the main thread
-alone. Each worker packs contiguous groups of 1,000-row batches with coordinated_pack's own batch function and writes
-each group to one Arrow stream file with pyarrow's writer; the split maps the files in order. Without the pool, or on
-any error in it, the split packs with coordinated_pack."""
+"""TRL's pack for prepare_dataset.py's bake on the workers of a pack server (``HALO_PACK_POOL``) forked at the top of
+the bake beside the main thread alone, its workers forked by the server as it starts (``HALO_PACK_POOL_EARLY_WORKERS``)
+or at the first pack; beside another thread, the whole pool forks at the bake's first pack (``HALO_PACK_POOL_LATE_FORK``).
+The tokenized rows stay in the bake's memory, unwritten, and reach the workers through a memory file the server and its
+workers inherit (``HALO_PACK_POOL_HELD_ROWS``). Each worker packs contiguous groups of 1,000-row batches with
+coordinated_pack's own batch function and writes each group to one Arrow stream file with pyarrow's writer; the split
+maps the files in order. Without the pool, or on any error in it, the split packs with coordinated_pack."""
 
 import concurrent.futures
 import contextlib
@@ -37,7 +39,16 @@ from halo.data.pipeline.coordinated_map import (
     restore_documents_format,
 )
 from halo.data.pipeline.map_cache_key import packed_cache_file_name, stamp_cache_key
-from halo.env import PACK_POOL, PACK_POOL_LATE_FORK, PACK_POOL_MEMORY_FILE, env_flag, fast_path_on
+from halo.env import (
+    PACK_POOL,
+    PACK_POOL_EARLY_WORKERS,
+    PACK_POOL_HELD_ROWS,
+    PACK_POOL_LATE_FORK,
+    PACK_POOL_MEMORY_FILE,
+    env_flag,
+    fast_path_on,
+)
+from halo.hardware import available_cpu_count
 from halo.runtime.ranks import get_global_rank
 
 logger = logging.getLogger(__name__)
@@ -52,6 +63,8 @@ _LARGEST_REQUEST_BYTES = 64 << 20
 _COLUMN_REPLAYS = frozenset({"replace_schema_metadata", "drop", "remove_column", "select"})
 # Arrow's buffer alignment, kept by a buffer copied into the memory file.
 _BUFFER_ALIGNMENT = 64
+# The bytes of one write into the memory file: the copy of the rows runs as that many writes on threads.
+_WRITE_BYTES = 8 << 20
 
 
 def _cache_file_rows(documents: Dataset) -> list[tuple[str, int]] | None:
@@ -160,16 +173,32 @@ class _RowsMemoryFile:
                 buffers += chunk_buffers
         places = [self._offset_of(buffer, size) for buffer, size in buffers]
         outside = [index for index, place in enumerate(places) if place is None]
-        if outside:
-            sizes = [-(-buffers[index][1] // _BUFFER_ALIGNMENT) * _BUFFER_ALIGNMENT for index in outside]
-            block = self.empty(sum(sizes), np.uint8)
-            start = self._offset_of(pa.py_buffer(block), len(block))
-            for index, size in zip(outside, sizes, strict=True):
-                buffer, used = buffers[index]
-                block[:used] = np.frombuffer(buffer, np.uint8, used)
-                places[index], block, start = start, block[size:], start + size
+        for index, place in zip(outside, self._write_in([buffers[index] for index in outside]), strict=True):
+            places[index] = place
         placed = iter([(place, size) for place, (_, size) in zip(places, buffers, strict=True)])
         return [[_array_layout(chunk, placed) for chunk in column.chunks] for column in table.columns]
+
+    def _write_in(self, buffers: list[tuple[pa.Buffer, int]]) -> list[int]:
+        """Where each buffer's bytes now lie in the file: appended, aligned, by writes of :data:`_WRITE_BYTES` on
+        threads. Written, not mapped: a sandboxed kernel that handles the faults on shared pages itself fills a mapped
+        page of the file dearly, a written one at the cost of the copy."""
+        places, end = [], self.size
+        for _, size in buffers:
+            places.append(end)
+            end += -(-size // _BUFFER_ALIGNMENT) * _BUFFER_ALIGNMENT
+        if not buffers:
+            return places
+        self.size = -(-end // mmap.ALLOCATIONGRANULARITY) * mmap.ALLOCATIONGRANULARITY
+        os.ftruncate(self.fd, self.size)
+        writes = [
+            (memoryview(buffer).cast("B")[start : min(start + _WRITE_BYTES, size)], place + start)
+            for (buffer, size), place in zip(buffers, places, strict=True)
+            for start in range(0, size, _WRITE_BYTES)
+        ]
+        if writes:
+            with concurrent.futures.ThreadPoolExecutor(min(len(writes), available_cpu_count())) as threads:
+                list(threads.map(lambda write: _write_all(self.fd, *write), writes))
+        return places
 
     def close(self) -> None:
         os.close(self.fd)
@@ -183,6 +212,12 @@ class _RowsMemoryFile:
             if start <= address and address + size <= start + length and mapping() is not None:
                 return offset + address - start
         return None
+
+
+def _write_all(fd: int, data: memoryview, offset: int) -> None:
+    while data:
+        written = os.pwrite(fd, data, offset)
+        data, offset = data[written:], offset + written
 
 
 def _memory_file() -> "_RowsMemoryFile | None":
@@ -199,13 +234,14 @@ def _memory_file() -> "_RowsMemoryFile | None":
 
 class _BakePackPool:
     """A pack server forked now, holding ``workers`` forked workers and, where ``memory_file`` and
-    ``HALO_PACK_POOL_MEMORY_FILE`` is set true, the memory file the bake encodes its rows into; one request at a
-    time."""
+    ``HALO_PACK_POOL_HELD_ROWS`` is on (or ``HALO_PACK_POOL_MEMORY_FILE`` set true), the memory file the bake's held
+    rows reach the workers through; one request at a time."""
 
     def __init__(self, workers: int, memory_file: bool = True, workers_at_first_request: bool = False):
         context = multiprocessing.get_context("fork")
         self.workers = workers
-        self.rows = _memory_file() if memory_file and env_flag(PACK_POOL_MEMORY_FILE) else None
+        held = fast_path_on(PACK_POOL_HELD_ROWS) or env_flag(PACK_POOL_MEMORY_FILE)
+        self.rows = _memory_file() if memory_file and held else None
         self._connection, server_end = context.Pipe()
         self._server = context.Process(
             target=_serve,
@@ -411,15 +447,16 @@ _late_workers = 0  # inside a block whose pool forks at the pack (HALO_PACK_POOL
 def bake_pack_pool(workers: int) -> Iterator[None]:
     """The pack pool for the bake inside the block, where ``workers`` > 1 and ``HALO_PACK_POOL`` is on; closed at the
     block's end. With ``HALO_PACK_POOL_LATE_FORK`` on, where the main thread is the only one, the block forks the pack
-    server at once, from the bake's small start, and the server forks its workers at the first pack; beside another
-    thread the bake's first pool pack forks the whole pool, as datasets' map forks its workers. Either way without a
-    memory file. With it off, the block starts the whole pool at once where the process holds no thread but the main
-    one (a fork beside another thread may copy a lock)."""
+    server at once, from the bake's small start, with the memory file; the server forks its workers as it starts,
+    beside the bake's load and encode (at the first pack with ``HALO_PACK_POOL_EARLY_WORKERS`` off); beside another
+    thread the bake's first pool pack forks the whole pool, as datasets' map forks its workers, without a memory file.
+    With it off, the block starts the whole pool at once where the process holds no thread but the main one (a fork
+    beside another thread may copy a lock)."""
     global _pool, _late_workers
     if workers > 1 and fast_path_on(PACK_POOL) and fast_path_on(PACK_POOL_LATE_FORK) and _pool is None:
         if threading.active_count() == 1:
             with contextlib.suppress(OSError):
-                _pool = _BakePackPool(workers, memory_file=False, workers_at_first_request=True)
+                _pool = _BakePackPool(workers, workers_at_first_request=not fast_path_on(PACK_POOL_EARLY_WORKERS))
         if _pool is None:
             _late_workers = workers
         try:
@@ -446,11 +483,16 @@ def bake_pack_pool(workers: int) -> Iterator[None]:
         _close_pool()
 
 
-def find_pack_pool_allocator() -> Callable[[int, type], np.ndarray] | None:
-    """Where the bake's pack pool is up with its memory file, the ``np.empty`` whose arrays its workers read in place;
-    None otherwise."""
+def pack_pool_holds_rows() -> bool:
+    """Whether the bake's pack pool is up with its memory file, so the tokenized rows it packs may stay in memory."""
     pool = _pool
-    return None if pool is None or pool.rows is None else pool.rows.empty
+    return pool is not None and pool.rows is not None
+
+
+def find_pack_pool_allocator() -> Callable[[int, type], np.ndarray] | None:
+    """Where the bake's pack pool is up with its memory file and ``HALO_PACK_POOL_MEMORY_FILE`` is set true, the
+    ``np.empty`` whose arrays its workers read in place, so the encoder writes its rows into the file; None otherwise."""
+    return _pool.rows.empty if pack_pool_holds_rows() and env_flag(PACK_POOL_MEMORY_FILE) else None
 
 
 def _close_pool() -> None:
