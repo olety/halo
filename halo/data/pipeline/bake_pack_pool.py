@@ -1,7 +1,7 @@
 """TRL's pack for prepare_dataset.py's bake on the workers of a pack server (``HALO_PACK_POOL``) forked at the top of
 the bake beside the main thread alone, its workers forked by the server as it starts (``HALO_PACK_POOL_EARLY_WORKERS``)
 or at the first pack; beside another thread, the whole pool forks at the bake's first pack (``HALO_PACK_POOL_LATE_FORK``).
-The tokenized rows stay in the bake's memory, unwritten, and reach the workers through a memory file the server and its
+The tokenized rows stay in the bake's memory, unwritten, and reach the workers through memory files the server and its
 workers inherit (``HALO_PACK_POOL_HELD_ROWS``). Each worker packs contiguous groups of 1,000-row batches with
 coordinated_pack's own batch function and writes each group to one Arrow stream file with pyarrow's writer; the split
 maps the files in order. Without the pool, or on any error in it, the split packs with coordinated_pack."""
@@ -48,7 +48,6 @@ from halo.env import (
     env_flag,
     fast_path_on,
 )
-from halo.hardware import available_cpu_count
 from halo.runtime.ranks import get_global_rank
 
 logger = logging.getLogger(__name__)
@@ -61,10 +60,8 @@ _LARGEST_REQUEST_BYTES = 64 << 20
 # The replays that leave a cache file's rows as they are, but for the columns kept: a worker reads the file and keeps
 # the same columns.
 _COLUMN_REPLAYS = frozenset({"replace_schema_metadata", "drop", "remove_column", "select"})
-# Arrow's buffer alignment, kept by a buffer copied into the memory file.
+# Arrow's buffer alignment, kept by a buffer copied into a memory file.
 _BUFFER_ALIGNMENT = 64
-# The bytes of one write into the memory file: the copy of the rows runs as that many writes on threads.
-_WRITE_BYTES = 8 << 20
 
 
 def _cache_file_rows(documents: Dataset) -> list[tuple[str, int]] | None:
@@ -116,95 +113,117 @@ def _array_buffers(array: pa.Array) -> list[tuple[pa.Buffer | None, int]] | None
     return None
 
 
-def _array_layout(array: pa.Array, places: Iterator[tuple[int, int]]) -> tuple:
-    """``array``'s type, length and offset, its buffer's place in the memory file, and its values' layout for a list,
-    the places taken in :func:`_array_buffers`' order."""
+def _array_layout(array: pa.Array, places: Iterator[tuple[int, int, int]]) -> tuple:
+    """``array``'s type, length and offset, its buffer's place (memory file, offset, bytes), and its values' layout for
+    a list, the places taken in :func:`_array_buffers`' order."""
     place = next(places)
     values = _array_layout(array.values, places) if _is_list(array.type) else None
     return array.type, len(array), array.offset, place, values
 
 
-def _array_from_layout(view: pa.Buffer, layout: tuple) -> pa.Array:
-    data_type, length, offset, (start, size), values = layout
-    children = None if values is None else [_array_from_layout(view, values)]
-    return pa.Array.from_buffers(data_type, length, [None, view.slice(start, size)], 0, offset, children)
+def _array_from_layout(views: list[pa.Buffer], layout: tuple) -> pa.Array:
+    data_type, length, offset, (file, start, size), values = layout
+    children = None if values is None else [_array_from_layout(views, values)]
+    return pa.Array.from_buffers(data_type, length, [None, views[file].slice(start, size)], 0, offset, children)
 
 
-def _table_from_layout(fd: int, size: int, schema: pa.Schema, layout: list[list[tuple]]) -> pa.Table:
-    """In a worker: the table :meth:`_RowsMemoryFile.layout` laid out, its buffers mapped from the memory file, not
-    copied."""
-    view = pa.py_buffer(mmap.mmap(fd, size, access=mmap.ACCESS_READ) if size else b"")
+def _table_from_layout(files: list[tuple[int, int]], schema: pa.Schema, layout: list[list[tuple]]) -> pa.Table:
+    """In a worker: the table :meth:`_RowsMemoryFile.layout` laid out, its buffers mapped from the memory ``files``
+    (descriptor and bytes each), not copied."""
+    views = [pa.py_buffer(mmap.mmap(fd, size, access=mmap.ACCESS_READ) if size else b"") for fd, size in files]
     columns = [
-        pa.chunked_array([_array_from_layout(view, chunk) for chunk in chunks], field.type)
+        pa.chunked_array([_array_from_layout(views, chunk) for chunk in chunks], field.type)
         for field, chunks in zip(schema, layout, strict=True)
     ]
     return pa.Table.from_arrays(columns, schema=schema)
 
 
 class _RowsMemoryFile:
-    """A memory file made before the pack server forks, so the server and its workers hold its descriptor: an array
-    allocated in it is read by the workers in place, never written to a file or copied."""
+    """Memory files made before the pack server forks, so the server and its workers hold their descriptors. An array
+    allocated in the first is read by the workers in place, never written to a file or copied; a buffer held elsewhere
+    is written, for one pack request, into one of the ``writers`` others, each written by a thread of its own (writes
+    into one file take turns), then released."""
 
-    def __init__(self):
-        self.fd = os.memfd_create("halo-bake-rows")
-        self.size = 0
+    def __init__(self, writers: int):
+        self.fds = [os.memfd_create("halo-bake-rows") for _ in range(1 + max(writers, 1))]
+        self.sizes = [0] * len(self.fds)
         # Per allocation: its address, its offset in the file, its bytes and its mapping (dead once no array uses it).
         self._mappings: list[tuple[int, int, int, weakref.ref]] = []
 
+    @property
+    def files(self) -> list[tuple[int, int]]:
+        """Each file's descriptor and bytes, as :func:`_table_from_layout` maps them."""
+        return list(zip(self.fds, self.sizes, strict=True))
+
     def empty(self, count: int, dtype: type) -> np.ndarray:
-        """``np.empty(count, dtype)``, on pages of the file of its own."""
+        """``np.empty(count, dtype)``, on pages of the first file of its own."""
         size = -(-max(count * np.dtype(dtype).itemsize, 1) // mmap.ALLOCATIONGRANULARITY) * mmap.ALLOCATIONGRANULARITY
-        offset = self.size
-        os.ftruncate(self.fd, offset + size)
-        self.size = offset + size
-        mapping = mmap.mmap(self.fd, size, offset=offset)
+        offset = self.sizes[0]
+        os.ftruncate(self.fds[0], offset + size)
+        self.sizes[0] = offset + size
+        mapping = mmap.mmap(self.fds[0], size, offset=offset)
         array = np.frombuffer(mapping, dtype, count)
         self._mappings.append((array.ctypes.data, offset, size, weakref.ref(mapping)))
         return array
 
     def layout(self, table: pa.Table) -> list[list[tuple]] | None:
-        """Each column's chunks as :func:`_table_from_layout` reads them back from the file, a buffer held elsewhere
-        copied in; None where a column holds a null or anything but fixed-width numbers or lists of them."""
+        """Each column's chunks as :func:`_table_from_layout` reads them back from the files, a buffer held elsewhere
+        written in (:meth:`release` frees it); None where a column holds a null or anything but fixed-width numbers or
+        lists of them."""
         buffers = []
         for column in table.columns:
             for chunk in column.chunks:
                 if (chunk_buffers := _array_buffers(chunk)) is None:
                     return None
                 buffers += chunk_buffers
-        places = [self._offset_of(buffer, size) for buffer, size in buffers]
+        places = [
+            None if (offset := self._offset_of(buffer, size)) is None else (0, offset) for buffer, size in buffers
+        ]
         outside = [index for index, place in enumerate(places) if place is None]
         for index, place in zip(outside, self._write_in([buffers[index] for index in outside]), strict=True):
             places[index] = place
-        placed = iter([(place, size) for place, (_, size) in zip(places, buffers, strict=True)])
+        placed = iter([(*place, size) for place, (_, size) in zip(places, buffers, strict=True)])
         return [[_array_layout(chunk, placed) for chunk in column.chunks] for column in table.columns]
 
-    def _write_in(self, buffers: list[tuple[pa.Buffer, int]]) -> list[int]:
-        """Where each buffer's bytes now lie in the file: appended, aligned, by writes of :data:`_WRITE_BYTES` on
-        threads. Written, not mapped: a sandboxed kernel that handles the faults on shared pages itself fills a mapped
-        page of the file dearly, a written one at the cost of the copy."""
-        places, end = [], self.size
-        for _, size in buffers:
-            places.append(end)
-            end += -(-size // _BUFFER_ALIGNMENT) * _BUFFER_ALIGNMENT
-        if not buffers:
-            return places
-        self.size = -(-end // mmap.ALLOCATIONGRANULARITY) * mmap.ALLOCATIONGRANULARITY
-        os.ftruncate(self.fd, self.size)
-        writes = [
-            (memoryview(buffer).cast("B")[start : min(start + _WRITE_BYTES, size)], place + start)
-            for (buffer, size), place in zip(buffers, places, strict=True)
-            for start in range(0, size, _WRITE_BYTES)
-        ]
-        if writes:
-            with concurrent.futures.ThreadPoolExecutor(min(len(writes), available_cpu_count())) as threads:
-                list(threads.map(lambda write: _write_all(self.fd, *write), writes))
+    def _write_in(self, buffers: list[tuple[pa.Buffer, int]]) -> list[tuple[int, int]]:
+        """Where each buffer's bytes now lie: appended, aligned, to the writing file that holds the fewest bytes (the
+        largest buffers first), each file's then written by a thread of its own. Written, not mapped: a sandboxed
+        kernel that handles the faults on shared pages itself fills a mapped page of a file dearly, a written one at
+        the cost of the copy."""
+        places: list[tuple[int, int]] = [(0, 0)] * len(buffers)
+        for index in sorted(range(len(buffers)), key=lambda index: -buffers[index][1]):
+            file = min(range(1, len(self.fds)), key=self.sizes.__getitem__)
+            places[index] = (file, self.sizes[file])
+            self.sizes[file] += -(-buffers[index][1] // _BUFFER_ALIGNMENT) * _BUFFER_ALIGNMENT
+
+        def write_file(file: int) -> None:
+            os.ftruncate(self.fds[file], self.sizes[file])
+            for (buffer, size), (into, offset) in zip(buffers, places, strict=True):
+                if into == file and size:
+                    _write_all(self.fds[file], memoryview(buffer).cast("B")[:size], offset)
+
+        self._on_threads(write_file, sorted({file for file, _ in places}))
         return places
 
+    def release(self) -> None:
+        """Frees what :meth:`layout` wrote in, each file on a thread of its own."""
+        written = [file for file in range(1, len(self.fds)) if self.sizes[file]]
+        self._on_threads(lambda file: os.ftruncate(self.fds[file], 0), written)
+        for file in written:
+            self.sizes[file] = 0
+
+    @staticmethod
+    def _on_threads(work: Callable[[int], None], files: list[int]) -> None:
+        if files:
+            with concurrent.futures.ThreadPoolExecutor(len(files)) as threads:
+                list(threads.map(work, files))
+
     def close(self) -> None:
-        os.close(self.fd)
+        for fd in self.fds:
+            os.close(fd)
 
     def _offset_of(self, buffer: pa.Buffer | None, size: int) -> int | None:
-        """Where ``size`` bytes from ``buffer``'s start lie in the file; None where they lie elsewhere."""
+        """Where ``size`` bytes from ``buffer``'s start lie in the first file; None where they lie elsewhere."""
         if not size:
             return 0
         address = buffer.address
@@ -220,13 +239,13 @@ def _write_all(fd: int, data: memoryview, offset: int) -> None:
         data, offset = data[written:], offset + written
 
 
-def _memory_file() -> "_RowsMemoryFile | None":
-    """The memory file for the bake's rows; None where the platform has none or refuses one, and the rows go to cache
+def _memory_file(writers: int) -> "_RowsMemoryFile | None":
+    """The memory files for the bake's rows; None where the platform has none or refuses one, and the rows go to cache
     files on the same pool."""
     if not hasattr(os, "memfd_create"):
         return None
     try:
-        return _RowsMemoryFile()
+        return _RowsMemoryFile(writers)
     except OSError as error:
         logger.info(f"The bake's rows go to cache files: no memory file ({error}).")
         return None
@@ -241,7 +260,7 @@ class _BakePackPool:
         context = multiprocessing.get_context("fork")
         self.workers = workers
         held = fast_path_on(PACK_POOL_HELD_ROWS) or env_flag(PACK_POOL_MEMORY_FILE)
-        self.rows = _memory_file() if memory_file and held else None
+        self.rows = _memory_file(workers) if memory_file and held else None
         self._connection, server_end = context.Pipe()
         self._server = context.Process(
             target=_serve,
@@ -262,7 +281,7 @@ class _BakePackPool:
         if files is not None:
             payload = pickle.dumps(("files", files, documents.column_names, len(documents)))
         elif layout is not None:
-            payload = pickle.dumps(("memory file", self.rows.fd, self.rows.size, table.schema, layout, len(documents)))
+            payload = pickle.dumps(("memory file", self.rows.files, table.schema, layout, len(documents)))
         else:
             payload = pickle.dumps(("dataset", documents), protocol=pickle.HIGHEST_PROTOCOL)
             if len(payload) > _LARGEST_REQUEST_BYTES:
@@ -297,6 +316,9 @@ class _BakePackPool:
                     with contextlib.suppress(OSError):
                         os.unlink(leftover)
             raise
+        finally:
+            if layout is not None:
+                self.rows.release()
 
     def close(self) -> None:
         with contextlib.suppress(OSError, ValueError):
@@ -421,7 +443,7 @@ def _pack_group(task: tuple) -> tuple[str, int, list[tuple[float, float, int, in
             if request[0] == "files":
                 rows = _rows_between(request[1], request[2], starts[0], stop)
             else:
-                rows = _table_from_layout(*request[1:5]).slice(starts[0], stop - starts[0])
+                rows = _table_from_layout(*request[1:4]).slice(starts[0], stop - starts[0])
             batch_starts = pa.table({"batch_start": [start - starts[0] for start in starts]})
     marks.append(_step_mark())
     table = _pack_batches(batch_starts, rows, seq_length, strategy)

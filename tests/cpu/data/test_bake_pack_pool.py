@@ -260,7 +260,9 @@ def test_the_late_switch_moves_the_workers_or_the_whole_pool_from_the_top_of_the
 
 
 @pytest.mark.parametrize(("switch", "at_first_request"), [(None, False), ("1", False), ("0", True)])
-def test_the_early_workers_switch_decides_when_the_late_server_forks_its_workers(monkeypatch, switch, at_first_request):
+def test_the_early_workers_switch_decides_when_the_late_server_forks_its_workers(
+    monkeypatch, switch, at_first_request
+):
     started = []
     monkeypatch.setenv("HALO_PACK_POOL", "1")
     monkeypatch.delenv("HALO_PACK_POOL_LATE_FORK", raising=False)
@@ -373,25 +375,38 @@ def _list_column(rows_file, rows: list[list[int]], ranges: int) -> pa.ChunkedArr
     return pa.chunked_array(chunks, pa.list_(pa.int32()))
 
 
-def test_a_table_in_the_memory_file_reads_back_from_it_uncopied_and_one_held_elsewhere_is_copied_in(monkeypatch):
-    """A buffer held elsewhere is written in, in writes of at most _WRITE_BYTES (64 here, so in several), aligned;
-    the file stays whole allocation units long, so an array made in it later lies in it."""
-    monkeypatch.setattr(bake_pack_pool, "_WRITE_BYTES", 64)
-    rows_file = bake_pack_pool._RowsMemoryFile()
+def _places(layout: list[list[tuple]]) -> list[tuple[int, int, int]]:
+    """Every buffer's place in a layout: its file, offset and bytes."""
+    places = []
+    for chunks in layout:
+        for chunk in chunks:
+            while chunk is not None:
+                places.append(chunk[3])
+                chunk = chunk[4]
+    return places
+
+
+def test_a_table_in_the_memory_file_reads_back_from_it_uncopied_and_one_held_elsewhere_is_written_in():
+    """A buffer held elsewhere is written into the writing file that holds the fewest bytes, aligned, and freed by
+    release(); an array made in the first file later still lies in it."""
+    rows_file = bake_pack_pool._RowsMemoryFile(3)
     try:
         column = _list_column(rows_file, [[1, 2, 3], [], [4], [5, 6], [7, 8, 9, 10]], 2)
         held = pa.table({"input_ids": pa.chunked_array([*column.chunks, column.chunks[1].slice(1, 2)])})
-        size = rows_file.size
+        sizes = list(rows_file.sizes)
         layout = rows_file.layout(held)
-        assert rows_file.size == size, "a buffer the file holds was copied"
-        assert bake_pack_pool._table_from_layout(rows_file.fd, rows_file.size, held.schema, layout).equals(held)
+        assert rows_file.sizes == sizes, "a buffer the file holds was copied"
+        assert bake_pack_pool._table_from_layout(rows_file.files, held.schema, layout).equals(held)
         elsewhere = pa.table(
             {"input_ids": pa.array([[5, 6], [], [7]], pa.list_(pa.int32())), "length": pa.array([2, 0, 1], pa.int64())}
         ).slice(1)
         layout = rows_file.layout(elsewhere)
-        assert rows_file.size > size
-        read = bake_pack_pool._table_from_layout(rows_file.fd, rows_file.size, elsewhere.schema, layout)
+        assert rows_file.sizes[0] == sizes[0] and sum(rows_file.sizes[1:]) > 0
+        read = bake_pack_pool._table_from_layout(rows_file.files, elsewhere.schema, layout)
         assert read.equals(elsewhere)
+        rows_file.release()
+        assert rows_file.sizes[1:] == [0, 0, 0]
+        assert all(os.fstat(fd).st_size == 0 for fd in rows_file.fds[1:])
         rng = np.random.default_rng(5)
         lengths = rng.integers(0, 90, 400)
         large = pa.table(
@@ -403,10 +418,14 @@ def test_a_table_in_the_memory_file_reads_back_from_it_uncopied_and_one_held_els
             }
         )
         layout = rows_file.layout(large)
-        assert rows_file.size % mmap.ALLOCATIONGRANULARITY == 0
-        assert bake_pack_pool._table_from_layout(rows_file.fd, rows_file.size, large.schema, layout).equals(large)
+        written = [size for size in rows_file.sizes[1:] if size]
+        assert len(written) == 2, "the ids and the offsets went to one writing file"
+        assert all(offset % 64 == 0 for _, offset, _ in _places(layout))
+        assert bake_pack_pool._table_from_layout(rows_file.files, large.schema, layout).equals(large)
+        rows_file.release()
         later = rows_file.empty(3, np.int32)
         later[:] = [7, 8, 9]
+        assert rows_file.sizes[0] % mmap.ALLOCATIONGRANULARITY == 0
         assert rows_file._offset_of(pa.py_buffer(later), later.nbytes) is not None
         assert rows_file.layout(pa.table({"input_ids": pa.array([[1], None], pa.list_(pa.int32()))})) is None
         assert rows_file.layout(pa.table({"text": ["a"]})) is None
