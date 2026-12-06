@@ -1,10 +1,12 @@
 """``pack_split`` on the bake's pack pool: the rows, features and format coordinated_pack gives, in its order, for
-every packer and for sizes under, at and over one batch and over the group count. In a fresh interpreter the pool forks
-once at the bake's first pack, beside any thread (the default), or, with the late switch off, once at the top of the
-block beside the main thread alone, where a live helper thread means no fork and no pool; the switch decides whether a
-pool starts; a failure in the pool, or a dead server, packs with coordinated_pack and leaves no group file. Rows the
-bake encodes into the pool's memory file reach the workers unwritten and uncopied and pack as coordinated_pack packs
-them; the pool holds that file only where its switch is set true and the platform gives one."""
+every packer and for sizes under, at and over one batch and over the group count, with the workers forked at the
+start or at the first request. In a fresh interpreter (the default) the block forks the server once at its top beside
+the main thread alone, and beside a helper thread the bake's first pack forks it; with the late switch off the block
+forks the whole pool once at its top beside the main thread alone, where a live helper thread means no fork and no
+pool; the switch decides whether a pool starts; a failure in the pool, or a dead server, packs with coordinated_pack
+and leaves no group file. Rows the bake encodes into the pool's memory file reach the workers unwritten and uncopied
+and pack as coordinated_pack packs them; the pool holds that file only where its switch is set true and the platform
+gives one."""
 
 import json
 import logging
@@ -46,12 +48,12 @@ def _documents(path, count: int, seed: int = 0, shards: int = 1) -> Dataset:
     return Dataset.load_from_disk(str(path))
 
 
-@pytest.fixture
-def pool(monkeypatch):
+@pytest.fixture(params=[False, True], ids=["workers at the start", "workers at the first request"])
+def pool(monkeypatch, request):
     """A pool started directly, with its memory file: pytest's own threads would keep the scope from starting one in
     this process."""
     monkeypatch.setenv("HALO_PACK_POOL_MEMORY_FILE", "1")
-    started = _BakePackPool(2)
+    started = _BakePackPool(2, workers_at_first_request=request.param)
     bake_pack_pool._pool = started
     yield started
     bake_pack_pool._close_pool()
@@ -181,9 +183,10 @@ def test_in_a_fresh_process_the_pool_forks_only_beside_the_main_thread(tmp_path,
 
 
 @pytest.mark.parametrize("helper", [False, True], ids=["main thread alone", "a helper thread alive"])
-def test_in_a_fresh_process_the_pool_forks_once_at_the_pack_beside_any_thread(tmp_path, helper):
-    """With HALO_PACK_POOL_LATE_FORK on (unset: the default) the block forks nothing at its top; the pack forks the
-    server once, a helper thread alive or not, and packs the rows coordinated_pack packs."""
+def test_in_a_fresh_process_the_server_forks_at_the_top_beside_the_main_thread_alone(tmp_path, helper):
+    """With HALO_PACK_POOL_LATE_FORK on (unset: the default) and MainThread alone, the block forks the server once at
+    its top and the server forks its workers at the first pack, outside this process; with a helper thread alive the
+    block forks nothing at its top and the pack forks the server once. The rows are coordinated_pack's either way."""
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")}
     env.pop("HALO_PACK_POOL", None)
     env.pop("HALO_PACK_POOL_LATE_FORK", None)
@@ -196,27 +199,39 @@ def test_in_a_fresh_process_the_pool_forks_once_at_the_pack_beside_any_thread(tm
     )
     assert done.returncode == 0, done.stdout + done.stderr
     report = json.loads(done.stdout.strip().splitlines()[-1])
-    assert report["scope_forks"] == [], f"the pool forked at the top of the block: {report}"
-    assert len(report["block_forks"]) == 1 and set(report["alive"]) <= set(report["block_forks"][0]), report
-    assert (len(report["alive"]) > 1) == helper, report
+    if helper:
+        assert report["scope_forks"] == [], f"the pool forked at the top of the block beside a thread: {report}"
+        assert len(report["block_forks"]) == 1 and set(report["alive"]) <= set(report["block_forks"][0]), report
+    else:
+        assert report["alive"] == ["MainThread"], report
+        assert report["scope_forks"] == report["block_forks"] == [["MainThread"]], (
+            f"the server forked other than once, at the top, beside MainThread: {report}"
+        )
     assert report["pooled"] and report["equal"], report
 
 
+@pytest.mark.parametrize("threads", [1, 2], ids=["main thread alone", "a helper thread alive"])
 @pytest.mark.parametrize(
     ("switch", "late"), [(None, True), ("0", False), ("false", False), ("1", True), ("yes!", True)]
 )
-def test_the_late_switch_moves_the_pools_start_from_the_top_of_the_block_to_the_pack(monkeypatch, switch, late):
+def test_the_late_switch_moves_the_workers_or_the_whole_pool_from_the_top_of_the_block_to_the_pack(
+    monkeypatch, switch, late, threads
+):
+    """Late, beside the main thread alone the block starts the server with its workers at the first request, beside
+    a helper thread the pack starts the whole pool; neither holds a memory file. Not late, the block starts the whole
+    pool with its memory file beside the main thread alone and none beside a helper thread."""
     started = []
     monkeypatch.setenv("HALO_PACK_POOL", "1")
     if switch is None:
         monkeypatch.delenv("HALO_PACK_POOL_LATE_FORK", raising=False)
     else:
         monkeypatch.setenv("HALO_PACK_POOL_LATE_FORK", switch)
-    monkeypatch.setattr(bake_pack_pool.threading, "enumerate", lambda: [threading.main_thread()])
+    monkeypatch.setattr(bake_pack_pool.threading, "enumerate", lambda: [threading.main_thread()] * threads)
+    monkeypatch.setattr(bake_pack_pool.threading, "active_count", lambda: threads)
 
     class StubPool:
-        def __init__(self, workers, memory_file=True):
-            started.append((workers, memory_file))
+        def __init__(self, workers, memory_file=True, workers_at_first_request=False):
+            started.append((workers, memory_file, workers_at_first_request))
 
         def pack(self, *args):
             raise RuntimeError("a stub pool packs nothing")
@@ -228,11 +243,16 @@ def test_the_late_switch_moves_the_pools_start_from_the_top_of_the_block_to_the_
     monkeypatch.setattr(bake_pack_pool, "coordinated_pack", lambda *args: "packed in the map")
     with pack_pool_scope(4):
         at_the_top = list(started)
-        assert bake_pack_pool._late_workers == (4 if late else 0)
+        assert bake_pack_pool._late_workers == (4 if late and threads > 1 else 0)
         packed = pack_split(Dataset.from_dict({"input_ids": [[1, 2, 3]]}), 64, "bfd", "train", 4)
     assert packed == "packed in the map"
-    assert at_the_top == ([] if late else [(4, True)])
-    assert started == ([(4, False)] if late else [(4, True)]), "the late pool forks at the pack, without a memory file"
+    expected = {
+        (True, 1): ([(4, False, True)], [(4, False, True)]),
+        (True, 2): ([], [(4, False, False)]),
+        (False, 1): ([(4, True, False)], [(4, True, False)]),
+        (False, 2): ([], []),
+    }[(late, threads)]
+    assert (at_the_top, started) == expected
     assert bake_pack_pool._pool is None and bake_pack_pool._late_workers == 0
 
 

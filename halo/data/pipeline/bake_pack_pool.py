@@ -410,13 +410,13 @@ _late_workers = 0  # inside a block whose pool forks at the pack (HALO_PACK_POOL
 @contextlib.contextmanager
 def bake_pack_pool(workers: int) -> Iterator[None]:
     """The pack pool for the bake inside the block, where ``workers`` > 1 and ``HALO_PACK_POOL`` is on; closed at the
-    block's end. With ``HALO_PACK_POOL_LATE_FORK`` on, the block starts none: the bake's first pool pack forks it,
-    beside the bake's threads as datasets' map forks its workers, without a memory file. With it off, the block starts
-    it at once where the process holds no thread but the main one (a fork beside another thread may copy a lock)."""
+    block's end. With ``HALO_PACK_POOL_LATE_FORK`` on, where the main thread is the only one, the block forks the pack
+    server at once, from the bake's small start, and the server forks its workers at the first pack; beside another
+    thread the bake's first pool pack forks the whole pool, as datasets' map forks its workers. Either way without a
+    memory file. With it off, the block starts the whole pool at once where the process holds no thread but the main
+    one (a fork beside another thread may copy a lock)."""
     global _pool, _late_workers
     if workers > 1 and fast_path_on(PACK_POOL) and fast_path_on(PACK_POOL_LATE_FORK) and _pool is None:
-        # Where the main thread is the only one, the server forks now, from the bake's small start, and forks its
-        # workers at the first pack; otherwise the first pack forks the whole pool, as before.
         if threading.active_count() == 1:
             with contextlib.suppress(OSError):
                 _pool = _BakePackPool(workers, memory_file=False, workers_at_first_request=True)
