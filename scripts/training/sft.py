@@ -477,6 +477,9 @@ def main():
     # Before the adapters wrap the model: the block packs the frozen attention input weights now, and each layer reads
     # its adapters at its first call and reports to one log line per model.
     fused_lora_block = False
+    tokens_per_forward = (
+        sft_config.max_length * sft_config.per_device_train_batch_size if sft_config.max_length else None
+    )
     if args.fused_lora_block != "off" and model_config.use_peft:
         if not torch.cuda.is_available() or sft_config.use_cpu:
             refusal = "it runs on CUDA only"
@@ -485,9 +488,6 @@ def main():
         elif sft_config.deepspeed or sft_config.fsdp:
             refusal = "it runs without DeepSpeed or the trainer's FSDP"
         else:
-            tokens_per_forward = (
-                sft_config.max_length * sft_config.per_device_train_batch_size if sft_config.max_length else None
-            )
             refusal = install_fused_lora_blocks(
                 model, use_liger_kernel=sft_config.use_liger_kernel, tokens_per_forward=tokens_per_forward
             )
@@ -605,11 +605,11 @@ def main():
     )
     # After the wrap, where the fused block does not run: PEFT's LoRA linears exist only now.
     if model_config.use_peft and not fused_lora_block:
-        installed, refused = install_streamed_lora_linears(trainer.model)
+        installed, refused = install_streamed_lora_linears(trainer.model, tokens_per_forward=tokens_per_forward)
         if is_global_main_process() and (installed or refused):
             logger.info(
-                f"SFT streams the LoRA up projection on {installed} of {installed + len(refused)} LoRA linears"
-                f"{': ' if refused else '.'}{'; '.join(refused[:3])}"
+                f"SFT streams the LoRA up projection on {installed} LoRA linears"
+                f"{'; PEFT forward: ' if refused else '.'}{'; '.join(refused[:3])}"
             )
     run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
 

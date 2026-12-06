@@ -1,6 +1,6 @@
-"""``halo.models.streamed_lora_linear``: which LoRA linears take the streamed forward, PEFT's own forward for every other
-call, and the streamed term's output and gradients against PEFT's. The stream's bits against cuBLAS are checked on the
-GPU (tests/gpu/kernels/test_lora_up_accumulate.py)."""
+"""``halo.models.streamed_lora_linear``: which LoRA linears take the streamed forward, PEFT's own forward for every
+other call, and the streamed term's output and gradients against PEFT's. The stream's bits against cuBLAS are checked
+on the GPU (tests/gpu/kernels/test_lora_up_accumulate.py)."""
 
 import pytest
 import torch
@@ -29,6 +29,11 @@ def _step(model: nn.Module, x: torch.Tensor) -> dict[str, torch.Tensor]:
     out.square().sum().backward()
     grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
     return {"out": out.detach(), "x": x.grad, **grads}
+
+
+@pytest.fixture(autouse=True)
+def _no_token_floor(monkeypatch):
+    monkeypatch.setenv(streamed_lora_linear.MIN_TOKENS_SWITCH, "0")
 
 
 def test_every_plain_lora_linear_takes_the_streamed_forward_once():
@@ -81,3 +86,20 @@ def test_peft_forward_runs_with_adapters_off_merged_or_the_stream_refusing(monke
     model.merge_adapter()
     model(x)
     assert terms == []
+
+
+def test_a_run_or_a_call_under_the_token_floor_keeps_peft_forward(monkeypatch):
+    """Under the floor a run installs nothing; on an installed linear a call with fewer tokens (a micro-batch) runs
+    PEFT's forward, and one at the floor runs the term."""
+    monkeypatch.setenv(streamed_lora_linear.MIN_TOKENS_SWITCH, "8")
+    model = _adapted()
+    installed, refused = install_streamed_lora_linears(model, tokens_per_forward=7)
+    assert installed == 0 and len(refused) == 1 and streamed_lora_linear.MIN_TOKENS_SWITCH in refused[0]
+    assert not any("forward" in vars(m) for m in model.modules())
+    assert install_streamed_lora_linears(model, tokens_per_forward=8) == (2, [])
+    terms = []
+    monkeypatch.setattr(streamed_lora_linear, "lora_up_accumulate_refusal", lambda *args: terms.append(1))
+    model(torch.randn(7, 32, dtype=torch.float64))
+    assert terms == []
+    model(torch.randn(2, 4, 32, dtype=torch.float64))
+    assert terms == [1, 1]
