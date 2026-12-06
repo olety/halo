@@ -3,8 +3,9 @@ every packer and for sizes under, at and over one batch and over the group count
 start or at the first request. In a fresh interpreter (the default) the block forks the server once at its top beside
 the main thread alone, and beside a helper thread the bake's first pack forks it; with the late switch off the block
 forks the whole pool once at its top beside the main thread alone, where a live helper thread means no fork and no
-pool; the switch decides whether a pool starts, and another whether the server forks its workers as it starts or at
-the first request; a failure in the pool, or a dead server, packs with coordinated_pack and leaves no group file. The
+pool; the switch decides whether a pool starts, another whether the server forks its workers as it starts or at the first
+request, and another whether the bake's last pack stops the server at once; a failure in the pool, or a dead server,
+packs with coordinated_pack and leaves no group file. The
 bake's tokenized rows, held in memory and written into the pool's memory file at the pack, or encoded straight into it,
 reach the workers without a cache file and pack as coordinated_pack packs them; the pool holds that file unless its
 switch reads false and the platform gives one."""
@@ -94,6 +95,24 @@ def test_a_pool_pack_logs_its_groups_start_read_pack_and_write(pool, tmp_path, m
         r"read \d+ ms / \d+ / \d+, pack \d+ ms / \d+ / \d+, write \d+ ms / \d+ / \d+\.",
         lines[0],
     ), lines[0]
+
+
+@pytest.mark.parametrize("switch", [None, "0"], ids=["unset", "off"])
+def test_the_last_pack_stops_the_server_at_once_unless_its_switch_is_off(pool, tmp_path, monkeypatch, switch):
+    """After the bake's last pack the server stops by itself, before the pool's close; with the switch off it serves
+    until the close. The rows are the pool's either way."""
+    if switch is None:
+        monkeypatch.delenv("HALO_PACK_POOL_STOP_EARLY", raising=False)
+    else:
+        monkeypatch.setenv("HALO_PACK_POOL_STOP_EARLY", switch)
+    documents = _documents(tmp_path / "documents", 2_503, seed=11)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache-pool"))
+    pooled = pack_split(documents, _SEQ_LENGTH, "bfd", "train", 2, last_pack=True)
+    assert all("-pool-" in entry["filename"] for entry in pooled.cache_files), "the pool did not pack"
+    pool._server.join(timeout=60 if switch is None else 1)
+    assert pool._server.is_alive() == (switch == "0")
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache-map"))
+    assert _packed(pooled) == _packed(coordinated_pack(documents, _SEQ_LENGTH, "bfd", "train", 2))
 
 
 @pytest.mark.parametrize("held", ["three files", "an indices mapping"])

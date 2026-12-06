@@ -45,6 +45,7 @@ from halo.env import (
     PACK_POOL_HELD_ROWS,
     PACK_POOL_LATE_FORK,
     PACK_POOL_MEMORY_FILE,
+    PACK_POOL_STOP_EARLY,
     env_flag,
     fast_path_on,
 )
@@ -261,6 +262,7 @@ class _BakePackPool:
         self.workers = workers
         held = fast_path_on(PACK_POOL_HELD_ROWS) or env_flag(PACK_POOL_MEMORY_FILE)
         self.rows = _memory_file(workers) if memory_file and held else None
+        self._stopped = False
         self._connection, server_end = context.Pipe()
         self._server = context.Process(
             target=_serve,
@@ -320,9 +322,16 @@ class _BakePackPool:
             if layout is not None:
                 self.rows.release()
 
+    def stop(self) -> None:
+        """Tells the server to stop, once, without waiting: it shuts its workers down beside the bake's next work, and
+        :meth:`close` waits for it."""
+        if not self._stopped:
+            self._stopped = True
+            with contextlib.suppress(OSError, ValueError):
+                self._connection.send(("stop",))
+
     def close(self) -> None:
-        with contextlib.suppress(OSError, ValueError):
-            self._connection.send(("stop",))
+        self.stop()
         self._connection.close()
         self._server.join(timeout=10)
         if self._server.is_alive():
@@ -524,9 +533,13 @@ def _close_pool() -> None:
         pool.close()
 
 
-def pack_split(dataset: Dataset, seq_length: int, strategy: str, split: str, num_proc: int) -> Dataset:
+def pack_split(
+    dataset: Dataset, seq_length: int, strategy: str, split: str, num_proc: int, last_pack: bool = False
+) -> Dataset:
     """``coordinated_pack(dataset, ...)``'s rows, in its order, packed on the bake's pool where one is up; anything
-    the pool cannot do, or an error in it, packs with coordinated_pack."""
+    the pool cannot do, or an error in it, packs with coordinated_pack. After the bake's ``last_pack`` the pool's server
+    is told to stop at once (``HALO_PACK_POOL_STOP_EARLY``), so it shuts its workers down beside the rest of the bake;
+    the block's end still waits for it."""
     global _pool
     if _pool is None and _late_workers and len(dataset) and strategy in _TRL_PACKERS:
         try:
@@ -545,6 +558,8 @@ def pack_split(dataset: Dataset, seq_length: int, strategy: str, split: str, num
     written: list[tuple[str, int]] = []
     try:
         written = pool.pack(documents, seq_length, strategy, cache_name.removesuffix(".arrow") + "-pool")
+        if last_pack and fast_path_on(PACK_POOL_STOP_EARLY):
+            pool.stop()
         parts = [Dataset.from_file(path) for path, _ in written]
         if [len(part) for part in parts] != [rows for _, rows in written]:
             raise RuntimeError("a group file holds another row count than its worker wrote")

@@ -129,6 +129,7 @@ def _tokenize_splits(
     eos_token_ids: frozenset[int] | None,
 ) -> dict[str, Dataset]:
     tokenized = {}
+    last = [split for split, split_data in splits.items() if split_data is not None][-1:]
     for split, split_data in splits.items():
         if split_data is None:
             continue
@@ -150,6 +151,7 @@ def _tokenize_splits(
                 strategy=config.packing_strategy,
                 split=split,
                 num_proc=resolve_map_num_proc(config.num_proc),
+                last_pack=[split] == last,
             )
         tokenized[split] = rows
     return tokenized
