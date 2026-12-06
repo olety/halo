@@ -81,6 +81,7 @@ from halo.models.attention.tree import (
 )
 from halo.models.chunked_head_loss import install_chunked_head_loss
 from halo.models.fused_lora_block import install_fused_lora_blocks
+from halo.models.streamed_lora_linear import install_streamed_lora_linears
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
@@ -475,6 +476,7 @@ def main():
         )
     # Before the adapters wrap the model: the block packs the frozen attention input weights now, and each layer reads
     # its adapters at its first call and reports to one log line per model.
+    fused_lora_block = False
     if args.fused_lora_block != "off" and model_config.use_peft:
         if not torch.cuda.is_available() or sft_config.use_cpu:
             refusal = "it runs on CUDA only"
@@ -489,6 +491,7 @@ def main():
             refusal = install_fused_lora_blocks(
                 model, use_liger_kernel=sft_config.use_liger_kernel, tokens_per_forward=tokens_per_forward
             )
+        fused_lora_block = refusal is None
         if is_global_main_process():
             logger.info(
                 "SFT installs the fused LoRA block on each Muse Glimmer text decoder layer."
@@ -600,6 +603,14 @@ def main():
         callbacks=callbacks,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
+    # After the wrap, where the fused block does not run: PEFT's LoRA linears exist only now.
+    if model_config.use_peft and not fused_lora_block:
+        installed, refused = install_streamed_lora_linears(trainer.model)
+        if is_global_main_process() and (installed or refused):
+            logger.info(
+                f"SFT streams the LoRA up projection on {installed} of {installed + len(refused)} LoRA linears"
+                f"{': ' if refused else '.'}{'; '.join(refused[:3])}"
+            )
     run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
 
 
