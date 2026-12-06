@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from packaging.version import InvalidVersion, Version
 from tokenizers import AddedToken, Tokenizer
 from transformers import AutoTokenizer, PreTrainedTokenizerFast
 from transformers.models.auto.tokenization_auto import (
@@ -323,6 +324,15 @@ def _parse_token_entry(value: Any) -> tuple[str, dict[str, bool] | None] | None:
     raise ValueError(f"unsupported special token descriptor {type(value).__name__}")
 
 
+def _saved_by_transformers_5(model_config: dict) -> bool:
+    """TokenizersBackend._patch_mistral_regex returns the tokenizer untouched for a config.json saved by transformers
+    5.0.0 or later; one older or unversioned of Mistral's model types is warned about or patched (5.24.1)."""
+    try:
+        return Version(str(model_config.get("transformers_version") or "0")) >= Version("5.0.0")
+    except InvalidVersion:
+        return False
+
+
 def _resolve_local_tokenizer_class(directory: Path, tokenizer_config: dict) -> tuple[type | None, str]:
     """Mirror ``AutoTokenizer.from_pretrained`` class selection for a local directory with ``trust_remote_code=False``.
 
@@ -333,7 +343,7 @@ def _resolve_local_tokenizer_class(directory: Path, tokenizer_config: dict) -> t
         return None, "tokenizer_config.json declares auto_map"
     if tokenizer_config.get("fix_mistral_regex", False) is not False:
         # Only True makes TokenizersBackend._patch_mistral_regex rewrite the split; False (Inkling 2 writes it) never
-        # changes the tokenizer, and the model_type check below still sends Mistral's types to the stock load.
+        # changes the tokenizer, and the model_type check below still sends older Mistral configs to the stock load.
         return None, "tokenizer_config.json sets fix_mistral_regex"
 
     model_config: dict[str, Any] = {}
@@ -352,7 +362,7 @@ def _resolve_local_tokenizer_class(directory: Path, tokenizer_config: dict) -> t
 
     model_type = model_config.get("model_type")
     model_name = model_config.get("model_name")
-    if model_type in _MISTRAL_PATCH_MODEL_TYPES:
+    if model_type in _MISTRAL_PATCH_MODEL_TYPES and not _saved_by_transformers_5(model_config):
         return None, f"model_type={model_type!r} may invoke Mistral regex patching"
 
     TokenizersBackend = PreTrainedTokenizerFast
@@ -621,8 +631,8 @@ def _verify_and_build_state(
     custom_named: dict[str, str] = {}
     for key, val in tokenizer_config.items():
         if key in ("add_bos_token", "add_eos_token"):
-            if val:  # the stock load then adds the token to every encoded sequence through its post-processor
-                return None, f"tokenizer_config.json sets {key}"
+            # from_pretrained drops both when tokenizer.json is present (transformers 5.24.1,
+            # tokenization_utils_base.py:1818-1820): the stock tokenizer never sees them (Muse Spark sets add_bos_token).
             continue
         if key not in _SPECIAL_TOKENS_ATTRIBUTES and key.endswith("_token") and val is not None:
             if not isinstance(val, str) or hasattr(LazyByteLevelBpeTokenizer, key):

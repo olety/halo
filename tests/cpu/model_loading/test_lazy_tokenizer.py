@@ -38,7 +38,14 @@ from halo.model_loading.lazy_tokenizer import (
     try_load_lazy_tokenizer_from_dir,
 )
 from halo.model_loading.tokenizer_backend import is_stock_fast_tokenizer
-from tests.common.models import GEMMA4_26B_A4B, GPT_OSS_20B_OPENAI, NEMOTRON_3_5_LIGHTNING, QWEN3_0_6B
+from tests.common.models import (
+    GEMMA4_26B_A4B,
+    GPT_OSS_20B_OPENAI,
+    MISTRAL3_119B_MOE,
+    MUSE_SPARK_OPEN,
+    NEMOTRON_3_5_LIGHTNING,
+    QWEN3_0_6B,
+)
 
 # The checkpoint of the Inkling CPU rows, whose tokenizer_config.json names 15 special tokens in a mapping.
 INKLING_2_SMALL = "thinkingmachines/Inkling-2-Small"
@@ -151,7 +158,7 @@ def _added(tokenizer) -> dict[int, tuple]:
     return {i: (str(t), t.special, t.normalized, t.lstrip, t.rstrip, t.single_word) for i, t in decoder.items()}
 
 
-@pytest.mark.parametrize("model", [QWEN3_0_6B, GPT_OSS_20B_OPENAI])
+@pytest.mark.parametrize("model", [QWEN3_0_6B, GPT_OSS_20B_OPENAI, MUSE_SPARK_OPEN, MISTRAL3_119B_MOE])
 def test_a_lazy_tokenizer_answers_as_the_stock_one_without_loading_it(model, loads):
     stock = AutoTokenizer.from_pretrained(str(_snapshot(model)))
     loads.clear()
@@ -188,7 +195,7 @@ def test_the_c_encoder_of_a_lazy_tokenizer_encodes_as_the_stock_one(prebuilt, lo
     assert is_unmaterialized_lazy_tokenizer(lazy)
 
 
-@pytest.mark.parametrize("model", [QWEN3_0_6B, GPT_OSS_20B_OPENAI])
+@pytest.mark.parametrize("model", [QWEN3_0_6B, GPT_OSS_20B_OPENAI, MUSE_SPARK_OPEN, MISTRAL3_119B_MOE])
 def test_the_bake_of_a_lazy_tokenizer_gives_the_stock_rows_and_loads_nothing(model, tmp_path, monkeypatch, loads):
     source = _source(tmp_path)
     config = PreprocessingConfig(
@@ -323,6 +330,38 @@ def test_the_mistral_regex_fix_declared_off_is_served(tmp_path, loads):
     assert lazy.backend_tokenizer.to_str() == stock.backend_tokenizer.to_str()
 
 
+def _rewrite(path: Path, **changes) -> None:
+    content = json.loads(path.read_text(encoding="utf-8"))
+    content.update(changes)
+    path.write_text(json.dumps(content, ensure_ascii=False), encoding="utf-8")
+
+
+@pytest.mark.parametrize("model", [QWEN3_0_6B, GPT_OSS_20B_OPENAI, GEMMA4_26B_A4B])
+def test_the_bos_and_eos_flags_the_stock_load_drops_are_served_lazy(model, tmp_path, loads):
+    """Muse Spark's tokenizer_config.json sets add_bos_token, which from_pretrained drops beside a tokenizer.json."""
+    copy = _copy(model, tmp_path / "copy")
+    _rewrite(copy / "tokenizer_config.json", add_bos_token=True, add_eos_token=True)
+    stock = AutoTokenizer.from_pretrained(str(copy))
+    assert (
+        stock.backend_tokenizer.to_str()
+        == AutoTokenizer.from_pretrained(str(_snapshot(model))).backend_tokenizer.to_str()
+    )
+    loads.clear()
+    lazy = try_load_lazy_tokenizer_from_dir(str(copy))
+    assert is_lazy_byte_level_bpe_tokenizer(lazy)
+    for name in _SERVED:
+        assert getattr(lazy, name) == getattr(stock, name), name
+    assert loads == []
+    assert lazy(_TEXTS)["input_ids"] == stock(_TEXTS)["input_ids"]
+
+
+def test_a_mistral_config_older_than_transformers_5_loads_stock(tmp_path):
+    copy = _copy(MISTRAL3_119B_MOE, tmp_path / "copy")
+    assert is_lazy_byte_level_bpe_tokenizer(try_load_lazy_tokenizer_from_dir(str(copy)))
+    _rewrite(copy / "config.json", transformers_version="4.57.1")  # the stock load warns of its regex
+    assert try_load_lazy_tokenizer_from_dir(str(copy)) is None
+
+
 @pytest.mark.parametrize("lazy_on", [True, False])
 def test_inkling_2_bakes_lazy_as_stock(lazy_on, tmp_path, monkeypatch, loads):
     path = str(_snapshot(INKLING_2_SMALL))
@@ -367,7 +406,6 @@ def _named_not_a_string(spec: dict, config: dict) -> None:
 _PADDING = {"strategy": "BatchLongest", "direction": "Right", "pad_to_multiple_of": None, "pad_id": 0}
 _REFUSED = {
     "remote code": lambda spec, config: config.update(auto_map={"AutoTokenizer": ["custom.Tokenizer", None]}),
-    "a BOS added to every sequence": lambda spec, config: config.update(add_bos_token=True),
     "a normalized added token": _added_normalized,
     "padding in tokenizer.json": lambda spec, config: spec.update(
         padding={**_PADDING, "pad_type_id": 0, "pad_token": "!"}
@@ -581,7 +619,6 @@ _GEMMA_REFUSED = {
     "a named token that is no string": lambda spec, config: config.update(
         foo_token={"content": "<bos>", "special": True}
     ),
-    "a BOS added to every sequence": lambda spec, config: config.update(add_bos_token=True),
 }
 
 
