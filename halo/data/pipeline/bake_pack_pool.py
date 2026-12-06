@@ -202,13 +202,16 @@ class _BakePackPool:
     ``HALO_PACK_POOL_MEMORY_FILE`` is set true, the memory file the bake encodes its rows into; one request at a
     time."""
 
-    def __init__(self, workers: int, memory_file: bool = True):
+    def __init__(self, workers: int, memory_file: bool = True, workers_at_first_request: bool = False):
         context = multiprocessing.get_context("fork")
         self.workers = workers
         self.rows = _memory_file() if memory_file and env_flag(PACK_POOL_MEMORY_FILE) else None
         self._connection, server_end = context.Pipe()
         self._server = context.Process(
-            target=_serve, args=(server_end, self._connection, workers), name="bake-pack-server", daemon=True
+            target=_serve,
+            args=(server_end, self._connection, workers, workers_at_first_request),
+            name="bake-pack-server",
+            daemon=True,
         )
         self._server.start()
         server_end.close()
@@ -275,30 +278,36 @@ class _BakePackPool:
             self.rows.close()  # the arrays in it stay mapped until they are freed
 
 
-def _serve(connection, bake_end, workers: int) -> None:
+def _serve(connection, bake_end, workers: int, workers_at_first_request: bool = False) -> None:
     """The pack server, in a process group of its own with its workers (a terminal's interrupt reaches the bake, which
-    stops it): forks every worker at once, while it is single-threaded, then packs each request. A worker that dies
-    fails the request (the executor breaks) instead of leaving it waiting."""
+    stops it): forks every worker at once, while it is single-threaded, then packs each request; with
+    ``workers_at_first_request``, forks them when the first request comes, from this small process, so they neither
+    copy the bake's grown memory nor compete with its start. A worker that dies fails the request (the executor breaks)
+    instead of leaving it waiting."""
     bake_end.close()  # so the bake's exit ends the request loop
     os.setpgid(0, 0)
     executor = None
+
+    def start_workers() -> concurrent.futures.ProcessPoolExecutor:
+        if threading.active_count() != 1:
+            raise RuntimeError(f"{threading.active_count()} threads in the pack server before it forks its workers")
+        # A daemonic process may start no children. The bake still ends this one as its daemon; the executor's
+        # shutdown ends the workers.
+        multiprocessing.current_process().daemon = False
+        started = concurrent.futures.ProcessPoolExecutor(
+            workers, mp_context=multiprocessing.get_context("fork"), initializer=connection.close
+        )
+        # With fork the first submit forks every worker before the executor starts its manager thread.
+        started.submit(os.getpid).result()
+        return started
+
     try:
-        try:
-            if threading.active_count() != 1:
-                raise RuntimeError(
-                    f"{threading.active_count()} threads in the pack server before it forks its workers"
-                )
-            # A daemonic process may start no children. The bake still ends this one as its daemon; the executor's
-            # shutdown ends the workers.
-            multiprocessing.current_process().daemon = False
-            executor = concurrent.futures.ProcessPoolExecutor(
-                workers, mp_context=multiprocessing.get_context("fork"), initializer=connection.close
-            )
-            # With fork the first submit forks every worker before the executor starts its manager thread.
-            executor.submit(os.getpid).result()
-        except BaseException:
-            connection.send(("failed", traceback.format_exc()))
-            return
+        if not workers_at_first_request:
+            try:
+                executor = start_workers()
+            except BaseException:
+                connection.send(("failed", traceback.format_exc()))
+                return
         while True:
             try:
                 message = connection.recv()
@@ -308,6 +317,8 @@ def _serve(connection, bake_end, workers: int) -> None:
                 return
             _, payload, seq_length, strategy, tasks = message
             try:
+                if executor is None:
+                    executor = start_workers()
                 work = [(payload, seq_length, strategy, starts, path) for starts, path in tasks]
                 answer = ("packed", list(executor.map(_pack_group, work)))
             except Exception:
@@ -404,7 +415,13 @@ def bake_pack_pool(workers: int) -> Iterator[None]:
     it at once where the process holds no thread but the main one (a fork beside another thread may copy a lock)."""
     global _pool, _late_workers
     if workers > 1 and fast_path_on(PACK_POOL) and fast_path_on(PACK_POOL_LATE_FORK) and _pool is None:
-        _late_workers = workers
+        # Where the main thread is the only one, the server forks now, from the bake's small start, and forks its
+        # workers at the first pack; otherwise the first pack forks the whole pool, as before.
+        if threading.active_count() == 1:
+            with contextlib.suppress(OSError):
+                _pool = _BakePackPool(workers, memory_file=False, workers_at_first_request=True)
+        if _pool is None:
+            _late_workers = workers
         try:
             yield
         finally:
