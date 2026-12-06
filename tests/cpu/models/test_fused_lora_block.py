@@ -422,7 +422,7 @@ def test_the_lora_term_is_within_eagers_error_from_fp64(scaling, monkeypatch):
 def test_the_bound_fails_autograds_addmm_backward_at_a_scaling_not_a_power_of_two(monkeypatch):
     """The negative control: with autograd's own addmm backward, at rsLoRA's scaling the rank-wide gradients leave the
     bound above."""
-    monkeypatch.setattr(fused_lora_block._LoRATerm, "apply", _autograds_addmm_term)
+    monkeypatch.setattr(fused_lora_block.LoRATerm, "apply", _autograds_addmm_term)
     errors = _lora_term_errors(RSLORA_SCALING, monkeypatch)
     assert any(errors[name][0] > 1.25 * errors[name][1] for name in ("h", "lora_B")), errors
 
@@ -433,7 +433,7 @@ def test_at_the_rows_scaling_the_lora_terms_alpha_changes_no_bit(monkeypatch):
     module, x, grad = _lora_term_case(2.0)
     fused = _lora_term_leg(module, x, grad, True, monkeypatch)
     eager = _lora_term_leg(module, x, grad, False, monkeypatch)
-    monkeypatch.setattr(fused_lora_block._LoRATerm, "apply", _autograds_addmm_term)
+    monkeypatch.setattr(fused_lora_block.LoRATerm, "apply", _autograds_addmm_term)
     autograds = _lora_term_leg(module, x, grad, True, monkeypatch)
     for name, value in fused.items():
         assert torch.equal(value, autograds[name]), name

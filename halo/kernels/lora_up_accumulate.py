@@ -259,3 +259,24 @@ def lora_up_accumulate(base: torch.Tensor, h: torch.Tensor, lora_b: torch.Tensor
             finally:
                 _operands_checked = False
     return torch.addmm(base, h, lora_b.t(), alpha=scaling)
+
+
+class LoRATerm(torch.autograd.Function):
+    """``base + scaling * h @ lora_B^T`` on 2-D rows with ``addmm``'s result, streamed where :func:`lora_up_accumulate`
+    applies. Its backward takes the scaling as the alpha of each rank-wide GEMM too, on the fp32 accumulator:
+    autograd's own ``addmm`` backward rounds the product to the dtype and then scales it, a second rounding only a
+    power-of-two scaling makes exact."""
+
+    @staticmethod
+    def forward(ctx, base: torch.Tensor, h: torch.Tensor, lora_b: torch.Tensor, scaling: float) -> torch.Tensor:
+        ctx.save_for_backward(h, lora_b)
+        ctx.scaling = scaling
+        return lora_up_accumulate(base, h, lora_b, scaling)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        h, lora_b = ctx.saved_tensors
+        # beta=0: the first operand only gives the output's shape and is never read.
+        h_grad = torch.addmm(h, grad, lora_b, beta=0, alpha=ctx.scaling) if ctx.needs_input_grad[1] else None
+        b_grad = torch.addmm(lora_b, grad.t(), h, beta=0, alpha=ctx.scaling) if ctx.needs_input_grad[2] else None
+        return grad if ctx.needs_input_grad[0] else None, h_grad, b_grad, None
