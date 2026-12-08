@@ -12,11 +12,19 @@ import torch.nn as nn
 from halo.kernels.stock_dropout import DropoutRows, philox_increment, replica_matches_device
 
 
+def stream_of(module: nn.Module) -> StockDropoutStream | None:
+    """The stream whose patch is ``module``'s forward now, or None."""
+    bound = vars(module).get("forward")
+    owner = getattr(getattr(bound, "func", None), "__self__", None)
+    return owner if isinstance(owner, StockDropoutStream) and bound.args[:1] == (module,) else None
+
+
 def _active(module: nn.Module) -> bool:
     return isinstance(module, nn.Dropout) and module.training and module.p > 0
 
 
 class StockDropoutStream:
+    _halo_dropout_stream = True
     """Patches each LoRA dropout module's forward on entry and restores it on exit; :meth:`micro_batch` names the rows
     the calls in between belong to.
 
@@ -75,22 +83,32 @@ class StockDropoutStream:
         """The calls from here on draw the rows ``[start, stop)`` of the batch."""
         self._rows = (start, stop)
 
-    def _dropout(self, module: nn.Dropout, x: torch.Tensor) -> torch.Tensor:
-        if not module.training or x.numel() == 0:
-            return x
+    def _span(self, x: torch.Tensor) -> tuple[int, int]:
         start, stop = self._rows
         per_row, remainder = divmod(x.numel(), stop - start)
         if remainder:
             raise RuntimeError(f"a LoRA dropout input of {x.numel()} elements does not split into {stop - start} rows")
-        numel, first = per_row * self._batch_rows, per_row * start
+        return per_row * self._batch_rows, per_row * start
+
+    def draw(self, module: nn.Dropout, x: torch.Tensor) -> tuple[int, int, int, int]:
+        """``(numel, first, seed, offset)`` of a CUDA input of the current rows, as :func:`dropout_rows` takes them:
+        the module's first call in the step takes the generator's state and advances it as the one forward would."""
+        numel, first = self._span(x)
         record = self._records.get(module)
+        if record is None:
+            generator = torch.cuda.default_generators[x.device.index]
+            record = (generator.initial_seed(), generator.get_offset())
+            generator.set_offset(record[1] + philox_increment(numel, x.device))
+            self._records[module] = record
+        return numel, first, *record
+
+    def _dropout(self, module: nn.Dropout, x: torch.Tensor) -> torch.Tensor:
+        if not module.training or x.numel() == 0:
+            return x
         if x.is_cuda:
-            if record is None:
-                generator = torch.cuda.default_generators[x.device.index]
-                record = (generator.initial_seed(), generator.get_offset())
-                generator.set_offset(record[1] + philox_increment(numel, x.device))
-                self._records[module] = record
-            return DropoutRows.apply(x, module.p, numel, first, *record)
+            return DropoutRows.apply(x, module.p, *self.draw(module, x))
+        numel, first = self._span(x)
+        record = self._records.get(module)
         if record is None:
             record = x.new_empty(numel).bernoulli_(1 - module.p).div_(1 - module.p)
             self._records[module] = record

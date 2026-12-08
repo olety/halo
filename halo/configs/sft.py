@@ -346,7 +346,8 @@ class SFTScriptArguments(
             "adapter's term added in its base GEMM's epilogue, the frozen q, k, v and attention gate weights packed "
             "for one input-gradient GEMM; the adapters, their dropout and the checkpointing plan are unchanged. A "
             "layer whose adapters it does not reproduce (DoRA, a LoRA bias, several active adapters, a trained base "
-            "weight) keeps its own forward. off: the model's own layers."
+            "weight) keeps its own forward. On a one-process Qwen3 LoRA run, auto runs each Qwen3 decoder layer as "
+            "the Qwen3 fused LoRA block (install_qwen3_fused_lora_blocks) instead. off: the model's own layers."
         },
     )
 

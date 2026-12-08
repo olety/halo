@@ -426,6 +426,31 @@ def test_the_micro_batch_is_a_rule_on_tokens_per_forward(rows, tokens, expected_
     assert seen == expected_rows
 
 
+@pytest.mark.parametrize("raw", [None, "0", "48"], ids=["unset", "zero", "explicit"])
+def test_an_unset_bound_is_the_plans_and_splits_with_no_fewest_count_of_bounds(raw, monkeypatch):
+    """Unset, the forward takes the bound the checkpointing plan sets: 3 rows of 24 under 48 tokens run as 2 + 1 rows
+    (under the variable's rule, fewer than four bounds' tokens keep one forward), with the one forward's loss and
+    gradients. ``0`` or a value of the variable leave the plan no bound to set."""
+    if raw is None:
+        monkeypatch.delenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, raw)
+    model = _installed("qwen3", monkeypatch)
+    planned = chunked_head_loss.find_planned_micro_batch_model(model)
+    seen = _backbone_rows(model)
+    ids, labels, supervised = _batch(model, rows=3)
+    expected, expected_grads = _loss_and_grads(model, ids, labels, supervised)
+    assert seen == [3]
+    if raw is not None:
+        assert planned is None
+        return
+    assert planned is model
+    chunked_head_loss.apply_planned_micro_batch_tokens(model, 48)
+    outputs, grads = _loss_and_grads(model, ids, labels, supervised)
+    assert seen == [3, 2, 1]
+    _assert_same_step(outputs, grads, expected, expected_grads)
+
+
 def test_a_call_the_micro_batches_cannot_split_runs_as_one_forward(monkeypatch):
     """No gradient (an evaluation under no_grad), another tensor argument, or an output the micro-batches do not
     assemble: one forward of the whole batch."""

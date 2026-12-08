@@ -24,7 +24,12 @@ from halo.env import env_flag
 from halo.hardware import detect_gpu_model
 from halo.kernels.frozen_fp8_linear import kept_transpose_bytes, release_kept_transposes
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
-from halo.models.chunked_head_loss import micro_batch_forward_tokens
+from halo.models.chunked_head_loss import (
+    apply_planned_micro_batch_tokens,
+    find_planned_micro_batch_model,
+    micro_batch_forward_tokens,
+    micro_batch_splits,
+)
 from halo.models.gradient_checkpointing import _declares_non_reentrant, in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
     FLOOR_BUDGET_SCALES,
@@ -47,6 +52,7 @@ from halo.models.gradient_checkpointing_plan import (
     reject_unplannable_run,
     resolve_largest_micro_batch_memory,
     resolve_layer_modes,
+    resolve_micro_batch_rows,
 )
 from halo.models.introspection.loops import is_looped
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
@@ -380,10 +386,12 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
     the budget needs from the next step on, at ``floor_index``'s budget share and holding less than
     ``failed_layer_modes`` held, the step priced for a micro-batch of ``largest_micro_batch_tokens`` (its attention
     scores spanning the pack under ``dense_attention``). ``selective_modes`` lets it keep a layer's matmul outputs.
-    ``release_cache_before_measure`` runs :func:`release_cached_blocks` as the measured step begins. The record is
-    written unfinished and train end marks it finished, so the next run knows whether this one survived its plan. A
-    step in which no checkpointed layer recomputed raises under ``refuse_unplannable`` and otherwise keeps the
-    configured checkpointing."""
+    ``release_cache_before_measure`` runs :func:`release_cached_blocks` as the measured step begins. On one process
+    whose labelled forward takes the plan's bound, a measured step of ``step_rows`` rows that one forward would
+    checkpoint runs as micro-batches from the next step (:func:`resolve_micro_batch_rows`), which is measured instead.
+    The record is written unfinished and train end marks it finished, so the next run knows whether this one survived
+    its plan. A step in which no checkpointed layer recomputed raises under ``refuse_unplannable`` and otherwise keeps
+    the configured checkpointing."""
 
     def __init__(
         self,
@@ -397,6 +405,7 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         selective_modes: bool = True,
         refuse_unplannable: bool = True,
         release_cache_before_measure: bool = True,
+        step_rows: int | None = None,
         reader: MemoryReader = CUDA_MEMORY,
     ):
         self.context = context
@@ -408,14 +417,17 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         self.floor_index = floor_index
         self.failed_layer_modes = failed_layer_modes
         self.release_cache_before_measure = release_cache_before_measure
+        self.step_rows = step_rows
         self.reader = reader
         self.plan: GradientCheckpointingPlan | None = None
         self._steps_begun = 0
+        self._measure_step = MEASURE_STEP
+        self._split_resolved = False
         self._probe: StepMemoryProbe | None = None
 
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         self._steps_begun += 1
-        if self.plan is None and self._steps_begun == MEASURE_STEP:
+        if self.plan is None and self._steps_begun == self._measure_step:
             if self.release_cache_before_measure:
                 release_cached_blocks()
             self._probe = StepMemoryProbe(model, self.reader, count_matmuls=self.selective_modes)
@@ -456,6 +468,8 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             )
             return modes, predicted, budget
 
+        if self._split_into_micro_batches(model, priced, plan, state.global_step):
+            return
         # COLLECTIVE: every rank prices the largest kept copy, so the ranks release together or not at all.
         kept = rank_max([kept_transpose_bytes()])[0]
         world, modes, predicted, budget, release = resolve_plan_with_kept_memory(world, kept, plan)
@@ -482,6 +496,32 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 f"{world.matmul_bytes / gib:.3f} GiB; priced for {priced.micro_batch_tokens} tokens per micro-batch, "
                 f"this rank measured {reading.micro_batch_tokens})."
             )
+
+    def _split_into_micro_batches(self, model, priced: StepMemory, plan: Callable, step: int) -> bool:
+        """Once per run, on one process whose labelled forward takes the plan's bound
+        (:func:`find_planned_micro_batch_model`): whether the measured step, ``priced`` for one forward, now runs as the
+        micro-batches :func:`resolve_micro_batch_rows` picks, its bound set and the next step measured instead."""
+        if self._split_resolved or self.step_rows is None or get_global_world_size() > 1:
+            return False
+        self._split_resolved = True
+        target = find_planned_micro_batch_model(model)
+        if target is None:
+            return False
+        rows = resolve_micro_batch_rows(priced, self.step_rows, lambda step_memory: plan(step_memory)[0])
+        if rows is None:
+            return False
+        length = priced.micro_batch_tokens // self.step_rows
+        apply_planned_micro_batch_tokens(target, rows * length)
+        splits = micro_batch_splits(rows * length, self.step_rows, length, min_bounds=1)
+        self.largest_micro_batch_tokens = length * max(stop - start for start, stop in splits)
+        self._measure_step = self._steps_begun + 1
+        if is_global_main_process():
+            logger.info(
+                f"Checkpointing plan at step {step}: one forward of {priced.micro_batch_tokens} tokens would run "
+                f"{describe_layer_modes(plan(priced)[0])}, so each step runs as {len(splits)} micro-batches of at most "
+                f"{self.largest_micro_batch_tokens} tokens from the next, which the plan measures."
+            )
+        return True
 
     def _unmeasured_reason(self, reading: StepMemory | None) -> str | None:
         """Why this rank's measured step cannot price the run: no layer recomputed (a trunk holding no graph), or on
@@ -598,4 +638,5 @@ def build_gradient_checkpointing_plan_callback(
         selective_modes=flash_attention,
         refuse_unplannable=refuse_unplannable,
         release_cache_before_measure=env_flag(RELEASE_CACHE_BEFORE_MEASURE_ENV, True),
+        step_rows=training_config.per_device_train_batch_size,
     )

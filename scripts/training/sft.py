@@ -81,6 +81,7 @@ from halo.models.attention.tree import (
 )
 from halo.models.chunked_head_loss import install_chunked_head_loss
 from halo.models.fused_lora_block import install_fused_lora_blocks
+from halo.models.qwen3_fused_lora_block import install_qwen3_fused_lora_blocks, is_qwen3_text_model
 from halo.models.streamed_lora_linear import install_streamed_lora_linears
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
@@ -481,20 +482,26 @@ def main():
         sft_config.max_length * sft_config.per_device_train_batch_size if sft_config.max_length else None
     )
     if args.fused_lora_block != "off" and model_config.use_peft:
+        qwen3 = is_qwen3_text_model(model)
         if not torch.cuda.is_available() or sft_config.use_cpu:
             refusal = "it runs on CUDA only"
         elif parallelism_config.is_cp_mode or parallelism_config.is_tp_mode or parallelism_config.is_pp_mode:
             refusal = "it runs without CP, TP or PP"
         elif sft_config.deepspeed or sft_config.fsdp:
             refusal = "it runs without DeepSpeed or the trainer's FSDP"
+        elif qwen3 and get_global_world_size() > 1:
+            refusal = "it runs on one process only"
+        elif qwen3:
+            refusal = install_qwen3_fused_lora_blocks(model)
         else:
             refusal = install_fused_lora_blocks(
                 model, use_liger_kernel=sft_config.use_liger_kernel, tokens_per_forward=tokens_per_forward
             )
         fused_lora_block = refusal is None
         if is_global_main_process():
+            layers = "Qwen3" if qwen3 else "Muse Glimmer text"
             logger.info(
-                "SFT installs the fused LoRA block on each Muse Glimmer text decoder layer."
+                f"SFT installs the fused LoRA block on each {layers} decoder layer."
                 if refusal is None
                 else f"SFT keeps the model's own decoder layers, without the fused LoRA block: {refusal}."
             )
@@ -605,11 +612,11 @@ def main():
     )
     # After the wrap, where the fused block does not run: PEFT's LoRA linears exist only now.
     if model_config.use_peft and not fused_lora_block:
-        installed, refused = install_streamed_lora_linears(trainer.model, tokens_per_forward=tokens_per_forward)
+        installed, fp8, refused = install_streamed_lora_linears(trainer.model, tokens_per_forward=tokens_per_forward)
         if is_global_main_process() and (installed or refused):
             logger.info(
-                f"SFT streams the LoRA up projection on {installed} LoRA linears"
-                f"{'; PEFT forward: ' if refused else '.'}{'; '.join(refused[:3])}"
+                f"SFT streams the LoRA up projection on {installed} LoRA linears, {fp8} with an FP8 frozen base"
+                f"{'; ' if refused else '.'}{'; '.join(refused[:3])}"
             )
     run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
 

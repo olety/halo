@@ -39,6 +39,10 @@ KEPT_RANK_MAX_WIDTH = SELECTIVE_MIN_WIDTH // 4
 HIGH_K_RATIO = 2.0
 # The budget share each relaunch after an unfinished plan may fill; the last rung checkpoints every layer fully.
 FLOOR_BUDGET_SCALES = (1.0, 0.9, 0.8, 0.65, 0.5, 0.0)
+# The fewest tokens a micro-batch of a step the plan splits holds (:func:`resolve_micro_batch_rows`): under it a step
+# waits on the host (Qwen3-4B's LoRA row on an H200: 0.20 s a step at 1,024 to 4,096 tokens, 0.45 s at 8,192), so its
+# extra forwards cost more than the recompute they remove.
+MIN_SPLIT_TOKENS = 8192
 # The checkpoint function a layer had before its first policy, so switching modes never stacks wrappers.
 _BASE_CHECKPOINT_FUNC_ATTR = "_halo_base_gradient_checkpointing_func"
 
@@ -286,36 +290,64 @@ def predict_peak(step: StepMemory, layer_modes: Sequence[int]) -> int:
 def resolve_largest_micro_batch_memory(
     step: StepMemory, largest_tokens: int | None, *, dense_attention: bool = False
 ) -> StepMemory:
-    """``step`` priced for a micro-batch of ``largest_tokens``, as packs fill unevenly and the measured step need not
-    hold the run's largest: every activation term, and every forward and backward peak over ``resident_bytes``, grows
-    by the token ratio, or by its square under ``dense_attention``, whose scores span the whole flattened pack. An
-    optimizer-phase step peak holds no activations and stays; the reserved peak keeps its ratio to the peak. ``step``
-    itself when it held at least that many tokens or the size is unknown."""
+    """``step`` priced for a micro-batch of ``largest_tokens`` (:func:`resolve_micro_batch_memory`), as packs fill
+    unevenly and the measured step need not hold the run's largest. ``step`` itself when it held at least that many
+    tokens or the size is unknown."""
     measured = step.micro_batch_tokens
     if not largest_tokens or not measured or largest_tokens <= measured:
         return step
+    return resolve_micro_batch_memory(step, largest_tokens, dense_attention=dense_attention)
+
+
+def resolve_micro_batch_memory(step: StepMemory, tokens: int, *, dense_attention: bool = False) -> StepMemory:
+    """``step`` priced for a micro-batch of ``tokens``, more or fewer than it measured: every activation term, and every
+    forward and backward peak over ``resident_bytes``, scales by the token ratio, or by its square under
+    ``dense_attention``, whose scores span the whole flattened pack. An optimizer-phase step peak holds no activations
+    and stays; the reserved peak keeps its ratio to the peak."""
+    measured = step.micro_batch_tokens
     power = 2 if dense_attention else 1
 
-    def grown(value: int) -> int:
-        return value * largest_tokens**power // measured**power
+    def scaled(value: int) -> int:
+        return value * tokens**power // measured**power
 
-    def grown_over_resident(value: int) -> int:
-        return step.resident_bytes + grown(max(0, value - step.resident_bytes))
+    def scaled_over_resident(value: int) -> int:
+        return step.resident_bytes + scaled(max(0, value - step.resident_bytes))
 
-    backward_peak = grown_over_resident(step.backward_peak)
-    peak = max(step.peak, backward_peak) if step.peak > step.backward_peak else grown_over_resident(step.peak)
+    backward_peak = scaled_over_resident(step.backward_peak)
+    peak = max(step.peak, backward_peak) if step.peak > step.backward_peak else scaled_over_resident(step.peak)
     return replace(
         step,
         peak=peak,
-        head_phase_peak=grown_over_resident(step.head_phase_peak),
+        head_phase_peak=scaled_over_resident(step.head_phase_peak),
         backward_peak=backward_peak,
-        layer_recompute_bytes=grown(step.layer_recompute_bytes),
-        layer_input_bytes=grown(step.layer_input_bytes),
+        layer_recompute_bytes=scaled(step.layer_recompute_bytes),
+        layer_input_bytes=scaled(step.layer_input_bytes),
         reserved_peak=step.reserved_peak * peak // max(step.peak, 1),
-        matmul_bytes=grown(step.matmul_bytes),
-        high_k_matmul_bytes=grown(step.high_k_matmul_bytes),
-        micro_batch_tokens=largest_tokens,
+        matmul_bytes=scaled(step.matmul_bytes),
+        high_k_matmul_bytes=scaled(step.high_k_matmul_bytes),
+        micro_batch_tokens=tokens,
     )
+
+
+def resolve_micro_batch_rows(step: StepMemory, rows: int, plan: Callable[[StepMemory], tuple[int, ...]]) -> int | None:
+    """The most rows one forward runs when a step of ``rows`` equal rows, measured in one forward as ``step``, runs as
+    micro-batches of whole rows, or None for one forward. Only a step whose one forward ``plan`` checkpoints splits:
+    into the largest micro-batches it prices with every layer uncheckpointed, else into the smallest, when their
+    layers recompute no more than the one forward's and some less. A micro-batch holds at least
+    :data:`MIN_SPLIT_TOKENS` tokens. Priced linear in rows, as each row's attention scores are its own."""
+    length, remainder = divmod(step.micro_batch_tokens, rows)
+    if remainder or not length:
+        return None
+    fewest = max(1, -(-MIN_SPLIT_TOKENS // length))
+    one_forward = plan(step)
+    if fewest >= rows or all(mode == LayerCheckpointingMode.UNCHECKPOINTED for mode in one_forward):
+        return None
+    for micro_rows in range(rows - 1, fewest - 1, -1):
+        modes = plan(resolve_micro_batch_memory(step, micro_rows * length))
+        if all(mode == LayerCheckpointingMode.UNCHECKPOINTED for mode in modes):
+            return micro_rows
+    lighter = zip(sorted(modes), sorted(one_forward), strict=True)
+    return fewest if modes != one_forward and all(split <= one for split, one in lighter) else None
 
 
 def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:

@@ -41,7 +41,9 @@ from halo.data.collators.collator_rules import rank_micro_batch_tokens
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.entrypoints import script as script_entry
 from halo.entrypoints.script import ScriptContext, configure_balancing_and_build_callbacks
+from halo.models import chunked_head_loss
 from halo.models import gradient_checkpointing_plan as plan_model
+from halo.models.chunked_head_loss import find_planned_micro_batch_model, install_chunked_head_loss
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.gradient_checkpointing_plan import (
     DENSE_BUDGET_FRACTION,
@@ -61,7 +63,10 @@ from halo.models.gradient_checkpointing_plan import (
     reject_unplannable_run,
     resolve_largest_micro_batch_memory,
     resolve_layer_modes,
+    resolve_micro_batch_memory,
+    resolve_micro_batch_rows,
 )
+from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.moe.router_aux_gradient import install_router_aux_gradient
 from tests.common.gloo import run_gloo_ranks
 from tests.common.repo import load_script_module
@@ -377,6 +382,145 @@ def test_pricing_grows_activations_with_the_tokens_dense_scores_with_their_squar
     assert resolve_largest_micro_batch_memory(dataclasses.replace(step, peak=40 * gib), 2000).peak == 60 * gib
     dense = resolve_largest_micro_batch_memory(step, 2000, dense_attention=True)
     assert (dense.backward_peak, dense.layer_recompute_bytes, dense.peak) == (100 * gib, 8 * gib, 100 * gib)
+
+
+def test_pricing_shrinks_a_step_to_fewer_tokens_and_keeps_the_optimizer_phase():
+    gib = 2**30
+    step = StepMemory(
+        peak=50 * gib,
+        head_phase_peak=30 * gib,
+        backward_peak=40 * gib,
+        layer_recompute_bytes=2 * gib,
+        layer_input_bytes=gib,
+        reserved_peak=55 * gib,
+        non_torch_bytes=gib,
+        matmul_bytes=gib,
+        high_k_matmul_bytes=gib // 2,
+        resident_bytes=20 * gib,
+        micro_batch_tokens=1000,
+    )
+    half = resolve_micro_batch_memory(step, 500)
+    assert (half.head_phase_peak, half.backward_peak, half.micro_batch_tokens) == (25 * gib, 30 * gib, 500)
+    assert (half.layer_recompute_bytes, half.matmul_bytes, half.high_k_matmul_bytes) == (gib, gib // 2, gib // 4)
+    assert half.peak == 50 * gib and half.reserved_peak == 55 * gib
+    assert resolve_micro_batch_memory(dataclasses.replace(step, peak=40 * gib), 500).peak == 30 * gib
+    assert resolve_largest_micro_batch_memory(step, 500) == step
+
+
+def _plan_uncheckpointed_up_to(tokens: int):
+    """A plan keeping every layer uncheckpointed in a micro-batch of up to ``tokens``, past it fewer the more it holds."""
+    return lambda step: _modes(min(LAYERS, LAYERS * tokens // step.micro_batch_tokens))
+
+
+@pytest.mark.parametrize(
+    ("rows", "length", "uncheckpointed_tokens", "expected"),
+    [
+        (32, 1024, 19456, 19),
+        (32, 2048, 19456, 9),
+        (16, 4096, 19456, 4),
+        (4, 16384, 19456, 1),
+        (2, 32768, 19456, 1),
+        (16, 1024, 19456, None),
+        (1, 65536, 19456, None),
+        (64, 256, 4096, 32),
+        (32, 256, 4096, None),
+    ],
+    ids=[
+        "1024x32",
+        "2048x32",
+        "4096x16",
+        "16384x4",
+        "a-row-over-the-bound-recomputes-less",
+        "one-forward-fits",
+        "one-row",
+        "the-token-floor-recomputes-less",
+        "under-the-token-floor",
+    ],
+)
+def test_a_step_splits_into_the_largest_micro_batches_its_plan_keeps_uncheckpointed(
+    rows, length, uncheckpointed_tokens, expected
+):
+    """The most whole rows priced with every layer uncheckpointed; failing that, the fewest rows the token floor
+    allows when each of their layers recomputes no more than one forward's; one forward when that fits uncheckpointed,
+    no split exists, or nothing recomputes less."""
+    step = _memory(micro_batch_tokens=rows * length)
+    plan = _plan_uncheckpointed_up_to(uncheckpointed_tokens)
+    assert resolve_micro_batch_rows(step, rows, plan) == expected
+
+
+def test_a_split_that_recomputes_no_less_or_a_step_of_unequal_rows_keeps_one_forward():
+    step = _memory(micro_batch_tokens=2 * 32768)
+    assert resolve_micro_batch_rows(step, 2, lambda _step: _modes(0, 4, 4)) is None
+    unequal = _memory(micro_batch_tokens=2 * 32768 + 1)
+    assert resolve_micro_batch_rows(unequal, 2, _plan_uncheckpointed_up_to(1)) is None
+
+
+def _lora_with_chunked_loss():
+    """A LoRA run's shape on the tiny dense model: the chunked head loss on the frozen head, non-reentrant checkpoints."""
+    model = _tiny("dense")
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": False})
+    model.get_output_embeddings().requires_grad_(False)
+    assert install_chunked_head_loss(model, max_micro_batch_rows=None)
+    return get_peft_model(model, LoraConfig(r=8, target_modules=["q_proj", "v_proj", "gate_proj", "down_proj"]))
+
+
+def _drive_rows(callback, tracker, output_dir: str, steps: int, batch: int):
+    """:func:`_drive` on :func:`_lora_with_chunked_loss`: per step the loss and the plan, and the rows of each backbone
+    forward."""
+    gc.collect()
+    model = _lora_with_chunked_loss()
+    seen = []
+    hidden_state_backbone(model).register_forward_hook(lambda _module, _inputs, output: seen.append(output[0].size(0)))
+    optimizer = _optimizer(model)
+    args, state = _Args(output_dir), _State()
+    trace = []
+    for _ in range(steps):
+        callback.on_step_begin(args, state, None, model=model)
+        tracker.reset_peak()
+        with tracker:
+            ids = torch.randint(0, VOCAB, (batch, SEQ), generator=torch.Generator().manual_seed(state.global_step))
+            loss = model(input_ids=ids, labels=ids).loss
+            loss.backward()
+            callback.on_pre_optimizer_step(args, state, None)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+        state.global_step += 1
+        callback.on_step_end(args, state, None, model=model)
+        trace.append((loss.item(), callback.plan.layer_modes if callback.plan else None))
+    return trace, seen, model
+
+
+def test_a_step_its_one_forward_would_checkpoint_runs_as_micro_batches_measured_again(tmp_path, monkeypatch):
+    """A budget fitting every layer uncheckpointed at two rows a forward, not at four. Unset, the bound comes from the
+    measured step: from step 3 each step runs as two micro-batches of two rows, step 3 is measured, and its plan
+    keeps every layer uncheckpointed, with the one forward's losses. ``0`` keeps one forward and checkpoints."""
+    monkeypatch.setattr(plan_model, "MIN_SPLIT_TOKENS", SEQ)
+    monkeypatch.setenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, "0")
+    peaks = {
+        batch: predict_peak(_measured_model(_lora_with_chunked_loss(), _LiveBytes(), batch=batch)[2], ALL_UNCHECKED)
+        for batch in (2, 4)
+    }
+    assert peaks[4] > 1.2 * peaks[2]
+    # Between two rows' peak and three rows' (half way to four), so two rows are the most a micro-batch fits.
+    total_device_bytes = int((peaks[2] + (peaks[4] - peaks[2]) / 4) / DENSE_BUDGET_FRACTION)
+
+    def run(name: str):
+        tracker = _LiveBytes()
+        callback = GradientCheckpointingPlanCallback(
+            _CLEAN, total_device_bytes=total_device_bytes, step_rows=4, reader=_reader(tracker)
+        )
+        return _drive_rows(callback, tracker, str(tmp_path / name), 4, batch=4)
+
+    one_forward, one_forward_rows, model = run("one-forward")
+    assert find_planned_micro_batch_model(model) is None
+    assert one_forward_rows == [4] * 4 and one_forward[1][1] not in (None, ALL_UNCHECKED)
+    monkeypatch.delenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV)
+    split, split_rows, model = run("split")
+    assert vars(find_planned_micro_batch_model(model))["_halo_planned_micro_batch_tokens"] == 2 * SEQ
+    assert split_rows == [4, 4, 2, 2, 2, 2]
+    assert [modes for _, modes in split] == [None, None, ALL_UNCHECKED, ALL_UNCHECKED]
+    for (loss, _), (expected, _) in zip(split, one_forward, strict=True):
+        assert loss == pytest.approx(expected, rel=1e-5)
 
 
 def test_the_callback_plans_for_the_largest_micro_batch_it_is_given(tmp_path):

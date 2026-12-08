@@ -16,6 +16,7 @@ from dataclasses import field, make_dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from transformers.loss.loss_utils import ForCausalLMLoss
 
 from halo.env import env_flag
@@ -36,7 +37,8 @@ _NATIVE_LOSS_KWARGS = ("ignore_index", "shift_labels")
 MIN_LOGIT_CHUNKS = 8
 # The most tokens one forward of a labelled training forward runs: a micro-batch holding at least MIN_BOUNDS_PER_BATCH
 # such bounds of rows no longer than the bound runs as consecutive forward and backward passes of whole rows inside the
-# step (:func:`micro_batch_splits`, :class:`_MicroBatchedLoss`). Unset or 0: one forward, the model's own shape.
+# step (:func:`micro_batch_splits`, :class:`_MicroBatchedLoss`). 0: one forward, the model's own shape. Unset: the
+# checkpointing plan's bound (:func:`apply_planned_micro_batch_tokens`), one forward until it sets one.
 MICRO_BATCH_TOKENS_ENV = "HALO_SFT_MICRO_BATCH_TOKENS"
 # The fewest bounds' worth of tokens a batch must hold to run as micro-batches. Measured on the 30B LoRA row (one H200,
 # FP8 on, a bound of 4,096): every batch of 16,384 tokens or more won (1024x16, 2048x8, 4096x5: 1.07-1.10x), and no
@@ -49,6 +51,10 @@ MIN_BOUNDS_PER_BATCH = 4
 # libraries, the model, the trainer) with the GPU idle. ``0`` leaves the collector as it is.
 GC_FREEZE_ENV = "HALO_SFT_MICRO_BATCH_GC_FREEZE"
 GC_FREEZE = env_flag(GC_FREEZE_ENV, True)
+# The bound the checkpointing plan sets under an unset MICRO_BATCH_TOKENS_ENV, held on the model whose forward
+# :func:`install_chunked_head_loss` swaps; it needs no MIN_BOUNDS_PER_BATCH, as the plan splits only a step whose one
+# forward it would checkpoint.
+_PLANNED_TOKENS_ATTR = "_halo_planned_micro_batch_tokens"
 # Keyword arguments that hold one entry per row of the batch, sliced with the labels; a call passing any other tensor
 # (pixels, a cache, packed-sequence boundaries) runs as one forward.
 _ROW_KWARGS = ("input_ids", "inputs_embeds", "attention_mask", "position_ids", "token_type_ids")
@@ -76,6 +82,17 @@ def _chunk_loss(head: nn.Module, transform: HeadTransform, hidden: torch.Tensor,
     return cross_entropy_sum(logits, targets), correct
 
 
+def _can_use_supervised_flce(hidden: torch.Tensor, head: nn.Module, transform: HeadTransform) -> bool:
+    """Whether ``_SupervisedHeadLoss`` can run Liger's fused linear CE on supervised rows only (under v2)."""
+    return (
+        env_flag("HALO_QWEN3_FUSED_LORA_V2", False)
+        and hidden.is_cuda
+        and isinstance(head, nn.Linear)
+        and type(head).forward is nn.Linear.forward
+        and not (transform.logit_scale is not None and head.bias is not None)
+    )
+
+
 class _SupervisedHeadLoss(torch.autograd.Function):
     """The supervised rows' fp32 cross-entropy sum and argmax hits, each chunk's gradient to the hidden state taken in
     the same pass: two head GEMMs per supervised row (logits, then their gradient), where checkpointed chunks over every
@@ -85,6 +102,34 @@ class _SupervisedHeadLoss(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, rows, targets, scale, head, transform):
         chunk_rows, wants_grad = logit_chunk_rows(head.out_features), ctx.needs_input_grad[0]
+        if rows.numel() >= 2 * chunk_rows and _can_use_supervised_flce(hidden, head, transform):
+            part = hidden.index_select(0, rows).requires_grad_(wants_grad)
+            weight, bias = transform.kept_rows(head.weight, head.bias)
+            weight = weight.detach()
+            bias = None if bias is None else bias.detach()
+            with torch.enable_grad():
+                fused_h = transform.scale_hidden(part)
+                if transform.logit_scale is not None:
+                    fused_h = fused_h * transform.logit_scale
+                result = liger_fused_linear_cross_entropy(
+                    fused_h,
+                    weight,
+                    targets,
+                    bias,
+                    ignore_index=LABEL_IGNORE_INDEX,
+                    reduction="sum",
+                    softcap=transform.softcap,
+                    accum_dtype=torch.float32,
+                    return_predicted_tokens=True,
+                )
+            grads = torch.autograd.grad(result.loss, part, scale)[0] if wants_grad else None
+            total = result.loss.detach().to(torch.float32)
+            correct = (result.predicted_tokens == targets).sum()
+            ctx.mark_non_differentiable(correct)
+            ctx.save_for_backward(rows, grads, scale)
+            ctx.hidden_shape = hidden.shape
+            return total, correct
+
         grads = hidden.new_empty(rows.numel(), hidden.size(-1)) if wants_grad else None
         total = hidden.new_zeros((), dtype=torch.float32)
         correct = torch.zeros((), dtype=torch.long, device=hidden.device)
@@ -155,17 +200,32 @@ class _MicroBatchedLoss(torch.autograd.Function):
         sums: list[torch.Tensor | None] = [None] * len(parameters)
         total = scale.new_zeros(())
         correct = torch.zeros((), dtype=torch.long, device=scale.device)
+        use_foreach = env_flag("HALO_QWEN3_FUSED_LORA_V2", False)
         for score in micro_batches:
             with torch.enable_grad():
                 micro_sum, micro_correct = score()
             grads = torch.autograd.grad(micro_sum, parameters, scale, allow_unused=True)
-            for index, grad in enumerate(grads):
-                if grad is None:
-                    continue
-                if sums[index] is None:
-                    sums[index] = grad.to(torch.float32, copy=True)
-                else:
-                    sums[index].add_(grad)
+            if use_foreach:
+                dsts: list[torch.Tensor] = []
+                srcs: list[torch.Tensor] = []
+                for index, grad in enumerate(grads):
+                    if grad is None:
+                        continue
+                    if sums[index] is None:
+                        sums[index] = grad.to(torch.float32, copy=True)
+                    else:
+                        dsts.append(sums[index])
+                        srcs.append(grad)
+                if dsts:
+                    torch._foreach_add_(dsts, srcs)
+            else:
+                for index, grad in enumerate(grads):
+                    if grad is None:
+                        continue
+                    if sums[index] is None:
+                        sums[index] = grad.to(torch.float32, copy=True)
+                    else:
+                        sums[index].add_(grad)
             total, correct = total + micro_sum.detach(), correct + micro_correct
             del micro_sum, grads
         ctx.mark_non_differentiable(correct)
@@ -185,14 +245,18 @@ class _MicroBatchedLoss(torch.autograd.Function):
         return (None, None, *grads)
 
 
-def micro_batch_splits(micro_batch_tokens: int, batch_rows: int, length: int) -> list[tuple[int, int]] | None:
+def micro_batch_splits(
+    micro_batch_tokens: int, batch_rows: int, length: int, min_bounds: int | None = None
+) -> list[tuple[int, int]] | None:
     """The row ranges a batch of ``batch_rows`` rows of ``length`` tokens runs as under a bound of
     ``micro_batch_tokens`` tokens per forward, or None for one forward. One forward when the bound is unset, when one
     row is over it (a micro-batch could not get under it, and would give up the batch's larger GEMMs), or when the
-    batch holds fewer than :data:`MIN_BOUNDS_PER_BATCH` bounds' tokens (``HALO_SFT_MICRO_BATCH_MIN_BOUNDS`` overrides
-    it). Otherwise the fewest micro-batches of at most ``micro_batch_tokens // length`` rows, their sizes as equal as
-    whole rows allow. The rule is on tokens per forward and per batch, never on a batch's shape."""
-    min_bounds = int(os.environ.get(MIN_BOUNDS_PER_BATCH_ENV) or MIN_BOUNDS_PER_BATCH)
+    batch holds fewer than ``min_bounds`` bounds' tokens (unset: :data:`MIN_BOUNDS_PER_BATCH`, which
+    ``HALO_SFT_MICRO_BATCH_MIN_BOUNDS`` overrides). Otherwise the fewest micro-batches of at most
+    ``micro_batch_tokens // length`` rows, their sizes as equal as whole rows allow. The rule is on tokens per forward
+    and per batch, never on a batch's shape."""
+    if min_bounds is None:
+        min_bounds = int(os.environ.get(MIN_BOUNDS_PER_BATCH_ENV) or MIN_BOUNDS_PER_BATCH)
     if micro_batch_tokens <= 0 or length > micro_batch_tokens or batch_rows * length < min_bounds * micro_batch_tokens:
         return None
     count = -(-batch_rows // (micro_batch_tokens // length))
@@ -219,7 +283,9 @@ def micro_batch_forward_tokens(batch_tokens: int | None, batch_rows: int, length
     return batch_tokens * max(stop - start for start, stop in splits) // batch_rows
 
 
-def _micro_batch_rows(micro_batch_tokens: int, labels: torch.Tensor, kwargs: dict) -> list[tuple[int, int]] | None:
+def _micro_batch_rows(
+    micro_batch_tokens: int, labels: torch.Tensor, kwargs: dict, min_bounds: int | None = None
+) -> list[tuple[int, int]] | None:
     """The row ranges this labelled training forward runs as (:func:`micro_batch_splits`), else None: gradients are
     on, one process trains, and every tensor argument holds one entry per row."""
     if micro_batch_tokens <= 0 or labels.dim() != 2 or not torch.is_grad_enabled():
@@ -227,7 +293,7 @@ def _micro_batch_rows(micro_batch_tokens: int, labels: torch.Tensor, kwargs: dic
     distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
     if distributed and torch.distributed.get_world_size() > 1:
         return None
-    splits = micro_batch_splits(micro_batch_tokens, *labels.shape)
+    splits = micro_batch_splits(micro_batch_tokens, *labels.shape, min_bounds)
     if splits is None:
         return None
     for name, value in kwargs.items():
@@ -426,7 +492,11 @@ def _chunked_loss_forward(
     if _takes_native_forward(model, args, labels, kwargs):
         return forward(*args, **kwargs) if labels is None else forward(*args, labels=labels, **kwargs)
     targets = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].reshape(-1)
-    splits = _micro_batch_rows(micro_batch_tokens, labels, kwargs)
+    planned = vars(model).get(_PLANNED_TOKENS_ATTR)
+    if planned is None:
+        splits = _micro_batch_rows(micro_batch_tokens, labels, kwargs)
+    else:
+        splits = _micro_batch_rows(planned, labels, kwargs, min_bounds=1)
     dropout = None if splits is None else StockDropoutStream.for_model(model, labels.size(0))
     if dropout is not None:
         return _micro_batched_loss_forward(
@@ -484,10 +554,27 @@ def install_chunked_head_loss(
     except (TypeError, ValueError):
         return False
     forward = model.forward
-    micro_batch_tokens = int(os.environ.get(MICRO_BATCH_TOKENS_ENV) or 0)
+    micro_batch_tokens = os.environ.get(MICRO_BATCH_TOKENS_ENV)
+    if not micro_batch_tokens:
+        setattr(model, _PLANNED_TOKENS_ATTR, 0)
     model.forward = functools.update_wrapper(
-        functools.partial(_chunked_loss_forward, model, forward, transform, micro_batch_tokens, one_document_varlen),
+        functools.partial(
+            _chunked_loss_forward, model, forward, transform, int(micro_batch_tokens or 0), one_document_varlen
+        ),
         forward,
         updated=(),
     )
     return True
+
+
+def find_planned_micro_batch_model(model: nn.Module) -> nn.Module | None:
+    """The module of ``model`` whose labelled forward takes the checkpointing plan's micro-batch bound: the one
+    :func:`install_chunked_head_loss` swapped under an unset :data:`MICRO_BATCH_TOKENS_ENV`; None when there is none."""
+    return next((module for module in model.modules() if _PLANNED_TOKENS_ATTR in vars(module)), None)
+
+
+def apply_planned_micro_batch_tokens(model: nn.Module, tokens: int) -> None:
+    """Bound each later labelled forward of ``model`` (:func:`find_planned_micro_batch_model`'s) at ``tokens``: a batch
+    holding more, of rows no longer than that, runs as micro-batches of whole rows (:func:`micro_batch_splits`, with no
+    fewest count of bounds)."""
+    setattr(model, _PLANNED_TOKENS_ATTR, tokens)
