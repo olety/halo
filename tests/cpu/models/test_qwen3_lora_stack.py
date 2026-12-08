@@ -27,7 +27,7 @@ def _tiny_qwen3_lora(*, dtype: torch.dtype = torch.bfloat16):
         intermediate_size=256,
         num_hidden_layers=2,
         num_attention_heads=4,
-        num_key_value_heads=2,
+        num_key_value_heads=4,
         head_dim=32,
         rms_norm_eps=1e-6,
         hidden_act="silu",
@@ -59,7 +59,7 @@ def test_all_stack_switches_default_off(monkeypatch):
     assert not v2.v2_enabled()
     assert not block.qwen3_fused_lora_enabled()
     base, _ = _tiny_qwen3_lora(dtype=torch.float32)
-    assert chl.install_chunked_head_loss(base, max_micro_batch_rows=100_000)
+    assert chl.install_chunked_head_loss(base, max_micro_batch_rows=None)
     assert chl.find_planned_micro_batch_model(base) is None
 
 

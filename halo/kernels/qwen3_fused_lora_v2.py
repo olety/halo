@@ -594,12 +594,18 @@ def shared_philox_lora_a_bwd(
                 dws.append(torch.mm(gh2.t(), drop_x) if need_dw else None)
                 if need_dx:
                     dx_i = torch.ops.aten.native_dropout_backward(torch.mm(gh2, w), mask, 1.0 / (1.0 - p))
-                    dx = dx_i if dx is None else (dx + dx_i)
+                    if dx is None:
+                        dx = dx_i
+                    else:
+                        dx.add_(dx_i)
             else:
                 dws.append(torch.mm(gh2.t(), x) if need_dw else None)
                 if need_dx:
                     dx_i = torch.mm(gh2, w)
-                    dx = dx_i if dx is None else (dx + dx_i)
+                    if dx is None:
+                        dx = dx_i
+                    else:
+                        dx.add_(dx_i)
         return dx, tuple(dws)
 
     block_m = 64

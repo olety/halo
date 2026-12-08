@@ -92,6 +92,7 @@ def qwen3_fused_lora_enabled() -> bool:
     """Whether the Qwen3 fused LoRA block (v1 or v2) is enabled (default off)."""
     return env_flag(SWITCH, False) or v2_enabled()
 
+
 # At or above this many tokens in one forward, recompute LoRA dropout masks from Philox state instead of saving 7
 # drop_x + 7 bool masks per layer, letting 32k+ token steps keep far more layers uncheckpointed.
 RECOMPUTE_DROPOUT_MIN_TOKENS_SWITCH = "HALO_QWEN3_LORA_RECOMPUTE_DROPOUT_TOKENS"
