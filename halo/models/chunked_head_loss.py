@@ -20,6 +20,7 @@ from liger_kernel.transformers.functional import liger_fused_linear_cross_entrop
 from transformers.loss.loss_utils import ForCausalLMLoss
 
 from halo.env import env_flag
+from halo.kernels.fused_chunked_ce import fused_chunked_head_ce, supports_fused_chunked_ce
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform
 from halo.models.introspection.module_tree import find_module_path, hidden_state_backbone
@@ -35,6 +36,9 @@ _NATIVE_LOSS_KWARGS = ("ignore_index", "shift_labels")
 # chunks. Below it the logits plane is small and the chunks' own cost outweighs what freeing it buys; one run keeps
 # one head path, so a smaller micro-batch never meets a dense head the plan did not price.
 MIN_LOGIT_CHUNKS = 8
+# ``1`` replaces the chunk loop's fp32 cross-entropy and separate argmax with the fused in-place Triton kernel, drops
+# the ``MIN_LOGIT_CHUNKS`` install floor, and asks the backbone forward for zero logit positions. Read once at install.
+FUSED_CHUNKED_HEAD_LOSS_ENV = "HALO_FUSED_CHUNKED_HEAD_LOSS"
 # The most tokens one forward of a labelled training forward runs: a micro-batch holding at least MIN_BOUNDS_PER_BATCH
 # such bounds of rows no longer than the bound runs as consecutive forward and backward passes of whole rows inside the
 # step (:func:`micro_batch_splits`, :class:`_MicroBatchedLoss`). 0: one forward, the model's own shape. Unset: the
@@ -100,8 +104,28 @@ class _SupervisedHeadLoss(torch.autograd.Function):
     autograd's own when the loss's gradient is one (backward multiplies by 1.0); any other gradient rescales it."""
 
     @staticmethod
-    def forward(ctx, hidden, rows, targets, scale, head, transform):
+    def forward(ctx, hidden, rows, targets, scale, head, transform, fused=False):
         chunk_rows, wants_grad = logit_chunk_rows(head.out_features), ctx.needs_input_grad[0]
+        if fused and supports_fused_chunked_ce(hidden, head):
+            weight, bias = transform.kept_rows(head.weight, head.bias)
+            total, correct, grads = fused_chunked_head_ce(
+                hidden,
+                rows,
+                targets,
+                scale,
+                weight,
+                bias,
+                hidden_scale=transform.hidden_scale,
+                logit_scale=transform.logit_scale,
+                softcap=transform.softcap,
+                wants_grad=wants_grad,
+                ignore_index=LABEL_IGNORE_INDEX,
+            )
+            ctx.mark_non_differentiable(correct)
+            ctx.save_for_backward(rows, grads, scale)
+            ctx.hidden_shape = hidden.shape
+            return total, correct
+
         if rows.numel() >= 2 * chunk_rows and _can_use_supervised_flce(hidden, head, transform):
             part = hidden.index_select(0, rows).requires_grad_(wants_grad)
             weight, bias = transform.kept_rows(head.weight, head.bias)
@@ -149,7 +173,7 @@ class _SupervisedHeadLoss(torch.autograd.Function):
     def backward(ctx, grad_total, _grad_correct):
         rows, grads, scale = ctx.saved_tensors
         hidden_grad = grads.new_zeros(ctx.hidden_shape).index_copy_(0, rows, grads * (grad_total / scale))
-        return hidden_grad, None, None, None, None, None
+        return hidden_grad, None, None, None, None, None, None
 
 
 def _takes_native_forward(model: nn.Module, args: tuple, labels, kwargs: dict) -> bool:
@@ -350,8 +374,9 @@ def _backbone(model: nn.Module) -> nn.Module:
     return backbone
 
 
-def _backbone_hidden(model: nn.Module, forward: Callable, kwargs: dict):
-    """The model's own forward for its backbone with one position of logits, and its last hidden state as rows."""
+def _backbone_hidden(model: nn.Module, forward: Callable, kwargs: dict, *, zero_logits: bool = False):
+    """The model's own forward for its backbone with one (or zero under ``zero_logits``) position of logits, and its
+    last hidden state as rows."""
     captured = {}
 
     def keep_last_hidden_state(_module, _inputs, output) -> None:
@@ -359,7 +384,7 @@ def _backbone_hidden(model: nn.Module, forward: Callable, kwargs: dict):
 
     hook = _backbone(model).register_forward_hook(keep_last_hidden_state)
     try:
-        outputs = forward(**{**kwargs, "logits_to_keep": 1})
+        outputs = forward(**{**kwargs, "logits_to_keep": slice(0, 0) if zero_logits else 1})
     finally:
         hook.remove()
     return outputs, captured["hidden"].reshape(-1, captured["hidden"].size(-1))
@@ -412,6 +437,7 @@ def _micro_batched_loss_forward(
     kwargs: dict,
     dropout: StockDropoutStream,
     one_document_varlen: bool,
+    fused: bool,
 ):
     """:func:`_chunked_loss_forward`'s loss and token accuracy for a batch run as micro-batches of
     whole rows ``splits`` (:class:`_MicroBatchedLoss`). The denominator is the whole batch's, so the loss
@@ -452,12 +478,12 @@ def _micro_batched_loss_forward(
                     for name, value in kwargs.items()
                 } | varlen_set
                 dropout.micro_batch(start, stop)
-                outputs, hidden = _backbone_hidden(model, forward, micro)
+                outputs, hidden = _backbone_hidden(model, forward, micro, zero_logits=fused)
                 outputs_type.append(type(outputs))
                 count = sum(row_counts()[start:stop])
                 rows = torch.nonzero_static(supervised[start:stop].reshape(-1), size=count).squeeze(1)
                 micro_targets = targets[start * length : stop * length]
-                return _SupervisedHeadLoss.apply(hidden, rows, micro_targets[rows], scale, head, transform)
+                return _SupervisedHeadLoss.apply(hidden, rows, micro_targets[rows], scale, head, transform, fused)
 
             yield score
 
@@ -477,15 +503,16 @@ def _chunked_loss_forward(
     transform: HeadTransform,
     micro_batch_tokens: int,
     one_document_varlen: bool,
+    fused: bool,
     *args,
     labels=None,
     **kwargs,
 ):
-    """A labelled training forward runs the model's own forward for its backbone with one position of logits, then
-    scores the next-token loss as ``ForCausalLMLoss`` does (a sum over ``num_items_in_batch`` when given, else the
-    mean) and the token accuracy over the supervised positions only. Their count is the one value read back to the
-    host, its copy queued ahead of the backbone, so the host never waits for the backbone's forward. A batch the
-    ``micro_batch_tokens`` bound splits runs as micro-batches of whole rows (:func:`micro_batch_splits`) when
+    """A labelled training forward runs the model's own forward for its backbone with one position of logits (zero when
+    ``fused``), then scores the next-token loss as ``ForCausalLMLoss`` does (a sum over ``num_items_in_batch`` when
+    given, else the mean) and the token accuracy over the supervised positions only. Their count is the one value read
+    back to the host, its copy queued ahead of the backbone, so the host never waits for the backbone's forward. A batch
+    the ``micro_batch_tokens`` bound splits runs as micro-batches of whole rows (:func:`micro_batch_splits`) when
     its dropout can keep the one forward's stream (:class:`StockDropoutStream`), a one-row micro-batch of one document
     with its varlen set under ``one_document_varlen``. Any other call
     (:func:`_takes_native_forward`) is the model's own, with its arguments as given."""
@@ -500,11 +527,11 @@ def _chunked_loss_forward(
     dropout = None if splits is None else StockDropoutStream.for_model(model, labels.size(0))
     if dropout is not None:
         return _micro_batched_loss_forward(
-            model, forward, transform, splits, labels, targets, kwargs, dropout, one_document_varlen
+            model, forward, transform, splits, labels, targets, kwargs, dropout, one_document_varlen, fused
         )
     supervised = targets != LABEL_IGNORE_INDEX
     supervised_count = _queue_count_to_host(supervised)
-    outputs, hidden = _backbone_hidden(model, forward, kwargs)
+    outputs, hidden = _backbone_hidden(model, forward, kwargs, zero_logits=fused)
     # nonzero's rows in its order, sized by the count already on the host: finding them syncs nothing.
     rows = torch.nonzero_static(supervised, size=supervised_count()).squeeze(1).to(hidden.device)
     targets = targets.to(hidden.device)
@@ -515,7 +542,7 @@ def _chunked_loss_forward(
         denominator = denominator.to(hidden.device)
     scale = torch.ones((), dtype=torch.float32, device=hidden.device) / denominator
     head = model.get_output_embeddings()
-    loss_sum, correct = _SupervisedHeadLoss.apply(hidden, rows, targets[rows], scale, head, transform)
+    loss_sum, correct = _SupervisedHeadLoss.apply(hidden, rows, targets[rows], scale, head, transform, fused)
     return _with_token_accuracy(type(outputs))(
         **{
             **outputs,
@@ -544,8 +571,9 @@ def install_chunked_head_loss(
     head = model.get_output_embeddings()
     if head is None or not hasattr(head, "out_features") or model.loss_function is not ForCausalLMLoss:
         return False
+    fused = env_flag(FUSED_CHUNKED_HEAD_LOSS_ENV, False)
     floor_rows = MIN_LOGIT_CHUNKS * logit_chunk_rows(head.out_features)
-    if max_micro_batch_rows is not None and max_micro_batch_rows < floor_rows:
+    if not fused and max_micro_batch_rows is not None and max_micro_batch_rows < floor_rows:
         return False
     if not {"labels", "logits_to_keep"} <= inspect.signature(model.forward).parameters.keys():
         return False
@@ -559,7 +587,7 @@ def install_chunked_head_loss(
         setattr(model, _PLANNED_TOKENS_ATTR, 0)
     model.forward = functools.update_wrapper(
         functools.partial(
-            _chunked_loss_forward, model, forward, transform, int(micro_batch_tokens or 0), one_document_varlen
+            _chunked_loss_forward, model, forward, transform, int(micro_batch_tokens or 0), one_document_varlen, fused
         ),
         forward,
         updated=(),

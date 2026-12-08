@@ -10,7 +10,7 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
-from halo.kernels import logprobs
+from halo.kernels import fused_chunked_ce, logprobs
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, cross_entropy_sum
 from halo.models import chunked_head_loss, micro_batch_dropout
 from halo.models.chunked_head_loss import install_chunked_head_loss
@@ -633,6 +633,51 @@ def test_the_backbone_is_looked_up_once_per_model_and_read_along_its_path(monkey
     assert chunked_head_loss._backbone(model) is replacement and len(lookups) == 1
     replacement.__class__ = type("Wrapped", (type(replacement),), {})
     assert chunked_head_loss._backbone(model) is replacement and len(lookups) == 2
+
+
+def test_fused_chunk_rows_bounds_memory_and_aligns_to_128():
+    assert fused_chunked_ce.resolve_fused_chunk_rows(151936, 2) == 2048
+    assert fused_chunked_ce.resolve_fused_chunk_rows(262144, 2) == 1152
+    assert fused_chunked_ce.resolve_fused_chunk_rows(201088, 2) == 1536
+    for vocab in (128, 32000, 151936, 201088, 262144):
+        rows = fused_chunked_ce.resolve_fused_chunk_rows(vocab, 2)
+        assert rows >= 1 and rows * vocab * 2 <= fused_chunked_ce.MAX_LOGIT_CHUNK_BYTES
+        if rows >= 128:
+            assert rows % 128 == 0
+
+
+def test_fused_switch_removes_chunk_floor_and_skips_backbone_head_row(monkeypatch):
+    """Under HALO_FUSED_CHUNKED_HEAD_LOSS=1 the MIN_LOGIT_CHUNKS floor is dropped, logits_to_keep=slice(0, 0)
+    avoids the wasted backbone head row, and loss, gradients and token accuracy match the model's own forward on both
+    qwen3 and muse_glimmer; off, the floor and 1-row backbone call stay unchanged."""
+    for family in sorted(FAMILIES):
+        reference = _model(family)
+        ids, labels, supervised = _batch(reference)
+        expected, expected_grads = _loss_and_grads(reference, ids, labels, supervised, loss_weight=0.3)
+
+        # Default (switch off): floor refuses a tiny micro-batch bound.
+        monkeypatch.delenv(chunked_head_loss.FUSED_CHUNKED_HEAD_LOSS_ENV, raising=False)
+        off_model = _model(family)
+        assert not install_chunked_head_loss(off_model, max_micro_batch_rows=1)
+
+        # Switch on: installs at max_micro_batch_rows=1 and projects zero rows in the backbone call.
+        monkeypatch.setenv(chunked_head_loss.FUSED_CHUNKED_HEAD_LOSS_ENV, "1")
+        on_model = _model(family)
+        assert install_chunked_head_loss(on_model, max_micro_batch_rows=1)
+        head_rows = []
+        on_model.get_output_embeddings().register_forward_hook(
+            lambda _m, inp, _out, acc=head_rows: acc.append(inp[0].shape[:-1].numel())
+        )
+        outputs, grads = _loss_and_grads(on_model, ids, labels, supervised, loss_weight=0.3)
+        assert head_rows[0] == 0 and sum(head_rows) == supervised
+        torch.testing.assert_close(outputs.loss, expected.loss, rtol=1e-5, atol=1e-6)
+        assert outputs.logits is None
+        targets = labels[:, 1:]
+        hits = (expected.logits[:, :-1].argmax(dim=-1) == targets) & (targets != LABEL_IGNORE_INDEX)
+        torch.testing.assert_close(outputs.token_accuracy, hits.sum() / supervised)
+        assert grads and grads.keys() == expected_grads.keys()
+        for name, grad in grads.items():
+            torch.testing.assert_close(grad, expected_grads[name], rtol=1e-4, atol=1e-6, msg=name)
 
 
 if __name__ == "__main__":
