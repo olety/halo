@@ -82,6 +82,11 @@ from halo.models.attention.tree import (
 from halo.models.chunked_head_loss import install_chunked_head_loss
 from halo.models.fused_lora_block import install_fused_lora_blocks
 from halo.models.qwen3_fused_lora_block import install_qwen3_fused_lora_blocks, is_qwen3_text_model
+from halo.models.qwen3_host_collapse import (
+    host_collapse_enabled,
+    install_qwen3_host_collapse,
+    install_qwen3_trainer_host_collapse,
+)
 from halo.models.streamed_lora_linear import install_streamed_lora_linears
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
@@ -610,8 +615,33 @@ def main():
         callbacks=callbacks,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
+    # Opt-in full-step host collapse for single-GPU Qwen3 LoRA (off by default: unchanged head).
+    qwen3_host_collapsed = False
+    if (
+        host_collapse_enabled()
+        and model_config.use_peft
+        and not fused_lora_block
+        and torch.cuda.is_available()
+        and not sft_config.use_cpu
+        and get_global_world_size() == 1
+        and not (parallelism_config.is_cp_mode or parallelism_config.is_tp_mode or parallelism_config.is_pp_mode)
+        and not (sft_config.deepspeed or sft_config.fsdp)
+        and args.mtp_head_request is None
+        and not args.tree_packing
+    ):
+        hc_runner, hc_refusal = install_qwen3_host_collapse(trainer.model)
+        if hc_runner is not None:
+            install_qwen3_trainer_host_collapse(trainer, hc_runner)
+            qwen3_host_collapsed = True
+            if is_global_main_process():
+                logger.info(
+                    f"SFT installed Qwen3 host collapse ({len(hc_runner.plans)} layers, "
+                    f"{len(hc_runner.trainable_params)} LoRA params, graph_max_tokens={hc_runner.graph_max_tokens})."
+                )
+        elif is_global_main_process():
+            logger.info(f"SFT skipped Qwen3 host collapse: {hc_refusal}.")
     # After the wrap, where the fused block does not run: PEFT's LoRA linears exist only now.
-    if model_config.use_peft and not fused_lora_block:
+    if model_config.use_peft and not fused_lora_block and not qwen3_host_collapsed:
         installed, fp8, refused = install_streamed_lora_linears(trainer.model, tokens_per_forward=tokens_per_forward)
         if is_global_main_process() and (installed or refused):
             logger.info(
