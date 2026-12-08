@@ -3,9 +3,11 @@
 
 import logging
 
+import torch
 from trl import SFTConfig
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
+from halo.callbacks.media_tower_offload import MediaTowerOffloadCallback
 from halo.callbacks.mtp import MtpAcceptanceGate
 from halo.callbacks.token_mix_checkpoint import TokenMixCheckpointCallback
 from halo.config_validation import reject_non_default_args
@@ -15,9 +17,11 @@ from halo.configs.sft import TREE_PACKING_FIELDS, SFTScriptArguments
 from halo.data.collators.collator_rules import (
     evaluation_batch_size,
     has_dense_kernel_row_refusal,
+    rank_micro_batch_tokens,
     reject_context_parallel_packing,
     reject_multi_document_rows,
     resolve_multi_document_mode,
+    supports_one_document_varlen_set,
 )
 from halo.data.collators.factory import select_data_collator
 from halo.data.collators.tree_packing import DataCollatorWithTreePacking
@@ -63,6 +67,7 @@ from halo.entrypoints.script import (
     with_distributed_teardown,
 )
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
+from halo.model_loading.liger.dispatch import fused_loss_applied
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
@@ -75,9 +80,12 @@ from halo.models.attention.tree import (
     resolve_tree_full_form,
     resolve_tree_plan_options,
 )
+from halo.models.chunked_head_loss import install_chunked_head_loss
+from halo.models.fused_lora_block import install_fused_lora_blocks
+from halo.models.streamed_lora_linear import install_streamed_lora_linears
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
     reject_unsupported_mtp_options,
@@ -442,6 +450,55 @@ def main():
     tokenizer = apply_max_length(sft_config, args, model, policy.tokenizer)
     processing_class = install_resolved_tokenizer(policy.processing_class, tokenizer)
     apply_text_path_padding_side(tokenizer, is_vlm)
+    # Without Liger's fused linear cross-entropy (Liger off, or a family whose head it cannot take) the loss would
+    # build the whole [tokens, vocab] logits plane. CP, TP and PP score the loss their own way, and an MTP head adds its
+    # term from the labels the forward is called with. Installed before the adapters wrap the model, once max_length is
+    # resolved: the micro-batch bound, padding included, picks the run's one head path.
+    padded_length, multiple = sft_config.max_length, sft_config.pad_to_multiple_of
+    if padded_length and multiple:
+        padded_length = -(-padded_length // multiple) * multiple
+    max_micro_batch_rows = rank_micro_batch_tokens(sft_config.per_device_train_batch_size, padded_length, 1)
+    if (
+        not (sft_config.use_liger_kernel and fused_loss_applied(model.config))
+        and torch.cuda.is_available()
+        and not sft_config.use_cpu
+        and not (parallelism_config.is_cp_mode or parallelism_config.is_tp_mode or parallelism_config.is_pp_mode)
+        and args.mtp_head_request is None
+        and install_chunked_head_loss(
+            model,
+            max_micro_batch_rows=max_micro_batch_rows,
+            one_document_varlen=supports_one_document_varlen_set(model.config),
+        )
+        and is_global_main_process()
+    ):
+        logger.info(
+            f"SFT scores a labelled training forward's loss over the head's logits in row chunks: a micro-batch holds "
+            f"up to {max_micro_batch_rows} rows; a head with a trainable parameter keeps the dense loss."
+        )
+    # Before the adapters wrap the model: the block packs the frozen attention input weights now, and each layer reads
+    # its adapters at its first call and reports to one log line per model.
+    fused_lora_block = False
+    tokens_per_forward = (
+        sft_config.max_length * sft_config.per_device_train_batch_size if sft_config.max_length else None
+    )
+    if args.fused_lora_block != "off" and model_config.use_peft:
+        if not torch.cuda.is_available() or sft_config.use_cpu:
+            refusal = "it runs on CUDA only"
+        elif parallelism_config.is_cp_mode or parallelism_config.is_tp_mode or parallelism_config.is_pp_mode:
+            refusal = "it runs without CP, TP or PP"
+        elif sft_config.deepspeed or sft_config.fsdp:
+            refusal = "it runs without DeepSpeed or the trainer's FSDP"
+        else:
+            refusal = install_fused_lora_blocks(
+                model, use_liger_kernel=sft_config.use_liger_kernel, tokens_per_forward=tokens_per_forward
+            )
+        fused_lora_block = refusal is None
+        if is_global_main_process():
+            logger.info(
+                "SFT installs the fused LoRA block on each Muse Glimmer text decoder layer."
+                if refusal is None
+                else f"SFT keeps the model's own decoder layers, without the fused LoRA block: {refusal}."
+            )
 
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
     apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm)
@@ -511,9 +568,22 @@ def main():
         generate_callback=generate_callback,
         packed_rows=_packs_rows(sft_config, metadata),
         multimodal_rows=is_vlm,
+        # No row passes max_length: tokenization drops a longer raw row, and a pre-processed corpus must be baked at
+        # the run's max_length (verify_preprocessed_dataset). A token window keeps its own length.
+        sized_rows=not token_run,
     )
     if token_run:
         callbacks.append(TokenMixCheckpointCallback(token_mix.fingerprint()))
+    # No text batch reaches a composite's towers. A generation reads model.device, which is their first parameter's.
+    if (
+        not is_vlm
+        and generate_callback is None
+        and torch.cuda.is_available()
+        and not sft_config.use_cpu
+        and get_global_world_size() == 1
+        and not (sft_config.deepspeed or sft_config.fsdp)
+    ):
+        callbacks.append(MediaTowerOffloadCallback(model))
     if args.gates_mtp_acceptance:
         # The baseline: a resume scores the head it restored too, and the gate reads the log's first reading.
         sft_config.eval_on_start = True
@@ -534,6 +604,14 @@ def main():
         callbacks=callbacks,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
+    # After the wrap, where the fused block does not run: PEFT's LoRA linears exist only now.
+    if model_config.use_peft and not fused_lora_block:
+        installed, refused = install_streamed_lora_linears(trainer.model, tokens_per_forward=tokens_per_forward)
+        if is_global_main_process() and (installed or refused):
+            logger.info(
+                f"SFT streams the LoRA up projection on {installed} LoRA linears"
+                f"{'; PEFT forward: ' if refused else '.'}{'; '.join(refused[:3])}"
+            )
     run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])
 
 

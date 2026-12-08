@@ -98,6 +98,7 @@ changes.
 | `halo/models/introspection/unwrapping.py`, `halo/models/introspection/param_roles.py`, `halo/models/introspection/model_classes.py` | `agent-docs/reference/checkpoints.md`, `agent-docs/optimization/peft.md` |
 | `halo/models/introspection/module_tree.py` | `agent-docs/parallelism/data-parallelism.md` |
 | `halo/models/peft_adapters.py`, `halo/models/peft_targets.py`, `halo/distributed/lora_fold.py` | `agent-docs/optimization/peft.md` |
+| `halo/models/chunked_head_loss.py` | `agent-docs/reference/trainer-architecture.md` |
 | `halo/models/head_transform.py` | `agent-docs/models/adding-a-model.md`, `agent-docs/training-methods/async-grpo/performance.md`, `agent-docs/parallelism/pipeline-parallelism.md` |
 | `halo/models/media_placeholders.py` | `agent-docs/parallelism/pipeline-parallelism.md`; a model type declared there also that family's `agent-docs/models/` page where PP loads it |
 | `halo/trainers/full_logits_memory.py` | `agent-docs/training-methods/async-grpo/performance.md`, `agent-docs/training-methods/distillation/teacher-distillation.md`, `agent-docs/training-methods/distillation/self-distillation.md` |

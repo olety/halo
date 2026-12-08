@@ -3,7 +3,7 @@ training and datatrove token sources."""
 
 from collections.abc import Mapping
 from dataclasses import MISSING, dataclass, field, fields
-from typing import Any, ClassVar, get_args
+from typing import Any, ClassVar, Literal, get_args
 
 from halo.config_validation import (
     ValidatedConfig,
@@ -336,6 +336,25 @@ class SFTScriptArguments(
             "Requires train_on_completions_only=True."
         },
     )
+    fused_lora_block: Literal["off", "auto"] = field(
+        default="auto",
+        metadata={
+            "help": "auto: a Muse Glimmer LoRA run with Liger off, on CUDA without CP, TP, PP, DeepSpeed or the "
+            "trainer's FSDP, with at least HALO_FUSED_LORA_BLOCK_MIN_TOKENS (2048) tokens per forward (max_length x "
+            "per-device batch), runs each text decoder layer as the fused LoRA block (install_fused_lora_blocks): the "
+            "layer's eager norms, QK norm and RoPE, output gate, SwiGLU and residual sums as Triton kernels, each "
+            "adapter's term added in its base GEMM's epilogue, the frozen q, k, v and attention gate weights packed "
+            "for one input-gradient GEMM; the adapters, their dropout and the checkpointing plan are unchanged. A "
+            "layer whose adapters it does not reproduce (DoRA, a LoRA bias, several active adapters, a trained base "
+            "weight) keeps its own forward. off: the model's own layers."
+        },
+    )
+
+    def __post_init__(self) -> None:
+        # A head-only fit's frozen trunk holds no graph for a checkpointing plan to measure.
+        if self.mtp_train_scope == "head_only" and self.gradient_checkpointing_plan == "auto_if_eligible":
+            self.gradient_checkpointing_plan = "off"
+        super().__post_init__()
 
     def _validate_fields(self) -> None:
         super()._validate_fields()

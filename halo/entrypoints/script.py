@@ -215,10 +215,12 @@ def configure_balancing_and_build_callbacks(
     max_seq_len: int | None = None,
     packed_rows: bool = False,
     multimodal_rows: bool = False,
+    sized_rows: bool = False,
     teacher_is_student_checkpoint: bool = False,
 ) -> list:
     """COLLECTIVE. Configure MoE balancing for ``context.trainer_cls``'s loss and weight-sync capabilities, then build
-    the callback roster, the checkpointing plan last. ``packed_rows`` and ``multimodal_rows`` describe the collator.
+    the callback roster, the checkpointing plan last. ``packed_rows`` and ``multimodal_rows`` describe the collator,
+    ``sized_rows`` a script that drops every row over ``max_length``.
     ``teacher_is_student_checkpoint`` warns on a resolved bias update, ``auto`` included."""
     balancing_mode = configure_moe_balancing(
         args,
@@ -238,17 +240,25 @@ def configure_balancing_and_build_callbacks(
         generate_callback=generate_callback,
         max_seq_len=max_seq_len,
     )
-    if args.gradient_checkpointing_plan == "auto":
-        callbacks.append(
-            build_gradient_checkpointing_plan_callback(
-                training_config,
-                model,
-                context.parallelism_config,
-                context.trainer_cls,
-                packed_rows=packed_rows,
-                multimodal_rows=multimodal_rows,
-            )
+    # The default reaches only a checkpointed run whose rows are packed or bounded by max_length; every other run
+    # trains as under off and runs no plan code.
+    if args.gradient_checkpointing_plan == "auto" or (
+        args.gradient_checkpointing_plan == "auto_if_eligible"
+        and (packed_rows or sized_rows)
+        and training_config.gradient_checkpointing
+    ):
+        plan_callback = build_gradient_checkpointing_plan_callback(
+            training_config,
+            model,
+            context.parallelism_config,
+            context.trainer_cls,
+            packed_rows=packed_rows,
+            multimodal_rows=multimodal_rows,
+            sized_rows=sized_rows,
+            refuse_unplannable=args.gradient_checkpointing_plan == "auto",
         )
+        if plan_callback is not None:
+            callbacks.append(plan_callback)
     return callbacks
 
 

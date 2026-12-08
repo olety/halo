@@ -19,12 +19,14 @@ from halo.subclass_registry import build_class_claim_map
 
 @dataclass(frozen=True)
 class HeadTransform:
-    """``softcap(logit_scale · head(hidden_scale · hidden))`` over the first ``vocab_size`` columns; ``None`` skips."""
+    """``softcap(logit_scale · head(hidden_scale · hidden))`` over the first ``vocab_size`` columns; ``None`` skips.
+    ``fp32_logits``: the forward casts the head's output to fp32 before it scales and caps it."""
 
     hidden_scale: float | None = None
     logit_scale: float | None = None
     softcap: float | None = None
     vocab_size: int | None = None
+    fp32_logits: bool = False
 
     def scale_hidden(self, hidden: torch.Tensor) -> torch.Tensor:
         return hidden if self.hidden_scale is None else hidden * self.hidden_scale
@@ -39,6 +41,8 @@ class HeadTransform:
         logits = head(self.scale_hidden(hidden))
         if self.vocab_size is not None:
             logits = logits[..., : self.vocab_size]
+        if self.fp32_logits:
+            logits = logits.float()
         return self.scale_logits(logits)
 
     def scale_logits(self, logits: torch.Tensor) -> torch.Tensor:
@@ -76,7 +80,7 @@ class InklingHeadTransform(HeadTransformSpec):
 
 
 class Inkling2HeadTransform(HeadTransformSpec):
-    """``final_logit_softcapping`` caps the logits; the padded vocabulary columns are cut off."""
+    """``final_logit_softcapping`` caps the logits in fp32; the padded vocabulary columns are cut off."""
 
     HF_MODULE_NAMES = (
         "Inkling2ForCausalLM",
@@ -88,7 +92,9 @@ class Inkling2HeadTransform(HeadTransformSpec):
     @classmethod
     def transform(cls, config) -> HeadTransform:
         text = text_config(config)
-        return HeadTransform(softcap=text.final_logit_softcapping, vocab_size=text.unpadded_vocab_size)
+        return HeadTransform(
+            softcap=text.final_logit_softcapping, vocab_size=text.unpadded_vocab_size, fp32_logits=True
+        )
 
 
 class CohereHeadTransform(HeadTransformSpec):

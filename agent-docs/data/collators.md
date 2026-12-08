@@ -118,14 +118,19 @@ one the route builds without it. With neither packing nor completion masking the
 and `pad_to_multiple_of`. Where the set does not apply it returns `None` there and TRL builds its own.
 
 The set is handed on FA2, FA3 and FA4 only. It is not handed to a model whose GatedDeltaNet layers read it too
-(Qwen3.5/3.6, Qwen3-Next), since the delta rule would take its varlen path, or whose attention FA4's varlen kernels
-refuse (`fa4_varlen_refusal`: Gemma 2's softcap, whose one-document rows keep FA4's dense kernel).
+(Qwen3.5/3.6, Qwen3-Next), since the delta rule would take its varlen path. Nor is it handed to a model whose attention
+FA4's varlen kernels refuse (`fa4_varlen_refusal`: Gemma 2's softcap, whose one-document rows keep FA4's dense kernel).
 `supports_one_document_varlen_set` in `collator_rules.py` is the rule. It is never handed under CP, where Ulysses
 passes its own `cu_seqlens`, or PP, where each stage builds the set of its packed microbatches. Teacher distillation
 does not take it either, because its batch also reaches the teacher.
 
 A batch of several rows or a padded one keeps transformers' mask path, and a multi-document packed row the set of its
-documents. A remote-code forward declaring no `**kwargs` raises on the set at the first step, as it does on a packed
+documents. Under `HALO_SFT_MICRO_BATCH_TOKENS` a batch of several rows can run as micro-batches of one row each. The
+chunked head loss hands such a micro-batch the same set when its row is one document without padding, and one host
+read before the first micro-batch tells the rows apart. `scripts/training/sft.py` turns this on with
+`install_chunked_head_loss(one_document_varlen=...)`, from `supports_one_document_varlen_set`. Without the set, flash
+attention tests the row for packing in every layer, and each test reads back to the host: 260 reads a step at 4096x5
+on the 30B LoRA row. A remote-code forward declaring no `**kwargs` raises on the set at the first step, as it does on a packed
 row's.
 
 ### Offline GRPO

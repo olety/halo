@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from torch.autograd import Function
 
 from halo.kernels.grouped_mm import grouped_mm_grads
+from halo.kernels.inkling2_fused import inkling2_fast_path_enabled
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.spec import QuantFormat
@@ -32,6 +33,21 @@ _DEQUANT_EXPERT_CHUNK = 4
 
 # (format, K) of the CUDA banks already reported on the eager path.
 _eager_cuda_banks_warned: set[tuple[QuantFormat, int]] = set()
+# Minimum free GPU memory kept above a recompute-cached dequantized bank so batch: max never OOMs.
+_RECOMPUTE_BANK_HEADROOM_BYTES = 10 * 2**30
+_device_total_memory: dict[int, int] = {}
+
+
+def _has_recompute_bank_headroom(weight: torch.Tensor) -> bool:
+    """Whether holding ``weight`` across one checkpointed layer's recompute-to-backward leaves safety headroom."""
+    if not weight.is_cuda:
+        return False
+    idx = weight.device.index if weight.device.index is not None else torch.cuda.current_device()
+    total = _device_total_memory.get(idx)
+    if total is None:
+        total = torch.cuda.get_device_properties(idx).total_memory
+        _device_total_memory[idx] = total
+    return (total - torch.cuda.memory_allocated(idx)) > weight.nbytes + _RECOMPUTE_BANK_HEADROOM_BYTES
 
 
 @dataclass(frozen=True)
@@ -145,13 +161,28 @@ class _FrozenBankGroupedMM(Function):
     def forward(ctx, mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank) -> torch.Tensor:
         offs = None if offs is None else offs.to(torch.int32)
         ctx.bank = bank
-        ctx.save_for_backward(offs)
-        return F.grouped_mm(mat_a, bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2), offs=offs)
+        weight = bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2)
+        if (
+            inkling2_fast_path_enabled()
+            and ctx.needs_input_grad[0]
+            and torch._C._current_graph_task_id() != -1
+            and _has_recompute_bank_headroom(weight)
+        ):
+            ctx.save_for_backward(offs, weight)
+        else:
+            ctx.save_for_backward(offs)
+        return F.grouped_mm(mat_a, weight, offs=offs)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        (offs,) = ctx.saved_tensors
-        weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
+        saved = ctx.saved_tensors
+        offs = saved[0]
+        if len(saved) == 2:
+            weight = saved[1]
+            if weight.dtype != grad_output.dtype:
+                weight = weight.to(grad_output.dtype)
+        else:
+            weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
         grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=ctx.needs_input_grad[0], needs_b=False)
         return grad_a, None, None
 

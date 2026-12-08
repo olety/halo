@@ -49,6 +49,14 @@ def evaluation_batch_size(training_args) -> int:
     return training_args.per_device_eval_batch_size if training_args.eval_strategy != "no" else 0
 
 
+def rank_micro_batch_tokens(per_device_batch_size: int, max_length: int | None, cp_size: int) -> int | None:
+    """The most tokens one rank's micro-batch holds: ``per_device_batch_size`` rows of ``max_length``, the sequence
+    split over the CP group; None without a positive ``max_length`` (it resolves after the model load)."""
+    if not isinstance(max_length, int) or max_length <= 0:
+        return None
+    return per_device_batch_size * max_length // cp_size
+
+
 def reject_fa4_varlen_training(model_config, *, varlen_rows: bool, attn_impl: str | None = None) -> None:
     """Refuse FA4 on batches reaching its varlen call when the model's attention needs what those kernels are not
     validated with. ``attn_impl`` is the backend the load resolves, read off ``model_config`` when omitted."""

@@ -221,7 +221,9 @@ def test_remote_code_roster_head_paths_verify(repo):
 
 
 _INKLING_TRANSFORM = HeadTransform(hidden_scale=1 / 24, vocab_size=_UNPADDED_VOCAB)
-_INKLING2_TRANSFORM = HeadTransform(softcap=30.0, vocab_size=TINY_INKLING2_TEXT["unpadded_vocab_size"])
+_INKLING2_TRANSFORM = HeadTransform(
+    softcap=30.0, vocab_size=TINY_INKLING2_TEXT["unpadded_vocab_size"], fp32_logits=True
+)
 _GRANITE_TRANSFORM = HeadTransform(logit_scale=1 / 8)
 
 
