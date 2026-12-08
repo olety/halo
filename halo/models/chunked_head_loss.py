@@ -19,6 +19,8 @@ import torch.nn.functional as F
 from transformers.loss.loss_utils import ForCausalLMLoss
 
 from halo.env import env_flag
+from halo.kernels.chunked_softcapped_ce import chunked_softcapped_ce_enabled
+from halo.kernels.inkling2_fused import inkling2_fast_path_enabled
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform
 from halo.models.introspection.module_tree import find_module_path, hidden_state_backbone
@@ -473,7 +475,14 @@ def install_chunked_head_loss(
     micro-batch of one such row is handed it too."""
     if getattr(model.forward, "func", None) is _chunked_loss_forward:
         return True
-    if getattr(getattr(model, "config", None), "model_type", None) not in PLAIN_CAUSAL_LOSS_MODEL_TYPES:
+    model_type = getattr(getattr(model, "config", None), "model_type", None)
+    if model_type not in PLAIN_CAUSAL_LOSS_MODEL_TYPES:
+        return False
+    # Yield to opt-in Inkling 2 fused softcapped CE paths so the instance wrapper does not shadow them.
+    if model_type in ("inkling2", "inkling2_text", "inkling2_loop", "inkling2_loop_text") and (
+        chunked_softcapped_ce_enabled()
+        or (inkling2_fast_path_enabled() and model_type in ("inkling2_loop", "inkling2_loop_text"))
+    ):
         return False
     head = model.get_output_embeddings()
     if head is None or not hasattr(head, "out_features") or model.loss_function is not ForCausalLMLoss:

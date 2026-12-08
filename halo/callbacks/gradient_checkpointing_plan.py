@@ -23,6 +23,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_flag
 from halo.hardware import detect_gpu_model
 from halo.kernels.frozen_fp8_linear import kept_transpose_bytes, release_kept_transposes
+from halo.kernels.inkling2_fused import inkling2_fast_path_enabled
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.chunked_head_loss import micro_batch_forward_tokens
 from halo.models.gradient_checkpointing import _declares_non_reentrant, in_backward_pass
@@ -544,8 +545,14 @@ def build_gradient_checkpointing_plan_callback(
         sized_rows=sized_rows,
     )
     on_gpu = _trains_on_gpu(training_config)
+    model_type = getattr(getattr(model, "config", None), "model_type", None)
+    fast_path_loop = inkling2_fast_path_enabled() and model_type in ("inkling2_loop", "inkling2_loop_text")
     if not refuse_unplannable:
-        reasons = refusal_reasons(context) + ([] if on_gpu else ["no GPU"])
+        reasons = (
+            refusal_reasons(context)
+            + ([] if on_gpu else ["no GPU"])
+            + (["HALO_INKLING2_FAST_PATH manages per-call dynamic checkpointing"] if fast_path_loop else [])
+        )
         if rank_max([int(bool(reasons))])[0]:
             if is_global_main_process() and context.gradient_checkpointing:
                 logger.info(

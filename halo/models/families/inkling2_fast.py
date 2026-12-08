@@ -24,6 +24,7 @@ from transformers.masking_utils import (
 from transformers.modeling_outputs import MoeModelOutputWithPast
 from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopCausalLMOutputWithPast
 
+from halo.kernels.inkling2_frozen_moe import inkling2_frozen_moe_enabled
 from halo.kernels.inkling2_fused import (
     block_attention_residual,
     chunked_softcapped_ce_loss,
@@ -44,6 +45,7 @@ from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     inkling2_relative_flex_raw,
 )
+from halo.models.gradient_checkpointing import active_recompute_scope, in_backward_pass
 from halo.models.segment_markers import positions_restart
 from halo.runtime.ranks import is_multi_rank_run
 
@@ -158,7 +160,42 @@ def _is_sync_free_grouped_mlp(mlp: nn.Module, input_dtype: torch.dtype) -> bool:
     return _can_run_collapsed_ep1_moe(mlp, input_dtype)
 
 
-def _run_mlp(mlp: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+def _frozen_moe_installed_target(mlp: nn.Module) -> nn.Module | None:
+    if getattr(getattr(mlp, "_compute_experts", None), "_inkling2_frozen_moe", False):
+        return mlp
+    experts = getattr(mlp, "experts", None)
+    if experts is not None and getattr(getattr(type(experts), "forward", None), "_inkling2_frozen_moe", False):
+        return experts
+    return None
+
+
+def _run_mlp(layer: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+    mlp = layer.mlp
+    if inkling2_frozen_moe_enabled() and hidden_states.is_cuda:
+        scope = active_recompute_scope()
+        is_ckpt = scope is not None or (
+            layer.gradient_checkpointing and layer.training and (not torch.is_grad_enabled() or in_backward_pass())
+        )
+        target = _frozen_moe_installed_target(mlp) if is_ckpt else None
+        if target is not None:
+            is_recompute = scope.is_recompute if scope is not None else in_backward_pass()
+            conv = getattr(layer, "post_mlp_convolution", None)
+            skip_output = (
+                is_recompute
+                and conv is not None
+                and not _has_hooks(layer)
+                and not _has_hooks(mlp)
+                and not _has_hooks(conv)
+                and not nn.modules.module._global_forward_hooks
+                and not any(p.requires_grad for p in conv.parameters())
+            )
+            if skip_output:
+                target._skip_frozen_moe_output = True
+            try:
+                return mlp(hidden_states)
+            finally:
+                if skip_output:
+                    target._skip_frozen_moe_output = False
     if hidden_states.is_cuda and _can_run_collapsed_ep1_moe(mlp, hidden_states.dtype):
         return collapsed_frozen_ep1_moe(
             hidden_states,
@@ -1068,7 +1105,7 @@ def try_fast_decoder_layer_forward(
     mlp_in = block_attention_residual(block_states, residual, layer.mlp_input.query, plan.mlp_res_eps)[0]
     if has_msg:
         mlp_in = _run_message_gate(layer.mlp_message_gate, mlp_in, mlp_msg)
-    mlp_out = _run_mlp(layer.mlp, _rms_norm_cast(mlp_in, layer.post_attention_layernorm, dtype))
+    mlp_out = _run_mlp(layer, _rms_norm_cast(mlp_in, layer.post_attention_layernorm, dtype))
     post_mlp_w = layer.post_mlp_convolution.conv1d.weight.squeeze(1)
     return short_conv4_residual(
         mlp_out,
@@ -1536,6 +1573,7 @@ def try_fast_loop_text_model_forward(
     kwargs = kwargs or {}
     if (
         not inkling2_fast_path_enabled()
+        or getattr(backbone.config, "_attn_implementation", None) != INKLING2_RELATIVE_FLEX
         or cache is not None
         or use_cache
         or (input_ids is None) ^ (inputs_embeds is not None)
