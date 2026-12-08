@@ -515,6 +515,7 @@ def test_a_step_its_one_forward_would_checkpoint_runs_as_micro_batches_measured_
     assert find_planned_micro_batch_model(model) is None
     assert one_forward_rows == [4] * 4 and one_forward[1][1] not in (None, ALL_UNCHECKED)
     monkeypatch.delenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV)
+    monkeypatch.setenv(chunked_head_loss.PLANNED_MICRO_BATCH_ENV, "1")
     split, split_rows, model = run("split")
     assert vars(find_planned_micro_batch_model(model))["_halo_planned_micro_batch_tokens"] == 2 * SEQ
     assert split_rows == [4, 4, 2, 2, 2, 2]

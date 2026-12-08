@@ -20,7 +20,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.qwen3.modeling_qwen3 import eager_attention_forward
 
-from halo.env import env_flag
+from halo.env import env_flag, env_non_negative_int
 from halo.kernels.fused_glu import GluCombine, resolve_fused_glu_mul
 from halo.kernels.qwen3_host_collapse import (
     FrozenLinears2D,
@@ -34,6 +34,13 @@ from halo.kernels.qwen3_host_collapse import (
 from halo.models.chunked_head_loss import _chunked_loss_forward, _with_token_accuracy
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.qwen3_fused_lora_v2 import v2_enabled
+from halo.models.streamed_lora_linear import (
+    MIN_TOKENS_DEFAULT as STREAM_MIN_TOKENS_DEFAULT,
+)
+from halo.models.streamed_lora_linear import (
+    MIN_TOKENS_SWITCH as STREAM_MIN_TOKENS_SWITCH,
+)
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -239,11 +246,15 @@ def qwen3_model_refusal(model: nn.Module) -> str | None:
 @dataclass(frozen=True)
 class _LoraSpec:
     module: LoraLinear
-    base_w: torch.Tensor
+    base_layer: nn.Linear
     lora_a_w: torch.Tensor
     lora_b_w: torch.Tensor
     dropout_p: float
     scaling: float
+
+    @property
+    def base_w(self) -> torch.Tensor:
+        return self.base_layer.weight
 
 
 @dataclass(frozen=True)
@@ -283,7 +294,7 @@ def _build_lora_spec(module: LoraLinear) -> _LoraSpec:
     dropout_p = float(dropout.p) if isinstance(dropout, nn.Dropout) else 0.0
     return _LoraSpec(
         module=module,
-        base_w=module.get_base_layer().weight,
+        base_layer=module.get_base_layer(),
         lora_a_w=module.lora_A[adapter].weight,
         lora_b_w=module.lora_B[adapter].weight,
         dropout_p=dropout_p,
@@ -319,8 +330,8 @@ def _build_layer_plan(layer: nn.Module) -> _Qwen3LayerPlan:
         up=_build_lora_spec(mlp.up_proj),
         down=_build_lora_spec(mlp.down_proj),
         head_dim=head_dim,
-        q_heads=q_spec.base_w.shape[0] // head_dim,
-        kv_heads=k_spec.base_w.shape[0] // head_dim,
+        q_heads=q_spec.base_layer.out_features // head_dim,
+        kv_heads=k_spec.base_layer.out_features // head_dim,
         attn_scaling=float(attn.scaling),
         attn_dropout=float(attn.attention_dropout),
         sliding_window=getattr(attn, "sliding_window", None),
@@ -398,6 +409,20 @@ def _run_layer_subblocks(
     return residual_2d, mlp_2d
 
 
+def _delegates_layer_to_v2(layer: nn.Module, plan: _Qwen3LayerPlan | None, n_tokens: int) -> bool:
+    """Delegate layer execution to the underlying Qwen3 fused LoRA block (v2) from its token floor or once BF16
+    frozen base weights have been released into cached FP8 storage."""
+    if not getattr(layer, "_halo_qwen3_flb", False):
+        return False
+    if plan is not None and (plan.q.base_w.numel() == 0 or plan.gate.base_w.numel() == 0):
+        return True
+    if v2_enabled():
+        min_tokens = env_non_negative_int(STREAM_MIN_TOKENS_SWITCH, STREAM_MIN_TOKENS_DEFAULT)
+        if n_tokens >= min_tokens:
+            return True
+    return False
+
+
 def _fused_layer_forward(
     layer: nn.Module,
     original_forward: Callable,
@@ -410,8 +435,10 @@ def _fused_layer_forward(
 ) -> torch.Tensor:
     plan: _Qwen3LayerPlan | None = getattr(layer, _LAYER_PLAN_ATTR, None)
     past_key_values = kwargs.pop("past_key_values", None)
+    n_tokens = hidden_states.numel() // hidden_states.shape[-1] if hidden_states.dim() >= 2 else 0
     if (
         plan is None
+        or _delegates_layer_to_v2(layer, plan, n_tokens)
         or not qwen3_kernels_apply(hidden_states)
         or position_embeddings is None
         or cache is not None
@@ -563,6 +590,9 @@ class Qwen3HostCollapseRunner:
         self.original_forward = original_forward
         self.plans = plans
         self.has_chunked_head_loss = has_chunked_head_loss
+        if v2_enabled() and any(getattr(plan.layer, "_halo_qwen3_flb", False) for plan in plans):
+            v2_floor = env_non_negative_int(STREAM_MIN_TOKENS_SWITCH, STREAM_MIN_TOKENS_DEFAULT)
+            graph_max_tokens = min(graph_max_tokens, max(0, v2_floor - 1))
         self.graph_max_tokens = graph_max_tokens
         self.trainable_params: tuple[nn.Parameter, ...] = tuple(
             p
@@ -597,6 +627,8 @@ class Qwen3HostCollapseRunner:
             if getattr(plan.layer, "gradient_checkpointing", False):
                 return False
             if plan.q.module.disable_adapters or plan.q.module.merged:
+                return False
+            if plan.q.base_w.numel() == 0 or plan.gate.base_w.numel() == 0:
                 return False
         return True
 

@@ -82,7 +82,7 @@ def install_streamed_lora_linears(
     min_tokens = env_non_negative_int(MIN_TOKENS_SWITCH, MIN_TOKENS_DEFAULT)
     if tokens_per_forward is not None and tokens_per_forward < min_tokens:
         return 0, 0, [f"the run's {tokens_per_forward} tokens per forward are under {MIN_TOKENS_SWITCH}={min_tokens}"]
-    use_fp8 = env_flag(FP8_SWITCH, True)
+    use_fp8 = env_flag(FP8_SWITCH, False)
     installed, fp8, refused = 0, 0, []
     for name, module in model.named_modules():
         if type(module) is not LoraLinear:

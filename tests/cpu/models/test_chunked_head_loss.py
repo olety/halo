@@ -428,9 +428,11 @@ def test_the_micro_batch_is_a_rule_on_tokens_per_forward(rows, tokens, expected_
 
 @pytest.mark.parametrize("raw", [None, "0", "48"], ids=["unset", "zero", "explicit"])
 def test_an_unset_bound_is_the_plans_and_splits_with_no_fewest_count_of_bounds(raw, monkeypatch):
-    """Unset, the forward takes the bound the checkpointing plan sets: 3 rows of 24 under 48 tokens run as 2 + 1 rows
-    (under the variable's rule, fewer than four bounds' tokens keep one forward), with the one forward's loss and
-    gradients. ``0`` or a value of the variable leave the plan no bound to set."""
+    """Under HALO_SFT_PLANNED_MICRO_BATCH=1, an unset bound takes the bound the checkpointing plan sets: 3 rows of 24
+    under 48 tokens run as 2 + 1 rows (under the variable's rule, fewer than four bounds' tokens keep one forward),
+    with the one forward's loss and gradients. ``0`` or a value of the variable, or switch off, leave the plan no bound
+    to set."""
+    monkeypatch.setenv(chunked_head_loss.PLANNED_MICRO_BATCH_ENV, "1")
     if raw is None:
         monkeypatch.delenv(chunked_head_loss.MICRO_BATCH_TOKENS_ENV, raising=False)
     else:

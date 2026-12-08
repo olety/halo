@@ -149,15 +149,14 @@ def test_the_fp8_base_takes_a_frozen_bias_free_linear_and_feeds_the_streamed_ter
         assert 0 < error < 0.1, (name, error)
 
 
-def test_the_fp8_base_is_on_by_default_and_refuses_widths_off_the_16_grid(monkeypatch):
-    monkeypatch.delenv(streamed_lora_linear.FP8_SWITCH)
-    installed, fp8, refused = install_streamed_lora_linears(_adapted())
-    assert (installed, fp8, len(refused)) == (2, 1, 1)
-    monkeypatch.setenv(streamed_lora_linear.FP8_SWITCH, "0")
+def test_the_fp8_base_is_off_by_default_and_refuses_widths_off_the_16_grid(monkeypatch):
+    monkeypatch.delenv(streamed_lora_linear.FP8_SWITCH, raising=False)
     model = _adapted()
     assert install_streamed_lora_linears(model) == (2, 0, [])
     assert all(getattr(m, streamed_lora_linear._FP8_WEIGHT) is None for m in model.modules() if type(m) is LoraLinear)
     monkeypatch.setenv(streamed_lora_linear.FP8_SWITCH, "1")
+    installed, fp8, refused = install_streamed_lora_linears(_adapted())
+    assert (installed, fp8, len(refused)) == (2, 1, 1)
     torch.manual_seed(0)
     odd = get_peft_model(nn.Sequential(nn.Linear(40, 24, bias=False)).double(), LoraConfig(r=8, target_modules=["0"]))
     installed, fp8, refused = install_streamed_lora_linears(odd)

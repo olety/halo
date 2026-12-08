@@ -81,7 +81,11 @@ from halo.models.attention.tree import (
 )
 from halo.models.chunked_head_loss import install_chunked_head_loss
 from halo.models.fused_lora_block import install_fused_lora_blocks
-from halo.models.qwen3_fused_lora_block import install_qwen3_fused_lora_blocks, is_qwen3_text_model
+from halo.models.qwen3_fused_lora_block import (
+    install_qwen3_fused_lora_blocks,
+    is_qwen3_text_model,
+    qwen3_fused_lora_enabled,
+)
 from halo.models.qwen3_host_collapse import (
     host_collapse_enabled,
     install_qwen3_host_collapse,
@@ -483,12 +487,15 @@ def main():
     # Before the adapters wrap the model: the block packs the frozen attention input weights now, and each layer reads
     # its adapters at its first call and reports to one log line per model.
     fused_lora_block = False
+    qwen3_fused_lora = False
     tokens_per_forward = (
         sft_config.max_length * sft_config.per_device_train_batch_size if sft_config.max_length else None
     )
     if args.fused_lora_block != "off" and model_config.use_peft:
         qwen3 = is_qwen3_text_model(model)
-        if not torch.cuda.is_available() or sft_config.use_cpu:
+        if qwen3 and not qwen3_fused_lora_enabled():
+            refusal = "HALO_SFT_QWEN3_FUSED_LORA_BLOCK and HALO_QWEN3_FUSED_LORA_V2 are off"
+        elif not torch.cuda.is_available() or sft_config.use_cpu:
             refusal = "it runs on CUDA only"
         elif parallelism_config.is_cp_mode or parallelism_config.is_tp_mode or parallelism_config.is_pp_mode:
             refusal = "it runs without CP, TP or PP"
@@ -498,6 +505,7 @@ def main():
             refusal = "it runs on one process only"
         elif qwen3:
             refusal = install_qwen3_fused_lora_blocks(model)
+            qwen3_fused_lora = refusal is None
         else:
             refusal = install_fused_lora_blocks(
                 model, use_liger_kernel=sft_config.use_liger_kernel, tokens_per_forward=tokens_per_forward
@@ -620,7 +628,7 @@ def main():
     if (
         host_collapse_enabled()
         and model_config.use_peft
-        and not fused_lora_block
+        and (not fused_lora_block or qwen3_fused_lora)
         and torch.cuda.is_available()
         and not sft_config.use_cpu
         and get_global_world_size() == 1

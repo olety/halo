@@ -84,6 +84,14 @@ _INSTALLED = "_halo_qwen3_flb"
 _CLASS_FORWARD = "_halo_qwen3_flb_class_forward"
 _CENSUS = "_halo_qwen3_flb_census"
 
+# Opt-in switch for the Qwen3 fused LoRA block (off by default: unchanged head). Automatically active under v2.
+SWITCH = "HALO_SFT_QWEN3_FUSED_LORA_BLOCK"
+
+
+def qwen3_fused_lora_enabled() -> bool:
+    """Whether the Qwen3 fused LoRA block (v1 or v2) is enabled (default off)."""
+    return env_flag(SWITCH, False) or v2_enabled()
+
 # At or above this many tokens in one forward, recompute LoRA dropout masks from Philox state instead of saving 7
 # drop_x + 7 bool masks per layer, letting 32k+ token steps keep far more layers uncheckpointed.
 RECOMPUTE_DROPOUT_MIN_TOKENS_SWITCH = "HALO_QWEN3_LORA_RECOMPUTE_DROPOUT_TOKENS"
@@ -459,7 +467,7 @@ class _Qwen3Census:
         self.logged: tuple | None = None
         self.warned: set[str] = set()
         raw = (env_str(FP8_SWITCH) or "").strip().lower()
-        self.fp8 = FP8_EMULATE if raw == FP8_EMULATE else env_flag(FP8_SWITCH, True)
+        self.fp8 = FP8_EMULATE if raw == FP8_EMULATE else env_flag(FP8_SWITCH, False)
 
     def validate_and_prepare(self, x: torch.Tensor) -> None:
         refusal = _distributed_refusal() or _head_refusal(self.model_ref(), require_frozen=True)

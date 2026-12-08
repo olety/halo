@@ -58,6 +58,9 @@ GC_FREEZE = env_flag(GC_FREEZE_ENV, True)
 # The bound the checkpointing plan sets under an unset MICRO_BATCH_TOKENS_ENV, held on the model whose forward
 # :func:`install_chunked_head_loss` swaps; it needs no MIN_BOUNDS_PER_BATCH, as the plan splits only a step whose one
 # forward it would checkpoint.
+# Opt-in switch for checkpointing-plan-driven micro-batching (off by default; on automatically under the Qwen3 fused
+# LoRA switches unless explicitly disabled).
+PLANNED_MICRO_BATCH_ENV = "HALO_SFT_PLANNED_MICRO_BATCH"
 _PLANNED_TOKENS_ATTR = "_halo_planned_micro_batch_tokens"
 # Keyword arguments that hold one entry per row of the batch, sliced with the labels; a call passing any other tensor
 # (pixels, a cache, packed-sequence boundaries) runs as one forward.
@@ -583,7 +586,8 @@ def install_chunked_head_loss(
         return False
     forward = model.forward
     micro_batch_tokens = os.environ.get(MICRO_BATCH_TOKENS_ENV)
-    if not micro_batch_tokens:
+    planned_default = env_flag("HALO_QWEN3_FUSED_LORA_V2", False) or env_flag("HALO_SFT_QWEN3_FUSED_LORA_BLOCK", False)
+    if not micro_batch_tokens and env_flag(PLANNED_MICRO_BATCH_ENV, planned_default):
         setattr(model, _PLANNED_TOKENS_ATTR, 0)
     model.forward = functools.update_wrapper(
         functools.partial(
