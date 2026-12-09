@@ -6,9 +6,9 @@ forks the whole pool once at its top beside the main thread alone, where a live 
 pool; the switch decides whether a pool starts, another whether the server forks its workers as it starts or at the first
 request, and another whether the bake's last pack stops the server at once; a failure in the pool, or a dead server,
 packs with coordinated_pack and leaves no group file. The
-bake's tokenized rows, held in memory and written into the pool's memory file at the pack, or encoded straight into it,
-reach the workers without a cache file and pack as coordinated_pack packs them; the pool holds that file unless its
-switch reads false and the platform gives one."""
+bake's tokenized rows, held in memory and written into the pool's memory file at the pack, or encoded straight into it
+where a fresh page of one fills fast, reach the workers without a cache file and pack as coordinated_pack packs them;
+the pool holds that file unless its switch reads false and the platform gives one."""
 
 import json
 import logging
@@ -478,26 +478,29 @@ def test_the_pool_packs_rows_in_its_memory_file_as_coordinated_pack_packs_them(
 
 
 @pytest.mark.parametrize(
-    ("held_rows", "memory_file", "holds", "allocates"),
+    ("held_rows", "memory_file", "page_seconds", "holds", "allocates"),
     [
-        (None, None, True, False),
-        ("0", None, False, False),
-        (None, "0", True, False),
-        (None, "1", True, True),
-        ("0", "true", True, True),
-        (None, "yes!", True, False),
+        (None, None, 1e-6, True, True),
+        (None, None, 1e-5, True, False),
+        ("0", None, 1e-6, False, False),
+        (None, "0", 1e-6, True, False),
+        (None, "1", 1e-5, True, True),
+        ("0", "true", 1e-5, True, True),
+        (None, "yes!", 1e-5, True, False),
     ],
 )
-def test_the_pool_holds_a_memory_file_unless_its_switch_reads_false_and_is_encoded_into_where_set_true(
-    monkeypatch, held_rows, memory_file, holds, allocates
+def test_the_pool_holds_a_memory_file_unless_its_switch_reads_false_and_is_encoded_into_where_a_page_fills_fast(
+    monkeypatch, held_rows, memory_file, page_seconds, holds, allocates
 ):
     """HALO_PACK_POOL_HELD_ROWS (on unless false) or HALO_PACK_POOL_MEMORY_FILE set true gives the pool its memory
-    file; only the latter has the encoder write into it."""
+    file. The encoder writes into it where HALO_PACK_POOL_MEMORY_FILE is set true, or, unset (or unreadable), where a
+    fresh page of one fills in at most 3.5 us (the timed fill patched to ``page_seconds``)."""
     for name, value in (("HALO_PACK_POOL_HELD_ROWS", held_rows), ("HALO_PACK_POOL_MEMORY_FILE", memory_file)):
         if value is None:
             monkeypatch.delenv(name, raising=False)
         else:
             monkeypatch.setenv(name, value)
+    monkeypatch.setattr(bake_pack_pool, "_shared_page_fill_seconds", lambda: page_seconds)
     bake_pack_pool._pool = _BakePackPool(2)
     try:
         assert (bake_pack_pool._pool.rows is not None) == holds == bake_pack_pool.pack_pool_holds_rows()
@@ -505,6 +508,18 @@ def test_the_pool_holds_a_memory_file_unless_its_switch_reads_false_and_is_encod
     finally:
         bake_pack_pool._close_pool()
     assert bake_pack_pool.find_pack_pool_allocator() is None and not bake_pack_pool.pack_pool_holds_rows()
+
+
+def test_a_fresh_memory_file_page_fills_in_a_measured_time_and_a_refused_fill_writes_the_rows_in(monkeypatch):
+    seconds = bake_pack_pool._shared_page_fill_seconds()
+    assert 0 < seconds < 1e-2
+    monkeypatch.delenv("HALO_PACK_POOL_MEMORY_FILE", raising=False)
+
+    def refused():
+        raise OSError(38, "Function not implemented")
+
+    monkeypatch.setattr(bake_pack_pool, "_shared_page_fill_seconds", refused)
+    assert bake_pack_pool._encoder_fills_memory_file() is False
 
 
 def test_a_platform_that_refuses_a_memory_file_packs_on_the_pool_from_files(monkeypatch):
@@ -523,7 +538,7 @@ def test_a_platform_that_refuses_a_memory_file_packs_on_the_pool_from_files(monk
 
 _HANDOFFS = {
     "encoded into the memory file": {"HALO_PACK_POOL_MEMORY_FILE": "1"},
-    "held in memory": {},
+    "held in memory": {"HALO_PACK_POOL_MEMORY_FILE": "0"},
     "cache files": {"HALO_PACK_POOL_HELD_ROWS": "0"},
 }
 
@@ -581,6 +596,111 @@ def test_the_bake_hands_its_rows_to_the_pool_held_in_memory_or_in_the_memory_fil
         packed[handoff], places = _baked_and_packed(tmp_path, monkeypatch, handoff)
         assert places == [place], f"{handoff}: the pack read the rows from {places}"
     assert packed["held in memory"] == packed["encoded into the memory file"] == packed["cache files"]
+
+
+_GC_FREEZE_PROBE = textwrap.dedent(
+    """
+    import gc, json, os, sys
+    from pathlib import Path
+    from datasets import Dataset
+    from halo.data.pipeline import bake_pack_pool
+    from halo.data.pipeline.bake_pack_pool import _BakePackPool, pack_split
+    from halo.data.pipeline.coordinated_map import coordinated_pack
+
+    folder, parent_gc_on, at_first_request = sys.argv[1], sys.argv[2] == "1", sys.argv[3] == "1"
+    # Allocate tracked cyclic containers before the server forks so worker freezing is observable.
+    anchor = [[i] for i in range(5_000)]
+    if parent_gc_on:
+        gc.enable()
+    else:
+        gc.disable()
+    parent_freeze_before = gc.get_freeze_count()
+    parent_enabled_before = gc.isenabled()
+    reports = Path(folder) / "worker-gc"
+    reports.mkdir(parents=True, exist_ok=True)
+    orig_pack = bake_pack_pool._pack_batches
+
+    def record_pack(*args, **kwargs):
+        (reports / f"{os.getpid()}.json").write_text(
+            json.dumps({"freeze": gc.get_freeze_count(), "enabled": gc.isenabled()})
+        )
+        return orig_pack(*args, **kwargs)
+
+    bake_pack_pool._pack_batches = record_pack
+    os.environ["HF_DATASETS_CACHE"] = folder + "/cache-pool"
+    bake_pack_pool._pool = _BakePackPool(2, memory_file=False, workers_at_first_request=at_first_request)
+    try:
+        parent_freeze_after = gc.get_freeze_count()
+        parent_enabled_after = gc.isenabled()
+        ids = [[1 + (i * 7 + j) % 900 for j in range(1 + i % 37)] for i in range(2_500)]
+        Dataset.from_dict({"input_ids": ids}).save_to_disk(folder + "/documents")
+        documents = Dataset.load_from_disk(folder + "/documents")
+        pooled = pack_split(documents, 64, "bfd", "train", 2)
+        pooled_rows = pooled.with_format("arrow")[:]
+        used_pool = all("-pool-" in entry["filename"] for entry in pooled.cache_files)
+    finally:
+        bake_pack_pool._close_pool()
+    os.environ["HF_DATASETS_CACHE"] = folder + "/cache-map"
+    mapped = coordinated_pack(documents, 64, "bfd", "train", 2).with_format("arrow")[:]
+    workers = [json.loads(path.read_text()) for path in sorted(reports.iterdir())]
+    print(
+        json.dumps(
+            {
+                "anchor": len(anchor),
+                "parent_freeze_before": parent_freeze_before,
+                "parent_freeze_after": parent_freeze_after,
+                "parent_enabled_before": parent_enabled_before,
+                "parent_enabled_after": parent_enabled_after,
+                "workers": workers,
+                "pooled": used_pool,
+                "equal": pooled_rows == mapped,
+            }
+        )
+    )
+    """
+)
+
+
+@pytest.mark.parametrize("switch", [None, "0"], ids=["unset", "off"])
+@pytest.mark.parametrize("parent_gc_on", [True, False], ids=["gc on", "gc off"])
+@pytest.mark.parametrize("at_first_request", [False, True], ids=["early workers", "at first request"])
+def test_the_pack_server_freezes_inherited_objects_before_forking_workers_unless_switched_off(
+    tmp_path, switch, parent_gc_on, at_first_request
+):
+    """With HALO_PACK_POOL_GC_FREEZE on (default), the server freezes pre-fork objects before forking its workers while
+    leaving the parent's freeze count and both processes' gc.isenabled() state unchanged; off, nothing freezes."""
+    proc_env = {**os.environ, "PYTHONPATH": str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")}
+    proc_env.pop("HALO_PACK_POOL", None)
+    if switch is None:
+        proc_env.pop("HALO_PACK_POOL_GC_FREEZE", None)
+    else:
+        proc_env["HALO_PACK_POOL_GC_FREEZE"] = switch
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _GC_FREEZE_PROBE,
+            str(tmp_path),
+            "1" if parent_gc_on else "0",
+            "1" if at_first_request else "0",
+        ],
+        capture_output=True,
+        text=True,
+        env=proc_env,
+        cwd=REPO_ROOT,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    report = json.loads(done.stdout.strip().splitlines()[-1])
+    assert report["pooled"] and report["equal"], report
+    assert report["parent_freeze_after"] == report["parent_freeze_before"], report
+    assert report["parent_enabled_after"] is parent_gc_on, report
+    assert len(report["workers"]) >= 1, report
+    for worker in report["workers"]:
+        assert worker["enabled"] is parent_gc_on, report
+        if switch is None:
+            assert worker["freeze"] >= report["parent_freeze_before"] + 5_000, report
+        else:
+            assert worker["freeze"] == report["parent_freeze_before"], report
 
 
 if __name__ == "__main__":

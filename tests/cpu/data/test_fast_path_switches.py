@@ -227,6 +227,22 @@ def test_gemma_piece_cache_off_encodes_the_same_ids(monkeypatch):
     assert all(np.array_equal(a, b) for a, b in zip(cached, uncached, strict=True))
 
 
+def test_gemma_pair_barriers_off_encodes_the_same_ids(monkeypatch):
+    tokenizer = load_cached_tokenizer(GEMMA4_26B_A4B)
+    encoder = resolve_byte_level_bpe_encoder(tokenizer)
+    assert encoder is not None
+    column = pa.array([text for text in _TEXTS if text] * 4, pa.large_string())
+
+    def encoded():
+        pieces = encoder.encode_column(column, [tokenizer.eos_token_id], None, 2)
+        return [np.concatenate(part) for part in zip(*pieces, strict=True)]
+
+    fast = encoded()
+    _off(monkeypatch, env.GEMMA_PAIR_BARRIERS)
+    legacy = encoded()
+    assert all(np.array_equal(a, b) for a, b in zip(fast, legacy, strict=True))
+
+
 # Words of 9 bytes and more, each again and again: the shared long-word cache's hits, misses, a word past its 64 bytes,
 # one that merges into many ids, and one with non-ASCII bytes; rows of 1 to 17 words, so a cap cuts some inside a word.
 _LONG_WORDS = [

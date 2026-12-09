@@ -1,13 +1,15 @@
 """TRL's pack for prepare_dataset.py's bake on the workers of a pack server (``HALO_PACK_POOL``) forked at the top of
 the bake beside the main thread alone, its workers forked by the server as it starts (``HALO_PACK_POOL_EARLY_WORKERS``)
 or at the first pack; beside another thread, the whole pool forks at the bake's first pack (``HALO_PACK_POOL_LATE_FORK``).
-The tokenized rows stay in the bake's memory, unwritten, and reach the workers through memory files the server and its
-workers inherit (``HALO_PACK_POOL_HELD_ROWS``). Each worker packs contiguous groups of 1,000-row batches with
+The tokenized rows stay in memory, unwritten, and reach the workers through memory files the server and its workers
+inherit (``HALO_PACK_POOL_HELD_ROWS``): encoded straight into one where a fresh page of one fills fast on the host
+(``HALO_PACK_POOL_MEMORY_FILE``), else written into them at the pack. Each worker packs contiguous groups of 1,000-row batches with
 coordinated_pack's own batch function and writes each group to one Arrow stream file with pyarrow's writer; the split
 maps the files in order. Without the pool, or on any error in it, the split packs with coordinated_pack."""
 
 import concurrent.futures
 import contextlib
+import gc
 import glob
 import json
 import logging
@@ -42,12 +44,14 @@ from halo.data.pipeline.map_cache_key import packed_cache_file_name, stamp_cache
 from halo.env import (
     PACK_POOL,
     PACK_POOL_EARLY_WORKERS,
+    PACK_POOL_GC_FREEZE,
     PACK_POOL_HELD_ROWS,
     PACK_POOL_LATE_FORK,
     PACK_POOL_MEMORY_FILE,
     PACK_POOL_STOP_EARLY,
     env_flag,
     fast_path_on,
+    parse_flag,
 )
 from halo.runtime.ranks import get_global_rank
 
@@ -63,6 +67,13 @@ _LARGEST_REQUEST_BYTES = 64 << 20
 _COLUMN_REPLAYS = frozenset({"replace_schema_metadata", "drop", "remove_column", "select"})
 # Arrow's buffer alignment, kept by a buffer copied into a memory file.
 _BUFFER_ALIGNMENT = 64
+# Where HALO_PACK_POOL_MEMORY_FILE is unset, the encoder writes the rows straight into the pool's memory file only where
+# a fresh page of one fills in at most this many seconds: the least of a few timed fills of a few pages each. A page
+# fills in 2-3 us on a plain Linux host; under a sandboxed kernel that handles each fault on a shared page itself, in
+# 4.8 us and more, and the encode's writes into the file then cost more than writing the rows into it at the pack.
+_SHARED_PAGE_MOST_FILL_SECONDS = 3.5e-6
+_FILL_PROBE_PAGES = 64
+_FILL_PROBE_ROUNDS = 3
 
 
 def _cache_file_rows(documents: Dataset) -> list[tuple[str, int]] | None:
@@ -240,6 +251,44 @@ def _write_all(fd: int, data: memoryview, offset: int) -> None:
         data, offset = data[written:], offset + written
 
 
+def _shared_page_fill_seconds() -> float:
+    """Seconds per page of the fastest of ``_FILL_PROBE_ROUNDS`` fills of a fresh memory file of ``_FILL_PROBE_PAGES``
+    pages: create, size, map, write a byte in each page, unmap and close."""
+    size = _FILL_PROBE_PAGES * mmap.PAGESIZE
+    least = float("inf")
+    for _ in range(_FILL_PROBE_ROUNDS):
+        began = time.perf_counter()
+        fd = os.memfd_create("halo-fill-probe")
+        try:
+            os.ftruncate(fd, size)
+            with mmap.mmap(fd, size) as mapping:
+                np.frombuffer(mapping, np.uint8)[:: mmap.PAGESIZE] = 1
+        finally:
+            os.close(fd)
+        least = min(least, time.perf_counter() - began)
+    return least / _FILL_PROBE_PAGES
+
+
+def _encoder_fills_memory_file() -> bool:
+    """Whether the encoder writes the rows straight into the pool's memory file: as ``HALO_PACK_POOL_MEMORY_FILE``
+    says where it is set; unset, where a fresh page of one fills fast here (:func:`_shared_page_fill_seconds`)."""
+    if (flag := parse_flag(os.environ.get(PACK_POOL_MEMORY_FILE) or "")) is not None:
+        return flag
+    try:
+        seconds = _shared_page_fill_seconds()
+    except OSError as error:
+        logger.info(
+            f"The bake's rows are written into the memory file at the pack: a fresh one did not fill ({error})."
+        )
+        return False
+    chosen = seconds <= _SHARED_PAGE_MOST_FILL_SECONDS
+    logger.info(
+        f"A fresh memory-file page fills in {seconds * 1e6:.2f} us here (at most {_SHARED_PAGE_MOST_FILL_SECONDS * 1e6:.2f}"
+        f" us to encode into one): the bake's rows are {'encoded into' if chosen else 'written into'} the memory file."
+    )
+    return chosen
+
+
 def _memory_file(writers: int) -> "_RowsMemoryFile | None":
     """The memory files for the bake's rows; None where the platform has none or refuses one, and the rows go to cache
     files on the same pool."""
@@ -261,16 +310,26 @@ class _BakePackPool:
         context = multiprocessing.get_context("fork")
         self.workers = workers
         held = fast_path_on(PACK_POOL_HELD_ROWS) or env_flag(PACK_POOL_MEMORY_FILE)
+        freeze_gc = fast_path_on(PACK_POOL_GC_FREEZE)
         self.rows = _memory_file(workers) if memory_file and held else None
+        self.encoder_fills = self.rows is not None and _encoder_fills_memory_file()
         self._stopped = False
         self._connection, server_end = context.Pipe()
+        gc_enabled = gc.isenabled()
         self._server = context.Process(
             target=_serve,
-            args=(server_end, self._connection, workers, workers_at_first_request),
+            args=(server_end, self._connection, workers, workers_at_first_request, freeze_gc, gc_enabled),
             name="bake-pack-server",
             daemon=True,
         )
-        self._server.start()
+        # Pause cyclic GC across the fork so _serve's bootstrap cannot trigger a Gen-2 CoW scan before it freezes.
+        if freeze_gc and gc_enabled:
+            gc.disable()
+        try:
+            self._server.start()
+        finally:
+            if freeze_gc and gc_enabled:
+                gc.enable()
         server_end.close()
 
     def pack(self, documents: Dataset, seq_length: int, strategy: str, stem: str) -> list[tuple[str, int]]:
@@ -345,14 +404,28 @@ class _BakePackPool:
             self.rows.close()  # the arrays in it stay mapped until they are freed
 
 
-def _serve(connection, bake_end, workers: int, workers_at_first_request: bool = False) -> None:
+def _serve(
+    connection,
+    bake_end,
+    workers: int,
+    workers_at_first_request: bool = False,
+    freeze_gc: bool = True,
+    gc_enabled: bool = True,
+) -> None:
     """The pack server, in a process group of its own with its workers (a terminal's interrupt reaches the bake, which
-    stops it): forks every worker at once, while it is single-threaded, then packs each request; with
+    stops it): freezes pre-fork objects out of the cyclic collector's scans before forking its workers
+    (``HALO_PACK_POOL_GC_FREEZE``), forks every worker at once while single-threaded, then packs each request; with
     ``workers_at_first_request``, forks them when the first request comes, from this small process, so they neither
     copy the bake's grown memory nor compete with its start. A worker that dies fails the request (the executor breaks)
     instead of leaving it waiting."""
     bake_end.close()  # so the bake's exit ends the request loop
     os.setpgid(0, 0)
+    if freeze_gc:
+        # Move pre-fork objects into CPython's permanent generation (O(1) list splice) so forked workers never trigger
+        # a Gen-2 GC scan across shared CoW pages; leave the collector as the bake had it for new post-fork objects.
+        gc.freeze()
+        if gc_enabled:
+            gc.enable()
     executor = None
 
     def start_workers() -> concurrent.futures.ProcessPoolExecutor:
@@ -521,9 +594,10 @@ def pack_pool_holds_rows() -> bool:
 
 
 def find_pack_pool_allocator() -> Callable[[int, type], np.ndarray] | None:
-    """Where the bake's pack pool is up with its memory file and ``HALO_PACK_POOL_MEMORY_FILE`` is set true, the
-    ``np.empty`` whose arrays its workers read in place, so the encoder writes its rows into the file; None otherwise."""
-    return _pool.rows.empty if pack_pool_holds_rows() and env_flag(PACK_POOL_MEMORY_FILE) else None
+    """Where the bake's pack pool is up with its memory file and its encoder fills it
+    (:func:`_encoder_fills_memory_file`), the ``np.empty`` whose arrays its workers read in place, so the encoder writes
+    its rows into the file; None otherwise."""
+    return _pool.rows.empty if pack_pool_holds_rows() and _pool.encoder_fills else None
 
 
 def _close_pool() -> None:

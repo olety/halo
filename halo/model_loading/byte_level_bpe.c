@@ -147,6 +147,12 @@ typedef struct {
 
 _Static_assert(sizeof(bpe_merge_entry_t) == 16, "bpe_merge_entry_t must be 16 bytes");
 
+/* The compact merge table's entry: left << 40 | right << 20 | rank, every id and rank below 2^20; UINT64_MAX marks an
+ * empty slot. A word of at most BPE_SCAN_MERGE_MAX bytes merges over it by a scan of its pairs instead of the queue. */
+#define BPE_PAIR_ID_BITS    20
+#define BPE_PAIR_ID_MASK    ((1u << BPE_PAIR_ID_BITS) - 1u)
+#define BPE_SCAN_MERGE_MAX  64
+
 typedef struct {
     int32_t id;
     int32_t prev;
@@ -209,6 +215,10 @@ struct bpe_model {
 
     bpe_merge_entry_t *merges;
     uint64_t           merge_mask;
+    /* The merges in 8 bytes an entry (BPE_PAIR_ID_BITS), with merge_mask, in place of merges where every id and rank
+     * fits; pair_merged holds each rank's merged id. */
+    uint64_t          *pairs;
+    int32_t           *pair_merged;
 
     bpe_vocab_slot_t  *vocab;
     uint64_t           vocab_mask;
@@ -605,6 +615,33 @@ static inline const bpe_merge_entry_t *bpe_find_merge(const bpe_model_t *m, int3
     }
 }
 
+/* The rank of the pair (left, right) in the compact table, or INT32_MAX where the pair does not merge. */
+static inline int32_t bpe_find_pair(const bpe_model_t *m, int32_t left, int32_t right) {
+    uint64_t key = ((uint64_t)(uint32_t)left << BPE_PAIR_ID_BITS) | (uint32_t)right;
+    uint64_t mask = m->merge_mask;
+    const uint64_t *tbl = m->pairs;
+    for (uint64_t h = bpe_mix64(key) & mask;; h = (h + 1) & mask) {
+        uint64_t e = tbl[h];
+        if ((e >> BPE_PAIR_ID_BITS) == key) return (int32_t)(e & BPE_PAIR_ID_MASK);
+        if (e == UINT64_MAX) return INT32_MAX;
+    }
+}
+
+/* The pair's merge in the model's table: 1 with its rank and merged id, or 0. */
+static inline int bpe_pair_merge(const bpe_model_t *m, int32_t left, int32_t right, int32_t *rank, int32_t *merged) {
+    if (m->pairs) {
+        *rank = bpe_find_pair(m, left, right);
+        if (*rank == INT32_MAX) return 0;
+        *merged = m->pair_merged[*rank];
+        return 1;
+    }
+    const bpe_merge_entry_t *e = bpe_find_merge(m, left, right);
+    if (!e) return 0;
+    *rank = e->rank;
+    *merged = e->merged;
+    return 1;
+}
+
 static inline int bpe_merge_before(bpe_queued_merge_t a, bpe_queued_merge_t b) {
     return a.rank < b.rank || (a.rank == b.rank && a.pos < b.pos);
 }
@@ -641,8 +678,8 @@ static inline void bpe_try_push_merge(
     const bpe_model_t *m, bpe_queued_merge_t *q, int64_t *qn,
     int32_t pos, int32_t left, int32_t right
 ) {
-    const bpe_merge_entry_t *e = bpe_find_merge(m, left, right);
-    if (e) bpe_heap_push(q, qn, (bpe_queued_merge_t){e->rank, pos, e->merged});
+    int32_t rank, merged;
+    if (bpe_pair_merge(m, left, right, &rank, &merged)) bpe_heap_push(q, qn, (bpe_queued_merge_t){rank, pos, merged});
 }
 
 static int bpe_worker_ensure_merge_scratch(bpe_worker_t *w, int64_t n) {
@@ -674,6 +711,53 @@ BPE_CROSS_UNIT int bpe_emit_long_word_cached(const bpe_model_t *m, bpe_worker_t 
 #endif
 
 #if BPE_UNIT_HOLDS(9)
+/* tokenizers' merge_all over the compact table for a word of at most BPE_SCAN_MERGE_MAX bytes, without the queue: each
+ * adjacent pair's rank (INT32_MAX where none) in a row, and the lowest rank first, the leftmost of equals, until no pair
+ * merges. The queue pops the same pair: lowest rank, then position, among the pairs the word holds now. Its entries go
+ * stale only when a symbol of their pair has grown, and a grown pair spells a longer string, so it never makes the
+ * entry's merged id again: the queue's check of the merged id keeps exactly the pairs the word still holds. */
+static int bpe_merge_word_scan(
+    const bpe_model_t *m,
+    bpe_row_sink_t    *sink,
+    const uint8_t     *p,
+    int64_t            n,
+    int32_t            cap_toks[BPE_L1_TOK_MAX],
+    int32_t           *cap_ntok
+) {
+    int32_t id[BPE_SCAN_MERGE_MAX];
+    int32_t rank[BPE_SCAN_MERGE_MAX];
+    int32_t k = (int32_t)n;
+    for (int32_t i = 0; i < k; i++) id[i] = m->byte_ids[p[i]];
+    for (int32_t i = 0; i + 1 < k; i++) rank[i] = bpe_find_pair(m, id[i], id[i + 1]);
+    for (;;) {
+        int32_t at = -1, best = INT32_MAX;
+        for (int32_t i = 0; i + 1 < k; i++) {
+            if (rank[i] < best) {
+                best = rank[i];
+                at = i;
+            }
+        }
+        if (at < 0) break;
+        id[at] = m->pair_merged[best];
+        for (int32_t i = at + 1; i + 1 < k; i++) id[i] = id[i + 1];
+        for (int32_t i = at + 1; i + 2 < k; i++) rank[i] = rank[i + 1];
+        k--;
+        if (at > 0) rank[at - 1] = bpe_find_pair(m, id[at - 1], id[at]);
+        if (at + 1 < k) rank[at] = bpe_find_pair(m, id[at], id[at + 1]);
+    }
+    if (k <= BPE_L1_TOK_MAX) {
+        for (int32_t i = 0; i < k; i++) cap_toks[i] = id[i];
+        *cap_ntok = k;
+        return bpe_sink_push_small(sink, cap_toks, k);
+    }
+    for (int32_t i = 0; i < BPE_L1_TOK_MAX; i++) cap_toks[i] = id[i];
+    *cap_ntok = BPE_L1_TOK_MAX + 1;
+    for (int32_t i = 0; i < k; i++) {
+        if (bpe_sink_push1(sink, id[i]) != 0) return -1;
+    }
+    return 0;
+}
+
 BPE_CROSS_UNIT int bpe_merge_word_core(
     const bpe_model_t *m,
     bpe_worker_t      *w,
@@ -683,6 +767,8 @@ BPE_CROSS_UNIT int bpe_merge_word_core(
     int32_t            cap_toks[BPE_L1_TOK_MAX],
     int32_t           *cap_ntok
 ) {
+    if (m->pairs && n <= BPE_SCAN_MERGE_MAX) return bpe_merge_word_scan(m, sink, p, n, cap_toks, cap_ntok);
+
     if (n == 2) {
         int32_t a = m->byte_ids[p[0]];
         int32_t b = m->byte_ids[p[1]];
@@ -766,8 +852,8 @@ BPE_CROSS_UNIT int bpe_merge_word_core(
         bpe_symbol_t *cur = &s[top.pos];
         if (cur->len == 0 || cur->next == -1) continue;
         bpe_symbol_t *right = &s[cur->next];
-        const bpe_merge_entry_t *e = bpe_find_merge(m, cur->id, right->id);
-        if (!e || e->merged != top.merged) continue;
+        int32_t rank, merged;
+        if (!bpe_pair_merge(m, cur->id, right->id, &rank, &merged) || merged != top.merged) continue;
 
         cur->id   = top.merged;
         cur->len += right->len;
@@ -2471,6 +2557,23 @@ static inline uint8_t bpe_probe_u16_cls(const uint8_t *s1, const uint8_t *s2, ui
               (cp & (BPE_U16_BLOCK_SIZE - 1u))] & BPE_CLS_MASK;
 }
 
+/* Whether the compact merge table holds these merges: every byte id, every id of a merge and every rank below 2^20. */
+static int bpe_merges_fit_pairs(
+    const int32_t *byte_ids, const int32_t *left, const int32_t *right, const int32_t *out, int64_t n_merges
+) {
+    if (n_merges > (int64_t)BPE_PAIR_ID_MASK) return 0;
+    for (int i = 0; i < 256; i++) {
+        if ((uint32_t)byte_ids[i] > BPE_PAIR_ID_MASK) return 0;
+    }
+    for (int64_t r = 0; r < n_merges; r++) {
+        if ((uint32_t)left[r] > BPE_PAIR_ID_MASK || (uint32_t)right[r] > BPE_PAIR_ID_MASK ||
+            (uint32_t)out[r] > BPE_PAIR_ID_MASK) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 bpe_model_t *bpe_model_create_ex(
     const int32_t *byte_ids,
     const int32_t *merge_left,
@@ -2577,14 +2680,31 @@ bpe_model_t *bpe_model_create_ex(
         bpe_model_free(m);
         return NULL;
     }
-    m->merges = (bpe_merge_entry_t *)malloc(mcap * sizeof(bpe_merge_entry_t));
-    if (!m->merges) {
+    m->merge_mask = mcap - 1u;
+    if (bpe_merges_fit_pairs(byte_ids, merge_left, merge_right, merge_out, n_merges)) {
+        m->pairs = (uint64_t *)malloc(mcap * sizeof(uint64_t));
+        m->pair_merged = (int32_t *)malloc((size_t)(n_merges > 0 ? n_merges : 1) * sizeof(int32_t));
+        if (!m->pairs || !m->pair_merged) {
+            bpe_model_free(m);
+            return NULL;
+        }
+        memset(m->pairs, 0xff, mcap * sizeof(uint64_t));
+        if (n_merges > 0) memcpy(m->pair_merged, merge_out, (size_t)n_merges * sizeof(int32_t));
+        for (int64_t r = 0; r < n_merges; r++) {
+            /* a pair listed twice keeps its last rank, as the 16-byte table and tokenizers' merge map do */
+            uint64_t key = ((uint64_t)(uint32_t)merge_left[r] << BPE_PAIR_ID_BITS) | (uint32_t)merge_right[r];
+            uint64_t h = bpe_mix64(key) & m->merge_mask;
+            while (m->pairs[h] != UINT64_MAX && (m->pairs[h] >> BPE_PAIR_ID_BITS) != key) h = (h + 1u) & m->merge_mask;
+            m->pairs[h] = key << BPE_PAIR_ID_BITS | (uint64_t)r;
+        }
+    }
+    m->merges = m->pairs ? NULL : (bpe_merge_entry_t *)malloc(mcap * sizeof(bpe_merge_entry_t));
+    if (!m->pairs && !m->merges) {
         bpe_model_free(m);
         return NULL;
     }
-    m->merge_mask = mcap - 1u;
-    memset(m->merges, 0xff, mcap * sizeof(bpe_merge_entry_t));
-    for (int64_t r = 0; r < n_merges; r++) {
+    if (m->merges) memset(m->merges, 0xff, mcap * sizeof(bpe_merge_entry_t));
+    for (int64_t r = 0; m->merges && r < n_merges; r++) {
         uint64_t key = ((uint64_t)(uint32_t)merge_left[r] << 32) | (uint32_t)merge_right[r];
         uint64_t h = bpe_mix64(key) & m->merge_mask;
         while (m->merges[h].key != UINT64_MAX && m->merges[h].key != key) {
@@ -2907,6 +3027,8 @@ void bpe_model_free(bpe_model_t *m) {
     free(m->nfc_pairs);
     free(m->nfc_starters);
     free(m->merges);
+    free(m->pairs);
+    free(m->pair_merged);
     free(m->vocab);
     free(m->vocab_arena);
     free(m->added_bytes);
@@ -3001,8 +3123,8 @@ uint64_t bpe_model_vocab_table_bytes(const bpe_model_t *m) {
 }
 
 uint64_t bpe_model_merge_table_bytes(const bpe_model_t *m) {
-    if (!m || !m->merges) return 0;
-    return (m->merge_mask + 1u) * sizeof(bpe_merge_entry_t);
+    if (!m || (!m->merges && !m->pairs)) return 0;
+    return (m->merge_mask + 1u) * (m->pairs ? sizeof(uint64_t) : sizeof(bpe_merge_entry_t));
 }
 
 void bpe_build_str_views(

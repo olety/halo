@@ -273,5 +273,41 @@ def test_the_row_ranges_are_cut_by_each_rows_bytes_and_eos_ids(tokenizer, encode
     assert cut == [[4, 3]]
 
 
+@pytest.mark.parametrize("pair_barriers", ["1", "0"])
+@pytest.mark.parametrize("piece_cache", ["1", "0"])
+@pytest.mark.parametrize("cap", [None, 7, -3])
+def test_pair_barrier_and_fast_lower_edge_cases_match_rust(
+    tokenizer, encoder, monkeypatch, pair_barriers, piece_cache, cap
+):
+    monkeypatch.setenv(env.GEMMA_PAIR_BARRIERS, pair_barriers)
+    monkeypatch.setenv(env.GEMMA_PIECE_CACHE, piece_cache)
+    texts = [
+        "qf qg qj yq quick aqua quality requirement " * 4,
+        " " + "abcdefghijklmnoprstuvwxyz" * 3 + " end.",
+        "The quick brown fox jumps over 1234567890 lazy dogs, don't stop!",
+        "“Hello”—it’s naïve café ‘yes’—‘no’ 中文 🚀 " * 12,
+        "a" * 64 + " " + "b" * 33 + "q" + "c" * 20,
+        "<start_of_turn>user\nWhat’s 2+2? “4”!<end_of_turn>\n",
+        "▁▁literal▁metaspace▁between▁words",
+    ]
+    eos = [tokenizer.eos_token_id]
+    assert _rows(encoder, texts, eos, cap, threads=4) == [ids[:cap] + eos for ids in encode_texts(tokenizer, texts)]
+
+
+def test_duplicate_merges_keep_last_rank_in_pair_barriers(spec, tokenizer, monkeypatch):
+    changed = copy.deepcopy(spec)
+    # Duplicate an early merge at the end so last-rank-wins deduplication (has_dup=1) runs and changes merge priority.
+    changed["model"]["merges"].append(list(changed["model"]["merges"][0]))
+    serialized = json.dumps(changed)
+    model = bpe_model_from_spec(changed)
+    built, reason = build_gemma_spm_encoder(tokenizer, serialized, model)
+    assert built is not None, reason
+    texts = ["hello world, it's 123 — “test”", "the quick brown fox"]
+    fast = _rows(built, texts, threads=2)
+    monkeypatch.setenv(env.GEMMA_PAIR_BARRIERS, "0")
+    legacy = _rows(built, texts, threads=2)
+    assert fast == legacy and len(fast) == len(texts)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

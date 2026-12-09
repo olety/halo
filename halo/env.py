@@ -174,6 +174,7 @@ ENCODER_PREBUILD = "HALO_ENCODER_PREBUILD"
 BYTE_LEVEL_BPE = "HALO_BYTE_LEVEL_BPE"
 GEMMA_SPM_BPE = "HALO_GEMMA_SPM_BPE"
 GEMMA_PIECE_CACHE = "HALO_GEMMA_PIECE_CACHE"
+GEMMA_PAIR_BARRIERS = "HALO_GEMMA_PAIR_BARRIERS"
 BYTE_LEVEL_BPE_WORD_CACHE = "HALO_BYTE_LEVEL_BPE_WORD_CACHE"
 BYTE_LEVEL_BPE_NFC_CHECK = "HALO_BYTE_LEVEL_BPE_NFC_CHECK"
 NATIVE_COMPILE_UNITS = "HALO_NATIVE_COMPILE_UNITS"
@@ -191,6 +192,7 @@ PACK_POOL_LATE_FORK = "HALO_PACK_POOL_LATE_FORK"
 PACK_POOL_EARLY_WORKERS = "HALO_PACK_POOL_EARLY_WORKERS"
 PACK_POOL_HELD_ROWS = "HALO_PACK_POOL_HELD_ROWS"
 PACK_POOL_STOP_EARLY = "HALO_PACK_POOL_STOP_EARLY"
+PACK_POOL_GC_FREEZE = "HALO_PACK_POOL_GC_FREEZE"
 FAST_PATH_SWITCHES = (
     PARQUET_IN_MEMORY,
     PARQUET_C_DECODER,
@@ -202,6 +204,7 @@ FAST_PATH_SWITCHES = (
     BYTE_LEVEL_BPE,
     GEMMA_SPM_BPE,
     GEMMA_PIECE_CACHE,
+    GEMMA_PAIR_BARRIERS,
     BYTE_LEVEL_BPE_WORD_CACHE,
     BYTE_LEVEL_BPE_NFC_CHECK,
     NATIVE_COMPILE_UNITS,
@@ -219,6 +222,7 @@ FAST_PATH_SWITCHES = (
     PACK_POOL_EARLY_WORKERS,
     PACK_POOL_HELD_ROWS,
     PACK_POOL_STOP_EARLY,
+    PACK_POOL_GC_FREEZE,
 )
 _switched_off: set[str] = set()
 
@@ -238,8 +242,8 @@ def fast_path_on(switch: str) -> bool:
 # Off unless set true, and not a fast-path switch: the C encoders' id buffers as huge-page mappings
 # (``native_build.id_buffer``). On or off, the rows come out the same.
 ENCODER_HUGE_PAGES = "HALO_ENCODER_HUGE_PAGES"
-# Off unless set true, and not a fast-path switch: the bake's tokenized rows encoded into a memory file the pack pool's
-# workers map (``bake_pack_pool``). On or off, the rows come out the same.
+# Not a fast-path switch: the bake's tokenized rows encoded straight into the memory file the pack pool's workers map
+# (``bake_pack_pool``); unset, where a fresh page of one fills fast on the host. On or off, the rows come out the same.
 PACK_POOL_MEMORY_FILE = "HALO_PACK_POOL_MEMORY_FILE"
 
 

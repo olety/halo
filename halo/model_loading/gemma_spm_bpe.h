@@ -32,6 +32,8 @@ extern "C" {
 /* ---- Cache geometry ---- */
 #define GEMMA_L1_CACHE_BITS   13u
 #define GEMMA_L1_CACHE_SLOTS  (1u << GEMMA_L1_CACHE_BITS) /* 8192 x 16 B = 128 KiB */
+#define GEMMA_L2_CACHE_BITS   11u
+#define GEMMA_L2_CACHE_SLOTS  (1u << GEMMA_L2_CACHE_BITS) /* 2048 x 32 B =  64 KiB */
 
 /* ---- Added-token per-entry flags (same bitmask as encode_core.h) ---- */
 #define GEMMA_ADDED_FLAG_SPECIAL     (1u << 0)
@@ -69,7 +71,8 @@ typedef struct {
     int64_t        cap;
     int32_t        has_cap;
     int32_t        encode_special_tokens;
-    int32_t        use_piece_cache; /* 0: the workers gemma_encode_chunks creates keep no piece cache */
+    int32_t        use_piece_cache;   /* 0: disable the per-thread 9..16B L2 / legacy piece cache */
+    int32_t        use_pair_barriers; /* 0: space/newline barriers only; 1: exact 128x128 pair barriers + fast scan */
 } gemma_encode_opts_t;
 
 typedef struct {
