@@ -210,7 +210,18 @@ def test_an_id_buffer_takes_plain_memory_unless_asked_for_huge_pages_or_where_th
 ):
     count = 3 << 20
     monkeypatch.delenv(env.ENCODER_HUGE_PAGES, raising=False)
+    monkeypatch.delenv(env.PARQUET_DIRECT_DECODE, raising=False)
     assert id_buffer(count).flags.owndata, "off unless set true"
+    monkeypatch.setenv(env.PARQUET_DIRECT_DECODE, "1")
+    pooled = id_buffer(count)
+    assert pooled.dtype == np.int32 and pooled.shape == (count,) and pooled.flags.writeable
+    owner = pooled.base.obj if isinstance(pooled.base, memoryview) else pooled.base
+    assert isinstance(owner, pa.Buffer), "from 2 MiB up under PARQUET_DIRECT_DECODE=1, Arrow's buffer pool"
+    pooled[0], pooled[-1] = 11, 29
+    assert int(pooled[0]) == 11 and int(pooled[-1]) == 29
+    monkeypatch.setenv(env.PARQUET_DIRECT_DECODE, "0")
+    assert id_buffer(count).flags.owndata, "numpy's when PARQUET_DIRECT_DECODE is off"
+    monkeypatch.delenv(env.PARQUET_DIRECT_DECODE, raising=False)
     monkeypatch.setenv(env.ENCODER_HUGE_PAGES, "1")
     monkeypatch.setattr(native_build, "mmap", _platform(mmap=_RefusedAdvice, MADV_HUGEPAGE=14))
     refused = id_buffer(count)
@@ -221,6 +232,7 @@ def test_an_id_buffer_takes_plain_memory_unless_asked_for_huge_pages_or_where_th
     assert id_buffer(count).flags.owndata
     monkeypatch.undo()
     monkeypatch.setenv(env.ENCODER_HUGE_PAGES, "0")
+    monkeypatch.delenv(env.PARQUET_DIRECT_DECODE, raising=False)
     assert id_buffer(count).flags.owndata
 
 

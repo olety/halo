@@ -242,6 +242,10 @@ def fast_path_on(switch: str) -> bool:
 # Off unless set true, and not a fast-path switch: the C encoders' id buffers as huge-page mappings
 # (``native_build.id_buffer``). On or off, the rows come out the same.
 ENCODER_HUGE_PAGES = "HALO_ENCODER_HUGE_PAGES"
+# Off unless set true, and not a fast-path switch: 5-unit parallel header-minimal ``parquet_strings_direct.c``,
+# raw-text column pruning, L2-windowed direct Snappy streaming into Arrow buffers, and Arrow buffer pool for
+# 2 MiB+ encoder id buffers (``native_build.id_buffer``). Off, the exact 1571861c path runs.
+PARQUET_DIRECT_DECODE = "HALO_PARQUET_DIRECT_DECODE"
 # Not a fast-path switch: the bake's tokenized rows encoded straight into the memory file the pack pool's workers map
 # (``bake_pack_pool``); unset, where a fresh page of one fills fast on the host. On or off, the rows come out the same.
 PACK_POOL_MEMORY_FILE = "HALO_PACK_POOL_MEMORY_FILE"

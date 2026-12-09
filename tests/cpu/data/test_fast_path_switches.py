@@ -44,6 +44,7 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(env, "_switched_off", set())
     for switch in FAST_PATH_SWITCHES:
         monkeypatch.delenv(switch, raising=False)
+    monkeypatch.delenv(env.PARQUET_DIRECT_DECODE, raising=False)
     yield
     _restore_environ(before)
 
@@ -150,30 +151,68 @@ def test_lazy_tokenizer_off_loads_the_stock_tokenizer(tmp_path, monkeypatch):
         gc.unfreeze()
 
 
-def _compile_plan(monkeypatch) -> tuple[bool, int, str, str]:
-    """Whether the encoder compiles in units, the JSON reader's units, and the levels the reader and the parquet decoder
-    compile at."""
+def _compile_plan(monkeypatch) -> tuple[bool, int, str, list[str]]:
+    """Whether the encoder compiles in units, the JSON reader's units, the JSON reader's level, and the optimization
+    level(s) of the parquet decoder's compile command(s)."""
     started, commands = [], []
 
-    def refused(command, **kwargs):
+    def refused_run(command, **kwargs):
         commands.append(command)
         raise subprocess.CalledProcessError(1, command)
 
+    def refused_compiles(batch):
+        batch = list(batch)
+        commands.extend(batch)
+        raise subprocess.CalledProcessError(1, batch[0])
+
     monkeypatch.setattr(byte_level_bpe, "start_c_library_compile", lambda *args: started.append(args))
     monkeypatch.setattr(bpe_model_json, "start_c_library_compile", lambda *args: started.append(args))
-    monkeypatch.setattr(parquet_strings.subprocess, "run", refused)
+    monkeypatch.setattr(parquet_strings.subprocess, "run", refused_run)
+    monkeypatch.setattr(parquet_strings, "_run_compiles", refused_compiles)
     monkeypatch.setattr(parquet_strings, "_build", None)
     byte_level_bpe.start_byte_level_bpe_compile("qwen2")
     bpe_model_json.start_bpe_model_json_compile()
     parquet_strings.start_parquet_strings_build()
     assert parquet_strings._build.result() is None
-    return bool(started[0][3]), len(started[1][3]) if len(started[1]) > 3 else 0, started[1][2][0], commands[0][1]
+    return (
+        bool(started[0][3]),
+        len(started[1][3]) if len(started[1]) > 3 else 0,
+        started[1][2][0],
+        [command[1] for command in commands],
+    )
 
 
 def test_native_compile_units_off_compiles_the_encoder_and_reader_whole_and_the_reader_and_decoder_at_o2(monkeypatch):
-    assert _compile_plan(monkeypatch) == (True, 4, "-O1", "-O1")
+    assert _compile_plan(monkeypatch) == (True, 4, "-O1", ["-O1"])
+    monkeypatch.setenv(env.PARQUET_DIRECT_DECODE, "1")
+    assert _compile_plan(monkeypatch) == (True, 4, "-O1", ["-O0", "-O0", "-O1", "-O1", "-O1"])
     _off(monkeypatch, env.NATIVE_COMPILE_UNITS)
-    assert _compile_plan(monkeypatch) == (False, 0, "-O2", "-O2")
+    assert _compile_plan(monkeypatch) == (False, 0, "-O2", ["-O2"])
+    monkeypatch.delenv(env.PARQUET_DIRECT_DECODE, raising=False)
+    assert _compile_plan(monkeypatch) == (False, 0, "-O2", ["-O2"])
+
+
+def test_parquet_direct_decode_is_off_by_default_and_prunes_columns_when_enabled(tmp_path, monkeypatch):
+    path = _source(tmp_path)
+    build_word_level_tokenizer(["a", "b"]).save_pretrained(tmp_path / "tok")
+    config = PreprocessingConfig(model_name_or_path=str(tmp_path / "tok"), mode="text", text_field="text")
+    args = prepare_dataset_tool.PrepareDatasetArguments(input=path, output=str(tmp_path / "out"))
+    try:
+        prepare_dataset_tool.load_tokenizer(config)
+        default_ds = prepare_dataset_tool.load_input_dataset(args)["train"]
+        assert sorted(default_ds.column_names) == ["id", "text"]
+        monkeypatch.setenv(env.PARQUET_DIRECT_DECODE, "0")
+        prepare_dataset_tool.load_tokenizer(config)
+        off_ds = prepare_dataset_tool.load_input_dataset(args)["train"]
+        assert sorted(off_ds.column_names) == ["id", "text"]
+        monkeypatch.setenv(env.PARQUET_DIRECT_DECODE, "1")
+        prepare_dataset_tool.load_tokenizer(config)
+        pruned = prepare_dataset_tool.load_input_dataset(args)["train"]
+        assert pruned.column_names == ["text"]
+        assert default_ds["text"] == off_ds["text"] == pruned["text"]
+    finally:
+        byte_level_bpe.join_byte_level_bpe_prebuilds()
+        gc.unfreeze()
 
 
 def test_encoder_prebuild_off_starts_no_build_thread(monkeypatch):

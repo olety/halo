@@ -36,7 +36,7 @@ from halo.data.sources.parquet_strings import start_parquet_strings_build
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
-from halo.env import ENCODER_EARLY_COMPILE, GC_FREEZE, fast_path_on
+from halo.env import ENCODER_EARLY_COMPILE, GC_FREEZE, PARQUET_DIRECT_DECODE, env_flag, fast_path_on
 from halo.hardware import available_cpu_count
 from halo.model_loading.byte_level_bpe import prebuild_byte_level_bpe_encoder, start_byte_level_bpe_compile_for
 from halo.model_loading.gc_pause import cyclic_gc_paused
@@ -48,6 +48,18 @@ logger = logging.getLogger(__name__)
 
 # CPUs the bake's default worker count leaves to the tool's own process and the host.
 _BAKE_RESERVED_CPUS = 2
+
+# One-shot column hint set by load_tokenizer for the immediately following load_input_dataset in raw-text mode.
+_pending_input_columns: tuple[str, ...] | None = None
+
+
+def _text_input_columns(config: PreprocessingConfig) -> tuple[str, ...] | None:
+    """The single source column a plain raw-text bake reads, or None when other columns or guards apply."""
+    if config.mode != "text" or config.is_vlm or not env_flag(PARQUET_DIRECT_DECODE):
+        return None
+    if any(getattr(config, knob) for knob in (*TEMPLATE_COLUMN_KNOBS, "images_field")):
+        return None
+    return (config.text_field,)
 
 
 @dataclass
@@ -103,6 +115,8 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     """The bake's tokenizer; for a raw-text bake, its C encoder starts building while the input loads. The input's
     parquet string decoder and, for a tokenizer it serves, the C encoder compile while the tokenizer loads. Every object alive once the tokenizer
     is set up is moved out of the cyclic collector's scans (``gc.freeze``) before the collector resumes."""
+    global _pending_input_columns
+    _pending_input_columns = _text_input_columns(config)
     start_parquet_strings_build()
     if config.mode == "text" and fast_path_on(ENCODER_EARLY_COMPILE):
         start_byte_level_bpe_compile_for(config.model_name_or_path)
@@ -133,6 +147,8 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
 
 
 def load_vlm_processor(config: PreprocessingConfig):
+    global _pending_input_columns
+    _pending_input_columns = None
     logger.info(f"Loading VLM processor from {config.model_name_or_path}")
     processor = AutoProcessor.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_image_pixel_bounds(processor, config.min_pixels, config.max_pixels)
@@ -148,9 +164,11 @@ def load_vlm_processor(config: PreprocessingConfig):
 
 def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
+    global _pending_input_columns
+    columns, _pending_input_columns = _pending_input_columns, None
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_parquet_in_memory(args.input) or load_dataset_from_source(args.input)
+    dataset = load_parquet_in_memory(args.input, columns=columns) or load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):
         if args.test_size:

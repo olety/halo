@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import pyarrow as pa
 
-from halo.env import ENCODER_HUGE_PAGES, env_flag
+from halo.env import ENCODER_HUGE_PAGES, PARQUET_DIRECT_DECODE, env_flag
 
 # A transparent huge page: an id buffer this large or larger starts on its boundary, advised to the kernel as huge.
 _HUGE_PAGE_BYTES = 2 << 20
@@ -191,17 +191,24 @@ def id_buffer(count: int) -> np.ndarray:
     """An uninitialised int32 array of ``count`` ids for an encoder's C threads to write. With ``HALO_ENCODER_HUGE_PAGES``
     set true and from 2 MiB up it is a private anonymous mapping that starts on a huge-page boundary and is advised
     MADV_HUGEPAGE, so the threads' first writes fault 2 MiB pages rather than 4 KiB ones (a kernel that refuses the advice
-    leaves plain pages); unset (the default), below 2 MiB, where the platform has no such advice or refuses the
-    mapping, it is np.empty's.
+    leaves plain pages); otherwise from 2 MiB up with ``HALO_PARQUET_DIRECT_DECODE`` set true it comes from Arrow's
+    buffer pool (mimalloc, avoiding transparent-huge-page compaction stalls on fragmented hosts); unset (the default),
+    below 2 MiB, or where a huge-page mapping is refused or unsupported, it is np.empty's.
     Freed with the array."""
-    advice = getattr(mmap, "MADV_HUGEPAGE", None)
-    if 4 * count < _HUGE_PAGE_BYTES or advice is None or not env_flag(ENCODER_HUGE_PAGES):
+    if 4 * count < _HUGE_PAGE_BYTES:
         return np.empty(count, np.int32)
-    try:
-        region = mmap.mmap(-1, 4 * count + _HUGE_PAGE_BYTES, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
-    except OSError:
-        return np.empty(count, np.int32)
-    start = -np.frombuffer(region, np.uint8, 1).ctypes.data % _HUGE_PAGE_BYTES
-    with contextlib.suppress(OSError):
-        region.madvise(advice, start, 4 * count)
-    return np.frombuffer(region, np.int32, count, start)
+    if env_flag(ENCODER_HUGE_PAGES):
+        advice = getattr(mmap, "MADV_HUGEPAGE", None)
+        if advice is None:
+            return np.empty(count, np.int32)
+        try:
+            region = mmap.mmap(-1, 4 * count + _HUGE_PAGE_BYTES, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        except OSError:
+            return np.empty(count, np.int32)
+        start = -np.frombuffer(region, np.uint8, 1).ctypes.data % _HUGE_PAGE_BYTES
+        with contextlib.suppress(OSError):
+            region.madvise(advice, start, 4 * count)
+        return np.frombuffer(region, np.int32, count, start)
+    if env_flag(PARQUET_DIRECT_DECODE):
+        return np.frombuffer(pa.allocate_buffer(4 * count), np.int32, count)
+    return np.empty(count, np.int32)

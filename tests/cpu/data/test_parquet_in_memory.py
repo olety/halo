@@ -132,5 +132,21 @@ def test_rank_zero_bakes_the_in_memory_rows_and_the_other_rank_reads_the_same_ca
     }
 
 
+def test_column_pruning_skips_unused_columns_and_keeps_guard_sensitive_schemas(tmp_path):
+    path = _write_source(tmp_path)
+    full = load_parquet_in_memory(path)["train"]
+    pruned = load_parquet_in_memory(path, columns=("text",))["train"]
+    assert pruned.column_names == ["text"]
+    assert pruned["text"] == full["text"]
+    assert pruned._fingerprint != full._fingerprint
+
+    # Guard-sensitive schemas (VLM image or output-shadowing columns) are never pruned.
+    for extra in ("images", "input_ids"):
+        guarded = str(tmp_path / f"guarded-{extra}.parquet")
+        pq.write_table(pa.table({"text": ["a", "b"], extra: ["x", "y"]}), guarded)
+        loaded = load_parquet_in_memory(guarded, columns=("text",))["train"]
+        assert sorted(loaded.column_names) == sorted(["text", extra])
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
