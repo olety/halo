@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import weakref
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
@@ -55,21 +56,22 @@ _DIRECT_SIGNATURES = {
 # The decoder's build: started once per process (and mode), read by every decode.
 _build_lock = threading.Lock()
 _build: concurrent.futures.Future | None = None
-_build_for: tuple[concurrent.futures.Future, bool] | None = None
+_build_modes: weakref.WeakKeyDictionary[concurrent.futures.Future, bool] = weakref.WeakKeyDictionary()
 
 
 def start_parquet_strings_build() -> None:
     """Starts compiling the decoder on a thread, once per process, so a later read finds it built; nothing where
     ``HALO_PARQUET_C_DECODER`` is off."""
-    global _build, _build_for
+    global _build
     if not fast_path_on(PARQUET_C_DECODER):
         return
     direct = env_flag(PARQUET_DIRECT_DECODE)
     with _build_lock:
-        if _build is None or (_build_for is not None and _build_for[0] is _build and _build_for[1] != direct):
+        mode = None if _build is None else _build_modes.get(_build)
+        if _build is None or (mode is not None and mode != direct):
             build: concurrent.futures.Future = concurrent.futures.Future()
+            _build_modes[build] = direct
             _build = build
-            _build_for = (build, direct)
             threading.Thread(
                 target=_run_build, args=(build, direct), name="parquet-strings-build", daemon=True
             ).start()
@@ -243,7 +245,8 @@ def _decode_column(
         if start < 0 or start + chunk.total_compressed_size > whole.size:
             return None
         totals, code = np.zeros(3, np.int64), ctypes.c_int32(0)
-        if direct:
+        direct_abi = direct and len(library.pq_scan.argtypes) == 9
+        if direct_abi:
             handle = library.pq_scan(
                 whole.address + start,
                 chunk.total_compressed_size,
@@ -283,7 +286,7 @@ def _decode_column(
             )
         finally:
             library.pq_free(handle)
-        if direct and rc != 0:
+        if direct_abi and rc != 0:
             logger.info(f"Reading parquet column {leaf.name!r} with pyarrow: the decoder refused it (code {rc}).")
             return None
         if not wide or kind in _WIDE_TYPES:
