@@ -233,21 +233,22 @@ def warm_chunked_head_logprobs(
     if key in _warmed_head_logprobs_keys:
         return False
     _warmed_head_logprobs_keys.add(key)
-    # Use 256 rows (> SM count on Ada/Hopper) so TorchInductor selects the same non-split reduction kernel as
-    # Step 1, while two vocab tiles keep vocab_start symbolic without allocating a full [V, H] matrix.
+    # Use rows > SM count on Ada/Hopper so TorchInductor selects the non-split reduction kernel, and cover both
+    # 16-aligned (256), 8-mod-16 (264, odd completion lengths at batch=8) and unaligned (257) row counts so variable
+    # offline GRPO batches trigger zero live Triton compiles across ranks.
     n_vocab = VOCAB_TILE + 16 if (vocab_size % VOCAB_TILE != 0) else 2 * VOCAB_TILE
-    n_rows = 256
     with (
         torch.inference_mode(False),
         torch.enable_grad(),
         torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
     ):
-        hidden = torch.zeros((n_rows, 64), device=device, dtype=dtype, requires_grad=True)
         weight = torch.zeros((n_vocab, 64), device=device, dtype=dtype, requires_grad=True)
-        targets = torch.arange(n_rows, device=device, dtype=torch.int64) % n_vocab
-        targets[n_rows // 2 :] = (targets[n_rows // 2 :] + VOCAB_TILE) % n_vocab
-        logps, _ = chunked_head_logprobs(hidden, weight, targets, None, 1.0, compute_entropy=False)
-        torch.autograd.grad(logps.sum(), (hidden, weight))
+        for n_rows in (256, 264, 257):
+            hidden = torch.zeros((n_rows, 64), device=device, dtype=dtype, requires_grad=True)
+            targets = torch.arange(n_rows, device=device, dtype=torch.int64) % n_vocab
+            targets[n_rows // 2 :] = (targets[n_rows // 2 :] + VOCAB_TILE) % n_vocab
+            logps, _ = chunked_head_logprobs(hidden, weight, targets, None, 1.0, compute_entropy=False)
+            torch.autograd.grad(logps.sum(), (hidden, weight))
     torch.cuda.synchronize(device)
     return True
 
@@ -338,7 +339,12 @@ def start_nemotron_async_precompile_from_config(
         gpu_key = resolve_kernel_config_gpu(torch.cuda.current_device()) if torch.cuda.is_available() else "default"
 
     triton_shared = _is_shared_dir_across_ranks(_current_triton_cache_dir(), local_world_size)
-    shard_rank, shard_world = (int(local_rank), int(local_world_size)) if triton_shared else (0, 1)
+    if triton_shared:
+        shard_world = int(local_world_size)
+        # Rotate local_rank 0 to the tail shard so the rank owning serial post-wait warmups takes the lightest slice.
+        shard_rank = (int(local_rank) - 1) % shard_world
+    else:
+        shard_rank, shard_world = 0, 1
     # cast_parameters_to_run_dtype casts every non-EP parameter to dtype unless fp32_non_ep_params=True.
     param_dtypes: tuple[torch.dtype, ...] = (torch.float32, dtype) if fp32_non_ep_params else (dtype,)
     cfg = _nemotron_triton_config_from_checkpoint(
@@ -355,13 +361,17 @@ def start_nemotron_async_precompile_from_config(
     )
     all_specs = list(build_nemotron_triton_compile_specs(cfg))
     if use_adamw_bf16:
+        # FSDP2 shards 1D parameters (e.g. A_log, D, dt_bias of length mamba_heads=64 -> 8 elements/rank on 8 GPUs)
+        # across ranks, so local shard numel stays divisible by 16 only when the full dim is divisible by 16 * dp.
+        shard_div = dist.get_world_size() if is_multi_rank_run() else max(1, int(local_world_size))
+        dim_div = 16 * shard_div
         all_div16 = (
-            cfg.hidden_size % 16 == 0
-            and cfg.vocab_size % 16 == 0
-            and cfg.mamba_heads % 16 == 0
+            cfg.hidden_size % dim_div == 0
+            and cfg.vocab_size % dim_div == 0
+            and cfg.mamba_heads % dim_div == 0
             and cfg.mamba_head_dim % 16 == 0
             and cfg.ssm_state_size % 16 == 0
-            and (cfg.num_experts is None or int(cfg.num_experts) % 16 == 0)
+            and (cfg.num_experts is None or int(cfg.num_experts) % dim_div == 0)
         )
         has_skip_modes: tuple[bool, ...] = (
             (True,) if (max_grad_norm is not None and max_grad_norm > 0.0) else (True, False)

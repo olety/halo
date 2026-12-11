@@ -130,7 +130,13 @@ def is_triton_spec_disk_cached(spec: TritonCompileSpec) -> bool:
     key_hash = hashlib.sha256(spec.cache_key.encode("utf-8")).hexdigest()
     metadata_filename = f"{kernel_name[:150]}.json"
     metadata_group = get_cache_manager(key_hash).get_group(metadata_filename) or {}
-    return metadata_group.get(metadata_filename) is not None and any(k.endswith(".cubin") for k in metadata_group)
+    meta_path = metadata_group.get(metadata_filename)
+    if not meta_path or not os.path.isfile(meta_path) or os.path.getsize(meta_path) == 0:
+        return False
+    return any(
+        k.endswith(".cubin") and bool(p) and os.path.isfile(p) and os.path.getsize(p) > 0
+        for k, p in metadata_group.items()
+    )
 
 
 def build_spec_emitter(sm: int):

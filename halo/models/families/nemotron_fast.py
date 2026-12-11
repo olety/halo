@@ -1242,12 +1242,17 @@ def _warm_nemotron_model_kernels_async(model: nn.Module, tcfg: object, first_par
     sm = major * 10 + minor
     dtype = first_param.dtype if first_param.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
     top_k = getattr(tcfg, "num_experts_per_tok", None)
-    moe_mixers = [
-        m for m in model.modules() if hasattr(m, "top_k") and hasattr(m, "up_proj") and hasattr(m, "down_proj")
-    ]
+
+    def _discover_moe_mixers(target: nn.Module | None) -> list[nn.Module]:
+        if target is None:
+            return []
+        return [
+            m for m in target.modules() if hasattr(m, "top_k") and hasattr(m, "up_proj") and hasattr(m, "down_proj")
+        ]
 
     early_active = is_early_precompile_active()
     if not early_active:
+        moe_mixers = _discover_moe_mixers(model)
         mixers = [m for m in model.modules() if isinstance(m, nemotron_modeling.NemotronHMamba2Mixer)]
         param_dtypes = tuple(sorted({torch.bfloat16, *(p.dtype for m in mixers for p in (m.D, m.dt_bias))}, key=str))
         ep_size = max((int(getattr(m, "ep_size", 1)) for m in moe_mixers), default=1)
@@ -1280,9 +1285,13 @@ def _warm_nemotron_model_kernels_async(model: nn.Module, tcfg: object, first_par
         )
         start_nemotron_triton_precompile(triton_cfg)
 
+    model_ref = weakref.ref(model)
+
+    # Resolve MoE mixers lazily at finalize time: _load_undistributed_model runs apply_ep_layers after
+    # finalize_loaded_model, so eager capture misses EP layers on ep_size==1 grouped-GEMM runs.
     def _finalize() -> None:
         mark_nemotron_moe_warmed(device, top_k=int(top_k) if top_k is not None else None, readonly=True)
-        for m in moe_mixers:
+        for m in _discover_moe_mixers(model_ref()):
             if hasattr(m, "_warm_expert_kernels") and not hasattr(m.up_proj, "to_local"):
                 m_dev = m.up_proj.device
                 if m_dev.type == "cuda":
