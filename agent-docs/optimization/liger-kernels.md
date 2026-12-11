@@ -264,6 +264,13 @@ cross_entropy=False`, because CE preserves logits for metrics and works with eve
 
 With `use_liger_kernel: false`, SFT's TRL `chunked_nll` loss type becomes `nll` ([SFT → Configuration](../training-methods/sft.md#configuration)).
 
+The fused loss of a causal LM's forward (`_fused_causal_lm_loss`) passes Liger only the rows a shifted label
+supervises. It sets Liger's `chunk_mem_const` so a chunk holds about `LOGIT_CHUNK_ELEMENTS` logits
+(`halo/kernels/logprobs.py`). Liger's default bounds a chunk to rows x hidden size logits: over Nemotron-H Lightning's
+131,072-token vocabulary and 2,688-wide head, 32 chunks for 1,024 rows, each re-reading the head's weight. On one H200
+the head's forward and backward at 1,024 rows, a quarter of them unsupervised, took 31.4 ms that way and 3.7 ms in
+one chunk of the supervised rows.
+
 ### Kernel implementation
 
 Liger's dispatcher ranks a CuTe DSL kernel ahead of Triton for most ops on sm_90+

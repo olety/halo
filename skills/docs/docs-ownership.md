@@ -177,6 +177,7 @@ changes.
 | `halo/kernels/histogram.py` | `agent-docs/training-methods/callbacks.md` |
 | `halo/kernels/expert_gemm.py`, `halo/kernels/grouped_mm.py` | `agent-docs/optimization/grouped-gemm.md` |
 | `halo/kernels/fused_glu.py` | `agent-docs/models/glm4.md`, `agent-docs/models/gpt-oss.md`, `agent-docs/optimization/liger-kernels.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md`, `agent-docs/optimization/grouped-gemm.md`, `agent-docs/optimization/torch-compile.md`, `agent-docs/parallelism/expert-parallelism.md` |
+| `halo/kernels/mamba2_scan/`, `halo/kernels/gated_rms_norm.py` | `agent-docs/models/nemotron-h.md` |
 | `halo/kernels/moe_permute.py` | `agent-docs/optimization/grouped-gemm.md`, `agent-docs/parallelism/expert-parallelism.md`, `agent-docs/reference/troubleshooting.md` |
 | `halo/kernels/moe_route_sort.py` | `agent-docs/optimization/grouped-gemm.md`, `agent-docs/infrastructure/deepep.md`, `agent-docs/parallelism/expert-parallelism.md`, `agent-docs/optimization/torch-compile.md`, `agent-docs/reference/troubleshooting.md` |
 | `halo/kernels/hyper_connection.py`, `halo/kernels/gated_residual.py`, `halo/models/hyper_connections.py`, `halo/models/families/qwen4_exp/gated_residual.py` | `agent-docs/optimization/hyper-connection-kernels.md`, `agent-docs/optimization/torch-compile.md`, `agent-docs/models/glm5-next.md`, `agent-docs/models/deepseek-v4.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md`, `human-docs/environment-variables.md` |
@@ -202,6 +203,7 @@ changes.
 |---|---|
 | `halo/callbacks/` | `agent-docs/training-methods/callbacks.md` |
 | `halo/callbacks/gradient_checkpointing_plan.py`, `halo/models/gradient_checkpointing_plan.py` | `agent-docs/training-methods/callbacks.md`, `agent-docs/data/filesystem-handling.md`, `agent-docs/reference/configuration-reference.md` |
+| `halo/callbacks/micro_batched_forward.py`, `halo/models/micro_batched_forward.py` | `agent-docs/training-methods/callbacks.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/callbacks/factory.py` | `agent-docs/training-methods/callbacks.md`, `agent-docs/optimization/throughput-benchmarks.md` |
 | `halo/callbacks/torch_profiler.py` | `agent-docs/training-methods/callbacks.md`, `agent-docs/reference/debugging.md` |
 | `halo/models/moe/{balancing,config_fields,router_logits,router_aux_gradient}.py`, `halo/callbacks/balancing.py` | `agent-docs/training-methods/callbacks.md`, `agent-docs/models/README.md` |

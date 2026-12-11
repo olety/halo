@@ -3,6 +3,7 @@
 reads differently from the release and both engines. ``in_proj`` is scaled up where a row must cross: at stock init a
 crossed boundary moves the logits by rounding alone."""
 
+from collections import Counter
 from types import ModuleType, SimpleNamespace
 
 import peft.tuners.tuners_utils as peft_tuners_utils
@@ -24,9 +25,11 @@ from halo.data.collators.factory import select_data_collator
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors.materialization import init_checkpoint_absent_modules
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model
+from halo.models import kernel_warmups
 from halo.models.attention.tree import resolve_tree_plan_options
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.segment_markers import reject_pipeline_packed_rows, segment_markers_for
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.nemotron_h import write_tiny_hub_checkpoint
@@ -36,14 +39,22 @@ from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model, w
 _SEED = 1234
 _COMPOSITE = TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]
 _MIXER = nemotron_modeling.NemotronHMamba2Mixer
+_ATTENTION = nemotron_modeling.NemotronHAttention
+_MOE = nemotron_modeling.NemotronHMoE
+_BLOCK = nemotron_modeling.NemotronHBlock
+_BLOCK_NORM = nemotron_modeling.NemotronHRMSNorm
 _SCALE = radio_modeling.RadioLayerScale
+_NORM = nemotron_modeling.NemotronHRMSNormGated
 # The module's attributes as a fresh process holds them; workers collect before any test runs a patch.
 _STOCK_ATTRIBUTES = {
     (nemotron_modeling, "mamba2_chunk_scan"): nemotron_modeling.mamba2_chunk_scan,
     (nemotron_modeling, "mamba2_split_conv1d_scan_combined"): nemotron_modeling.mamba2_split_conv1d_scan_combined,
     (_MIXER, "__init__"): _MIXER.__init__,
     (_MIXER, "forward"): _MIXER.forward,
+    (_BLOCK, "forward"): _BLOCK.forward,
     (_SCALE, "__init__"): _SCALE.__init__,
+    (_NORM, "forward"): _NORM.forward,
+    (_BLOCK_NORM, "forward"): _BLOCK_NORM.forward,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): peft_tuners_utils._check_lora_target_modules_mamba,
 }
 _STOCK_SCAN = nemotron_modeling.mamba2_chunk_scan
@@ -320,6 +331,111 @@ def test_a_packed_row_under_reentrant_checkpointing_matches_the_plain_row(patche
         assert _rel(gradients[1][name], plain) < _EXACT * 10, name
 
 
+def _projection_calls(model) -> Counter:
+    """Forwards of each Mamba mixer's ``in_proj``, each attention mixer's ``q_proj`` and each MoE block's router,
+    counted by mixer kind."""
+    calls: Counter = Counter()
+
+    def count(kind: type):
+        return lambda *_: calls.update([kind])
+
+    for module in model.modules():
+        if isinstance(module, _MIXER):
+            module.in_proj.register_forward_hook(count(_MIXER))
+        elif isinstance(module, _ATTENTION):
+            module.q_proj.register_forward_hook(count(_ATTENTION))
+        elif isinstance(module, _MOE):
+            module.gate.register_forward_hook(count(_MOE))
+    return calls
+
+
+def _scoped_step(model, row: dict, use_reentrant: bool = True) -> dict[str, torch.Tensor]:
+    """One backward under the checkpointing the EP trainer enables; every parameter's gradient."""
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": use_reentrant})
+    model(**row, use_cache=False).loss.backward()
+    return {name: param.grad.clone() for name, param in model.named_parameters() if param.grad is not None}
+
+
+def _labelled_row() -> dict[str, torch.Tensor]:
+    row = _packed_row(_LENGTHS)
+    row["labels"] = row["input_ids"].clone()
+    return row
+
+
+def _mixers_of(model) -> Counter:
+    return Counter(type(module) for module in model.modules() if isinstance(module, (_MIXER, _ATTENTION, _MOE)))
+
+
+@pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
+def test_each_mixer_runs_once_under_reentrant_checkpointing_with_the_recomputes_gradients(
+    patched, monkeypatch, attn_implementation
+):
+    steps = {}
+    for single_pass in ("0", "1"):
+        monkeypatch.setenv("HALO_NEMOTRON_SINGLE_PASS", single_pass)
+        model = _crossing_model(attn_implementation).train()
+        calls = _projection_calls(model)
+        steps[single_pass] = (_scoped_step(model, _labelled_row()), calls, _mixers_of(model))
+    (recomputed, recomputed_calls, mixers), (once, once_calls, _) = steps["0"], steps["1"]
+    assert mixers == {_MIXER: 2, _ATTENTION: 1, _MOE: 3}
+    assert recomputed_calls == {kind: 2 * count for kind, count in mixers.items()}
+    assert once_calls == mixers
+    for trained in ("mixer.in_proj", "mixer.q_proj", "mixer.experts", "mixer.gate", "mixer.shared_experts"):
+        assert any(trained in name for name in once), trained
+    assert once.keys() == recomputed.keys()
+    for name, gradient in recomputed.items():
+        assert torch.equal(once[name], gradient), name
+
+
+def _room_requests(monkeypatch, has_room: bool) -> list[torch.device]:
+    """Each first pass's request for room, answered ``has_room``."""
+    requests = []
+
+    def answer(device: torch.device) -> bool:
+        requests.append(device)
+        return has_room
+
+    monkeypatch.setattr(nemotron_h, "_has_room_for_graph", answer)
+    return requests
+
+
+def test_a_mixer_without_room_for_its_graph_recomputes(patched, monkeypatch):
+    requests = _room_requests(monkeypatch, has_room=False)
+    model = _crossing_model().train()
+    calls = _projection_calls(model)
+    without_room = _scoped_step(model, _labelled_row())
+    mixers = _mixers_of(model)
+    assert len(requests) == sum(mixers.values()), "each first pass asks once for room"
+    assert calls == {kind: 2 * count for kind, count in mixers.items()}
+    monkeypatch.setenv("HALO_NEMOTRON_SINGLE_PASS", "0")
+    recomputed = _scoped_step(_crossing_model().train(), _labelled_row())
+    for name, gradient in recomputed.items():
+        assert torch.equal(without_room[name], gradient), name
+
+
+def test_a_non_reentrant_checkpoint_keeps_no_graph(patched, monkeypatch):
+    """Its first pass runs with grad, and its recompute fills what that pass dropped."""
+    requests = _room_requests(monkeypatch, has_room=True)
+    model = _crossing_model().train()
+    calls = _projection_calls(model)
+    non_reentrant = _scoped_step(model, _labelled_row(), use_reentrant=False)
+    assert not requests
+    assert calls == {kind: 2 * count for kind, count in _mixers_of(model).items()}
+    reentrant = _scoped_step(_crossing_model().train(), _labelled_row())
+    assert requests
+    for name, gradient in reentrant.items():
+        assert _rel(non_reentrant[name], gradient) < _EXACT, name
+
+
+def test_a_no_grad_forward_through_a_reentrant_checkpoint_keeps_no_graph(patched, monkeypatch):
+    requests = _room_requests(monkeypatch, has_room=True)
+    model = _crossing_model().train()
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+    with torch.no_grad():
+        model(**_labelled_row(), use_cache=False)
+    assert not requests
+
+
 @pytest.mark.parametrize("padding_side", ["left", "right"])
 def test_padding_leaves_a_shorter_row_as_it_runs_alone(patched, padding_side):
     """The release's tokenizer pads left, which moves the real tokens off the chunk grid."""
@@ -580,10 +696,22 @@ def test_a_training_step_leaves_the_layer_scale_alone(patched):
         (nemotron_modeling, "mamba2_chunk_scan"),
         (_MIXER, "__init__"),
         (_MIXER, "forward"),
+        (_BLOCK, "forward"),
         (_SCALE, "__init__"),
+        (_NORM, "forward"),
+        (_BLOCK_NORM, "forward"),
         (peft_tuners_utils, "_check_lora_target_modules_mamba"),
     ],
-    ids=["chunk_scan", "mixer_init", "mixer_forward", "layer_scale_init", "peft_mamba_check"],
+    ids=[
+        "chunk_scan",
+        "mixer_init",
+        "mixer_forward",
+        "block_forward",
+        "layer_scale_init",
+        "gated_norm_forward",
+        "block_norm_forward",
+        "peft_mamba_check",
+    ],
 )
 def test_a_moved_upstream_signature_refuses_every_patch(stock, monkeypatch, owner_name):
     owner, name = owner_name
@@ -609,12 +737,23 @@ def test_a_peft_release_without_the_mamba_target_check_refuses_every_patch(stock
 
 def test_the_patches_apply_once(stock):
     apply_nemotron_h_patches()
-    patched = (_MIXER.forward, _MIXER.__init__, _SCALE.__init__, peft_tuners_utils._check_lora_target_modules_mamba)
+    patched = (
+        _MIXER.forward,
+        _MIXER.__init__,
+        _BLOCK.forward,
+        _SCALE.__init__,
+        _NORM.forward,
+        _BLOCK_NORM.forward,
+        peft_tuners_utils._check_lora_target_modules_mamba,
+    )
     apply_nemotron_h_patches()
     assert (
         _MIXER.forward,
         _MIXER.__init__,
+        _BLOCK.forward,
         _SCALE.__init__,
+        _NORM.forward,
+        _BLOCK_NORM.forward,
         peft_tuners_utils._check_lora_target_modules_mamba,
     ) == patched
 
@@ -626,12 +765,126 @@ def test_the_patches_apply_once(stock):
 )
 def test_the_family_branch_applies_them(stock, config):
     apply_family_patches(config, "sdpa")
-    assert nemotron_modeling.mamba2_chunk_scan is nemotron_h._document_chunk_scan
+    assert nemotron_modeling.mamba2_chunk_scan is nemotron_h._dispatch_document_chunk_scan
 
 
 def test_another_family_leaves_them_alone(stock):
     apply_family_patches(JambaConfig(), "sdpa")
     assert nemotron_modeling.mamba2_chunk_scan is _STOCK_SCAN
+
+
+def test_the_patch_registers_the_scan_and_norm_warm_ups(stock, monkeypatch):
+    monkeypatch.setattr(kernel_warmups, "_warmups", [])
+    apply_nemotron_h_patches()
+    assert kernel_warmups._warmups == [
+        nemotron_h.warm_mamba_scan_kernels,
+        nemotron_h.warm_gated_norm_kernels,
+        nemotron_h.warm_block_norm_kernels,
+    ]
+
+
+def test_a_cpu_row_runs_the_body_and_never_the_kernel(monkeypatch):
+    def kernel(*_args, **_kwargs):
+        raise AssertionError("a CPU row reached the CUDA kernel")
+
+    monkeypatch.setattr(nemotron_h, "mamba2_chunk_scan", kernel)
+    inputs = _scan_inputs(2, 24)
+    ours = nemotron_h._dispatch_document_chunk_scan(**inputs, **_scan_arguments())
+    assert _rel(ours, _STOCK_SCAN(**inputs, **_scan_arguments())) < _EXACT
+
+
+@pytest.mark.parametrize(
+    ("dtype", "warmed"), [(torch.bfloat16, (torch.bfloat16,)), (torch.float32, (torch.bfloat16, torch.float32))]
+)
+def test_the_warm_up_compiles_each_mixer_geometry_once_in_bf16_and_the_weight_dtype(monkeypatch, dtype, warmed):
+    calls = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        nemotron_h, "warm_mamba2_chunk_scan", lambda device, **geometry: calls.append((device, geometry))
+    )
+    config = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    nemotron_h.warm_mamba_scan_kernels(NemotronHForCausalLM(config).to(dtype))
+    geometry = {
+        "heads": config.mamba_num_heads,
+        "head_dim": config.mamba_head_dim,
+        "state_size": config.ssm_state_size,
+        "groups": config.n_groups,
+        "chunk_size": config.chunk_size,
+        "dtypes": warmed,
+        "param_dtypes": warmed,
+        "include_initial_states": False,
+    }
+    assert calls == [(torch.device("cuda", 0), geometry)]
+
+
+def test_a_cpu_row_runs_the_eager_norm_and_never_the_kernel(patched, monkeypatch):
+    def kernel(*_args, **_kwargs):
+        raise AssertionError("a CPU row reached the fused norm")
+
+    monkeypatch.setattr(nemotron_h, "gated_rms_norm", kernel)
+    torch.manual_seed(_SEED)
+    norm = nemotron_modeling.NemotronHRMSNormGated(16, group_size=8)
+    hidden, gate = torch.randn(2, 5, 16), torch.randn(2, 5, 16)
+    assert torch.equal(norm(hidden, gate), _STOCK_ATTRIBUTES[(_NORM, "forward")](norm, hidden, gate))
+    block_norm = _BLOCK_NORM(16)
+    assert torch.equal(block_norm(hidden), _STOCK_ATTRIBUTES[(_BLOCK_NORM, "forward")](block_norm, hidden))
+
+
+@pytest.mark.parametrize(
+    ("dtype", "warmed"), [(torch.bfloat16, (torch.bfloat16,)), (torch.float32, (torch.bfloat16, torch.float32))]
+)
+def test_the_norm_warm_up_compiles_each_mixer_width_once_in_bf16_and_the_weight_dtype(monkeypatch, dtype, warmed):
+    calls = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(nemotron_h, "warm_gated_rms_norm", lambda device, **shape: calls.append((device, shape)))
+    config = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    model = NemotronHForCausalLM(config).to(dtype)
+    nemotron_h.warm_gated_norm_kernels(model)
+    mixer = next(module for module in model.modules() if isinstance(module, _MIXER))
+    shape = {
+        "hidden_size": config.mamba_num_heads * config.mamba_head_dim,
+        "group_size": mixer.norm.group_size,
+        "projection_size": mixer.in_proj.weight.shape[0],
+        "input_dtypes": (torch.float32,),
+        "gate_dtypes": warmed,
+        "weight_dtypes": warmed,
+        "out_dtypes": warmed,
+    }
+    assert calls == [(torch.device("cuda", 0), shape)]
+
+
+@pytest.mark.parametrize(
+    ("dtype", "warmed"), [(torch.bfloat16, (torch.bfloat16,)), (torch.float32, (torch.bfloat16, torch.float32))]
+)
+def test_the_block_norm_warm_up_compiles_each_width_once_in_bf16_and_the_weight_dtype(monkeypatch, dtype, warmed):
+    calls = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(nemotron_h, "warm_rms_norm", lambda device, **shape: calls.append((device, shape)))
+    config = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    nemotron_h.warm_block_norm_kernels(NemotronHForCausalLM(config).to(dtype))
+    shape = {"hidden_size": config.hidden_size, "input_dtypes": warmed, "weight_dtypes": warmed}
+    assert calls == [(torch.device("cuda", 0), shape)]
+
+
+def test_the_block_norm_warm_up_compiles_nothing_with_its_switch_off(monkeypatch):
+    monkeypatch.setenv("HALO_NEMOTRON_FUSED_BLOCK_NORM", "0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(nemotron_h, "warm_rms_norm", lambda *_args, **_kwargs: pytest.fail("it warmed"))
+    nemotron_h.warm_block_norm_kernels(NemotronHForCausalLM(NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)))
+
+
+def test_the_warm_up_compiles_nothing_without_cuda(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(nemotron_h, "warm_mamba2_chunk_scan", lambda *_args, **_kwargs: pytest.fail("it warmed"))
+    monkeypatch.setattr(nemotron_h, "warm_gated_rms_norm", lambda *_args, **_kwargs: pytest.fail("it warmed"))
+    monkeypatch.setattr(nemotron_h, "warm_rms_norm", lambda *_args, **_kwargs: pytest.fail("it warmed"))
+    model = NemotronHForCausalLM(NemotronHConfig(**TINY_NEMOTRON_H_CONFIG))
+    nemotron_h.warm_mamba_scan_kernels(model)
+    nemotron_h.warm_gated_norm_kernels(model)
+    nemotron_h.warm_block_norm_kernels(model)
 
 
 def test_the_packing_collator_marks_the_row_and_the_model_keeps_it_apart(patched):

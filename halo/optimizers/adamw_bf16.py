@@ -56,9 +56,10 @@ _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
-# B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
-# which compiles to a lone tensor's per-element code.
-_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
+# H100/H200, B200 and B300, where the multi-tensor launch is measured. On one H200 a step of an ep8 rank's 378 bf16
+# tensors takes 18.1 ms instead of 32.8 ms, bit for bit the same after 10 steps. Elsewhere each launch steps one
+# tensor at TABLE_SIZE 1, which compiles to a lone tensor's per-element code.
+_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
@@ -534,3 +535,16 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
             f"{fp32_count / 1e6:.1f}M fp32 params (standard)"
         )
     return optimizer
+
+
+def get_adamw_bf16_triton_kernels() -> dict[str, Any]:
+    """Return the Triton JIT kernel and launch constants owned by ``AdamWBF16`` for offline precompilation."""
+    return {
+        "adam_bf16_sr": _adam_bf16_sr_kernel,
+        "blocks_per_program": _BLOCKS_PER_PROGRAM,
+        "num_warps": _ADAM_NUM_WARPS,
+        "block_size": SR_BLOCK_SIZE,
+        "max_registers": _ADAM_MAX_REGISTERS,
+        "max_tensors_per_launch": _MAX_TENSORS_PER_LAUNCH,
+        "multi_tensor_caps": _MULTI_TENSOR_LAUNCH_CAPABILITIES,
+    }

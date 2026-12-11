@@ -1,9 +1,11 @@
 #!/usr/bin/env python
 """Nemotron-H's Mamba block at the release's shape on the CUDA conv kernel, whose packed path and recompute only run
-here: documents equal themselves alone, each GC mode equals no GC, the grouped body equals upstream's, and the recompute
-stays under its per-token memory bar."""
+here: documents equal themselves alone, each GC mode equals no GC, the grouped body equals upstream's, the recompute
+stays under its per-token memory bar, and under the trainer's scoped checkpoint the mixer runs once with the recompute's
+gradients."""
 
 import functools
+import os
 import statistics
 import time
 
@@ -14,6 +16,7 @@ from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_model
 
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import NEMOTRON_H_RELEASE_TEXT_CONFIG
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
@@ -202,6 +205,60 @@ def test_the_recompute_stays_under_its_bar(device: torch.device, tokens: int) ->
     assert per_token <= _RECOMPUTE_MB_PER_TOKEN, f"{per_token} MB/token"
 
 
+def _scoped_step(block, hidden, environment: dict[str, str]) -> tuple[int, dict[str, torch.Tensor]]:
+    """One reentrant backward inside a recompute scope, as the EP trainer checkpoints, under ``environment``: the
+    mixer's ``in_proj`` forwards, and every gradient with the input's."""
+    block.gradient_checkpointing = True
+    block._gradient_checkpointing_func = scoped_checkpoint_func(functools.partial(checkpoint, use_reentrant=True))
+    saved = {name: os.environ.get(name) for name in environment}
+    os.environ.update(environment)
+    calls = []
+    handle = block.mixer.in_proj.register_forward_hook(lambda *_: calls.append(None))
+    try:
+        block.zero_grad(set_to_none=True)
+        hidden.grad = None
+        block(hidden).float().pow(2).mean().backward()
+    finally:
+        handle.remove()
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name)
+            else:
+                os.environ[name] = value
+    grads = {name: param.grad.clone() for name, param in block.named_parameters()}
+    return len(calls), {**grads, "<input>": hidden.grad.clone()}
+
+
+def test_the_mixer_runs_once_with_the_recomputes_gradients(device: torch.device) -> None:
+    """With room the first pass's graph serves the backward; with none the mixer recomputes. Both passes compute the
+    same forward, so either way every gradient is the recompute's bit for bit."""
+    block = _block(device)
+    hidden = _hidden(_ROW_TOKENS, device).requires_grad_(True)
+    recomputed_calls, recomputed = _scoped_step(block, hidden, {"HALO_NEMOTRON_SINGLE_PASS": "0"})
+    assert recomputed_calls == 2
+    for memory, calls in (("1.0", 1), ("0", 2)):
+        environment = {"HALO_NEMOTRON_SINGLE_PASS": "1", "HALO_NEMOTRON_SINGLE_PASS_MEMORY": memory}
+        single_calls, single = _scoped_step(block, hidden, environment)
+        assert single_calls == calls, f"memory {memory}: {single_calls} in_proj forwards"
+        for name, gradient in recomputed.items():
+            assert torch.equal(single[name], gradient), f"memory {memory}: {name}"
+
+
+def _scoped_milliseconds(device: torch.device, single_pass: str) -> float:
+    """One layer's scoped reentrant forward and backward, median over a few passes after the first."""
+    block = _block(device)
+    hidden = _hidden(_ROW_TOKENS, device).requires_grad_(True)
+    environment = {"HALO_NEMOTRON_SINGLE_PASS": single_pass, "HALO_NEMOTRON_SINGLE_PASS_MEMORY": "1.0"}
+    times = []
+    for _ in range(_TIMED_PASSES + 1):
+        torch.cuda.synchronize()
+        start = time.perf_counter()
+        _scoped_step(block, hidden, environment)
+        torch.cuda.synchronize()
+        times.append((time.perf_counter() - start) * 1e3)
+    return statistics.median(times[1:])
+
+
 def _layer_milliseconds(device: torch.device, lengths: tuple[int, ...] | None) -> float:
     """One layer's reentrant forward and backward, median over a few passes after the first."""
     block = _block(device)
@@ -253,7 +310,13 @@ def run(ctx):
             f"the_recompute_stays_under_its_bar[{tokens}]",
             functools.partial(test_the_recompute_stays_under_its_bar, device, tokens),
         )
+    record_check(
+        checks,
+        "the_mixer_runs_once_with_the_recomputes_gradients",
+        lambda: test_the_mixer_runs_once_with_the_recomputes_gradients(device),
+    )
     metrics = {"layer_ms[whole_row]": _layer_milliseconds(device, None)}
+    metrics.update({f"scoped_layer_ms[single_pass={flag}]": _scoped_milliseconds(device, flag) for flag in ("0", "1")})
     metrics.update({f"layer_ms[{name}]": _layer_milliseconds(device, lengths) for name, lengths in _DOCUMENTS.items()})
     return {"checks": checks, "metrics": metrics}
 

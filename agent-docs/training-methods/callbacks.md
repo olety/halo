@@ -16,6 +16,7 @@ Scripts assemble them in `configure_balancing_and_build_callbacks(...)` (`halo/e
 | `TorchProfilerCallback` | Per-rank traces, memory timeline | `enable_torch_profiler: true` ([Debugging](../reference/debugging.md)) |
 | `PhaseTimerCallback` | The `reduce` and `optimizer` phases and the step boundary of the on-policy GRPO [phase times](async-grpo/monitoring.md#phase-times) | `log_phase_times: true`, registered by the trainer |
 | `GradientCheckpointingPlanCallback` | Relaxes gradient checkpointing to what the memory budget needs | `gradient_checkpointing_plan: auto` |
+| `MicroBatchedForwardCallback` | Runs a labelled SFT batch as micro-batches of whole rows | `HALO_SFT_MICRO_BATCH_TOKENS` set, added by `scripts/training/sft.py` |
 | `VariableSchedulerCallback` | Schedules a model attribute | Added by SMPO (`use_margin_schedule`) and offline GRPO (`initial_min_log_prob`) |
 | `MtpAcceptanceGate` | Fails a head fit whose held-out acceptance fell | `mtp_train_scope: head_only` with `mtp_min_acceptance_gain` set ([MTP heads](../optimization/mtp-heads.md#acceptance)) |
 | `TokenMixCheckpointCallback` | Writes the token mix's fingerprint into each checkpoint's `trainer_state.json` for the resume check | Added by `scripts/training/sft.py` on a `token_sources` run ([Pre-training](pretraining.md#training-from-datatrove-token-folders)) |
@@ -137,6 +138,14 @@ The contract is checked on the enabled tree, not the class declaration: a rename
 - **Refused** at startup under pipeline parallelism, `torch_compile`, `auto_find_batch_size` (it answers an OOM by halving the batch), trainers that generate rollouts (TRL re-enables checkpointing around generation), rows the collator does not pack (every trainer but SFT), multimodal rows, a model that loops some of its layers (Inkling-2-Mini, whose unchecked looped layer keeps an activation set per pass), activation offload, an explicit `every_n_layers`, text decoder layers that are not `GradientCheckpointingLayer` (model-level checkpointing), or with checkpointing off.
 
 On 8× B300 (1.2.0), packed dense SFT at s8192 resolves to no checkpointing and runs 25.5% faster than full checkpointing; packed dense SFT at s32768 and Qwen3.5-35B-A3B ep8 match the best fixed policy within 0.4%.
+
+### MicroBatchedForwardCallback
+
+`HALO_SFT_MICRO_BATCH_TOKENS` (`halo/callbacks/micro_batched_forward.py`, the split in `halo/models/micro_batched_forward.py`) wraps the trained model's forward at train begin. A labelled training call by keyword, with `num_items_in_batch`, whose tensors are all row-shaped or scalar, runs as the fewest micro-batches of whole rows that hold at most the bound each, counted in rows of `max_length` so every rank of an EP group runs the same micro-batches.
+
+- **The step:** each micro-batch but the last runs its forward, then its backward from the gradient the trainer gave the previous step's loss; the last runs its forward only and returns the whole batch's loss (and token accuracy, and logits where the forward returns them), whose backward the trainer runs. Each micro-batch's loss is its sum over `num_items_in_batch`, so the losses and gradients add up to one forward's. The first labelled call runs whole, since its loss's gradient is not known yet; a later loss gradient that differs fails on the device.
+- **One reduction:** an inner backward runs with accelerate's gradient state on an inner micro-step (EP's router and replicated all-reduce hooks wait) and every FSDP2 group keeping its parameters gathered and its gradient unreduced, so the trainer's backward reduces the sum once, as one forward does.
+- **Refused** when the forward returns a field the micro-batches cannot rebuild (an aux loss, router logits, hidden states) or a tuple, and without `max_length`.
 
 ### VariableSchedulerCallback
 

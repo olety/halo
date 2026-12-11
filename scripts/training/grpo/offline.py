@@ -3,6 +3,8 @@
 
 from functools import partial
 
+import torch
+
 from halo.callbacks.generate_examples import GenerateExamplesCallback
 from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments
 from halo.configs.parallelism_arguments import ParallelismArguments
@@ -22,6 +24,10 @@ from halo.entrypoints.model_setup import (
     load_model_and_tokenizer,
     log_model_info,
 )
+from halo.entrypoints.nemotron_precompile import (
+    start_nemotron_async_precompile_from_config,
+    wait_nemotron_async_precompile,
+)
 from halo.entrypoints.script import (
     ScriptContext,
     configure_balancing_and_build_callbacks,
@@ -31,9 +37,16 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.env import nemotron_async_precompile_enabled
+from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
+from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
+from halo.models.families.nemotron_fast import nemotron_fast_path_enabled, nemotron_unpad_padded_enabled
+from halo.models.introspection.config_access import model_type_matches
 from halo.runtime.collectives import barrier
+from halo.runtime.ranks import get_local_world_size
+from halo.trainers.construction.optimizer_selection import resolve_bf16_optimizer
 from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 
@@ -95,6 +108,59 @@ def main():
         trainer_cls=OfflineGRPOTrainer,
     )
     parallelism_config = context.parallelism_config
+    local_world_size = get_local_world_size()
+    async_precompile_started = False
+    if nemotron_async_precompile_enabled() and torch.cuda.is_available() and not offline_grpo_config.use_cpu:
+        checkpoint_config, _ = probe_checkpoint(
+            model_config.model_name_or_path,
+            revision=model_config.model_revision,
+            trust_remote_code=model_config.trust_remote_code,
+        )
+        if checkpoint_config is not None and model_type_matches(checkpoint_config, "nemotron_h"):
+            batch_size = int(offline_grpo_config.per_device_train_batch_size)
+            has_seq_idx_hint: bool | None = (
+                True
+                if (
+                    batch_size > 1
+                    and not parallelism_config.is_cp_mode
+                    and nemotron_fast_path_enabled()
+                    and nemotron_unpad_padded_enabled()
+                )
+                else None
+            )
+            row_max_len: int | None = None
+            if (
+                batch_size == 1
+                and offline_grpo_config.max_prompt_length is not None
+                and offline_grpo_config.max_completion_length is not None
+            ):
+                row_max_len = int(offline_grpo_config.max_prompt_length) + int(
+                    offline_grpo_config.max_completion_length
+                )
+            start_nemotron_async_precompile_from_config(
+                checkpoint_config,
+                dtype=resolve_training_dtype(offline_grpo_config),
+                use_liger_kernel=False,
+                use_adamw_bf16=resolve_bf16_optimizer(
+                    dist_args.bf16_optimizer,
+                    parallelism_config,
+                    offline_grpo_config,
+                    replicated_ddp=False,
+                ),
+                use_chunked_grpo_logprobs=bool(
+                    offline_grpo_config.use_chunked_grpo_logprobs or parallelism_config.is_cp_mode
+                ),
+                use_peft=bool(model_config.use_peft),
+                fp32_non_ep_params=bool(parallelism_config.fp32_non_ep_params),
+                ep_size=parallelism_config.ep_size,
+                local_rank=context.local_rank,
+                local_world_size=local_world_size,
+                max_length=row_max_len,
+                has_seq_idx=has_seq_idx_hint,
+                include_non_pipelined_fallback=True,
+                max_grad_norm=offline_grpo_config.max_grad_norm,
+            )
+            async_precompile_started = True
 
     ds, dataset_presharded = load_script_datasets(
         args,
@@ -148,6 +214,11 @@ def main():
     )
 
     log_model_info(model, tokenizer)
+
+    # Join background Triton threads before coordinated_map forks dataset workers, and coordinate rank-0-first
+    # post-load GPU warmups while shared caches are synchronized across local ranks.
+    if async_precompile_started:
+        wait_nemotron_async_precompile(local_rank=context.local_rank, local_world_size=local_world_size)
 
     map_kwargs = {"num_proc": resolve_map_num_proc(offline_grpo_config.dataset_num_proc)}
 

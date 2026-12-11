@@ -15,7 +15,13 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.logprobs import (
+    LABEL_IGNORE_INDEX,
+    LOGIT_CHUNK_ELEMENTS,
+    chunked_token_sum,
+    cross_entropy_sum,
+    logit_chunk_rows,
+)
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -127,6 +133,31 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def _supervised_rows(
+    hidden_states: torch.Tensor, labels, shift_labels, hidden_size: int, ignore_index: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The rows of ``hidden_states`` a shifted label supervises, ``[N, hidden_size]``, with those labels, ``[N]``. The
+    other rows add nothing to the loss or its gradients, so the head's GEMMs skip them. All rows when every row or no
+    row is supervised (Liger's chunking divides by the row count). The shift is LigerForCausalLMLoss's own; counting
+    the rows syncs the host once, as Liger's own count of them does."""
+    if shift_labels is None:
+        shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:]
+    rows = hidden_states.reshape(-1, hidden_size)
+    targets = shift_labels.reshape(-1).to(rows.device)
+    supervised = (targets != ignore_index).nonzero().squeeze(1)
+    if supervised.numel() in (0, targets.numel()):
+        return rows, targets
+    return rows.index_select(0, supervised), targets.index_select(0, supervised)
+
+
+def _fused_loss_chunk_mem_const(rows: int, hidden_size: int) -> int:
+    """Liger's ``chunk_mem_const`` for ``rows`` hidden states: its chunk holds about that many times rows x hidden_size
+    logits, by default once, so a 131,072-token vocabulary over a 2,688-wide head splits 1,024 rows into 32 chunks that
+    each re-read the head's weight and add into its gradient. This sizes a chunk to :data:`LOGIT_CHUNK_ELEMENTS`, the
+    other chunked logit paths' budget, up to Liger's rounding of its chunk rows to a power of two."""
+    return max(1, -(-LOGIT_CHUNK_ELEMENTS // max(rows * hidden_size, 1)))
+
+
 def _fused_causal_lm_loss(
     model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -138,19 +169,23 @@ def _fused_causal_lm_loss(
             f"differ from the unfused one. Set fused_linear_cross_entropy: false for this "
             f"checkpoint."
         )
-    # LigerForCausalLMLoss applies the shift, the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean
-    # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
-    # use_liger_kernel.
+    # LigerForCausalLMLoss applies the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean would
+    # normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under use_liger_kernel.
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
+    hidden_size = model.lm_head.weight.shape[-1]
+    rows, targets = _supervised_rows(
+        fused_hidden_states, labels, shift_labels, hidden_size, kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+    )
     result = LigerForCausalLMLoss(
-        hidden_states=fused_hidden_states,
+        hidden_states=rows,
         lm_head_weight=model.lm_head.weight,
-        labels=labels,
-        shift_labels=shift_labels,
-        # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
-        hidden_size=model.lm_head.weight.shape[-1],
+        labels=None,
+        shift_labels=targets,
+        hidden_size=hidden_size,
+        chunk_mem_const=_fused_loss_chunk_mem_const(rows.shape[0], hidden_size),
         **kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)

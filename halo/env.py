@@ -123,6 +123,31 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+NEMOTRON_ASYNC_PRECOMPILE_ENV = "HALO_NEMOTRON_ASYNC_PRECOMPILE"
+
+
+def nemotron_async_precompile_enabled() -> bool:
+    """Whether Nemotron-H runs opt-in parallel CPU-only Triton precompilation with dead-variant pruning,
+    Step-1 expert-warmup deduplication, and coordinated multi-rank cache warmup beside model load (default off)."""
+    return env_flag(NEMOTRON_ASYNC_PRECOMPILE_ENV)
+
+
+PARALLEL_PYCACHE_ENV = "HALO_PARALLEL_PYCACHE"
+
+
+def parallel_pycache_enabled() -> bool:
+    """Whether ``HALO_PARALLEL_PYCACHE`` compiles uncached Python imports in parallel worker processes at startup."""
+    return env_flag(PARALLEL_PYCACHE_ENV, False)
+
+
+LAZY_IMPORTS_ENV = "HALO_LAZY_IMPORTS"
+
+
+def lazy_imports_enabled() -> bool:
+    """Whether ``HALO_LAZY_IMPORTS`` enables demand-loaded imports and fast metadata discovery at startup."""
+    return env_flag(LAZY_IMPORTS_ENV, False)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

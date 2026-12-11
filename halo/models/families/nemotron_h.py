@@ -1,9 +1,11 @@
-"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan rewritten per group and per
-document, and the two values no serving engine reads the way upstream's trainer does. Idempotent; a moved upstream
-signature fails loud. The composite's head accessors, which change no forward, are set at import."""
+"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan run per group and per document
+(Halo's Triton chunk scan on CUDA), its norms on fused kernels, every block's mixer run once per step under reentrant
+checkpointing, and the two values no serving engine reads the way upstream's trainer does. Idempotent; a moved upstream signature fails
+loud. The composite's head accessors, which change no forward, are set at import."""
 
 import functools
 import logging
+from collections.abc import Callable
 from types import ModuleType
 from typing import NamedTuple
 
@@ -14,9 +16,18 @@ import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
+from transformers.utils.deprecation import deprecate_kwarg
 
+from halo.env import env_flag, env_float, nemotron_async_precompile_enabled
+from halo.kernels.gated_rms_norm import gated_rms_norm, warm_gated_rms_norm, warm_rms_norm
+from halo.kernels.mamba2_scan.chunk_scan import mamba2_chunk_scan, warm_mamba2_chunk_scan
+from halo.kernels.nemotron_precompile import is_early_precompile_active, wait_nemotron_triton_precompile
+from halo.models.attention.nemotron_fast_attention import apply_nemotron_fast_attention_patches
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.families.nemotron_fast import install_nemotron_fast_path, nemotron_fast_path_enabled
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.nemotron_h_compact_moe import install_nemotron_h_compact_moe, is_nemotron_compact_moe_enabled
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -27,6 +38,10 @@ logger = logging.getLogger(__name__)
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
+# A mixer keeps its first-pass graph while the device's allocated memory stays within this share of its total. The rest
+# is for the backward's own peak: the loss head, a recomputed layer and the gradients it adds.
+_SINGLE_PASS_MEMORY_FRACTION = 0.6
+_FUSED_BLOCK_NORM_ENV = "HALO_NEMOTRON_FUSED_BLOCK_NORM"
 
 
 class _RowLayout(NamedTuple):
@@ -196,10 +211,218 @@ def _document_chunk_scan(
     return (output, final_state) if return_final_states else output
 
 
+@functools.wraps(nemotron_modeling.mamba2_chunk_scan)
+def _dispatch_document_chunk_scan(
+    hidden_states,
+    dt,
+    A,
+    B,
+    C,
+    chunk_size,
+    D,
+    dt_bias,
+    initial_states,
+    dt_softplus,
+    dt_limit,
+    return_final_states,
+    seq_idx=None,
+    **_kwargs,
+):
+    """Halo's Triton chunk scan on CUDA, which resets the state at each ``seq_idx`` document start; elsewhere
+    :func:`_document_chunk_scan`."""
+    if not hidden_states.is_cuda:
+        return _document_chunk_scan(
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            chunk_size,
+            D,
+            dt_bias,
+            initial_states,
+            dt_softplus,
+            dt_limit,
+            return_final_states,
+            seq_idx,
+        )
+    return mamba2_chunk_scan(
+        hidden_states,
+        dt,
+        A,
+        B,
+        C,
+        chunk_size,
+        D=D,
+        dt_bias=dt_bias,
+        dt_softplus=dt_softplus,
+        dt_limit=dt_limit,
+        seq_idx=seq_idx,
+        initial_states=initial_states,
+        return_final_states=return_final_states,
+    )
+
+
+def warm_mamba_scan_kernels(model: nn.Module) -> None:
+    """Compile the chunk scan for each Mamba mixer geometry of ``model`` on the current CUDA device, so no step
+    compiles one. bf16, the compute dtype under autocast and under FSDP2's bf16 policy, and the mixers' own dtypes are
+    warmed, for the activations and for ``D`` and ``dt_bias``, as the run dtype is not known here. A state carried in,
+    which no training step and no prefill passes, compiles at first use. Rank-local, no collective; a no-op without
+    CUDA."""
+    if not torch.cuda.is_available():
+        return
+    fast_bf16 = nemotron_fast_path_enabled()
+    if nemotron_async_precompile_enabled() and fast_bf16:
+        # Parallel CPU-only Triton precompilation covers the live Mamba-2 specs; skip redundant serial GPU warmup.
+        return
+    mixers = [module for module in model.modules() if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer)]
+    dtypes = tuple(sorted({torch.bfloat16, *(mixer.in_proj.weight.dtype for mixer in mixers)}, key=str))
+    param_dtypes = tuple(sorted({torch.bfloat16, *(p.dtype for m in mixers for p in (m.D, m.dt_bias))}, key=str))
+    geometries = {
+        (mixer.num_heads, mixer.head_dim, mixer.ssm_state_size, mixer.n_groups, mixer.chunk_size) for mixer in mixers
+    }
+    device = torch.device("cuda", torch.cuda.current_device())
+    extra = {"fast_bf16": True} if fast_bf16 else {}
+    for heads, head_dim, state_size, groups, chunk_size in sorted(geometries):
+        warm_mamba2_chunk_scan(
+            device,
+            heads=heads,
+            head_dim=head_dim,
+            state_size=state_size,
+            groups=groups,
+            chunk_size=chunk_size,
+            dtypes=dtypes,
+            param_dtypes=param_dtypes,
+            include_initial_states=False,
+            **extra,
+        )
+
+
+def warm_gated_norm_kernels(model: nn.Module) -> None:
+    """Compile the fused gated norm for each Mamba mixer width of ``model`` on the current CUDA device: the scan's fp32
+    output in (or bf16 under ``HALO_NEMOTRON_FAST_PATH=1``), the gate and the output in bf16 or the mixers' weight
+    dtype, the weight in either or the norm's own dtype. Rank-local, no collective; a no-op without CUDA."""
+    if not torch.cuda.is_available():
+        return
+    fast = nemotron_fast_path_enabled()
+    if nemotron_async_precompile_enabled() and fast:
+        # Gated RMSNorm specs are compiled in parallel with the Mamba/model precompile pool.
+        return
+    mixers = [module for module in model.modules() if isinstance(module, nemotron_modeling.NemotronHMamba2Mixer)]
+    compute_dtypes = {torch.bfloat16, *(mixer.in_proj.weight.dtype for mixer in mixers)}
+    weight_dtypes = compute_dtypes | {mixer.norm.weight.dtype for mixer in mixers}
+    widths = {(mixer.norm.weight.numel(), mixer.norm.group_size, mixer.in_proj.weight.shape[0]) for mixer in mixers}
+    device = torch.device("cuda", torch.cuda.current_device())
+    input_dtypes = (torch.bfloat16,) if fast else (torch.float32,)
+    extra = {"weight_in_fp32": True} if fast else {}
+    for hidden_size, group_size, projection_size in sorted(widths):
+        warm_gated_rms_norm(
+            device,
+            hidden_size=hidden_size,
+            group_size=group_size,
+            projection_size=projection_size,
+            input_dtypes=input_dtypes,
+            gate_dtypes=tuple(sorted(compute_dtypes, key=str)),
+            weight_dtypes=tuple(sorted(weight_dtypes, key=str)),
+            out_dtypes=tuple(sorted(compute_dtypes, key=str)),
+            **extra,
+        )
+
+
+def warm_block_norm_kernels(model: nn.Module) -> None:
+    """Compile the fused block norm for each ``NemotronHRMSNorm`` width of ``model`` on the current CUDA device, its input
+    and weight in bf16 or the norm's own weight dtype, as the block casts its input to the weight's. Rank-local, no
+    collective; a no-op without CUDA or with ``HALO_NEMOTRON_FUSED_BLOCK_NORM`` off."""
+    if not torch.cuda.is_available() or not env_flag(_FUSED_BLOCK_NORM_ENV, True) or nemotron_fast_path_enabled():
+        return
+    if nemotron_async_precompile_enabled():
+        if not is_early_precompile_active() and not any(
+            isinstance(m, nemotron_modeling.NemotronHBlock) for m in model.modules()
+        ):
+            wait_nemotron_triton_precompile()
+        return
+    norms = [module for module in model.modules() if isinstance(module, nemotron_modeling.NemotronHRMSNorm)]
+    dtypes = tuple(sorted({torch.bfloat16, *(norm.weight.dtype for norm in norms)}, key=str))
+    device = torch.device("cuda", torch.cuda.current_device())
+    for hidden_size in sorted({norm.weight.numel() for norm in norms}):
+        warm_rms_norm(device, hidden_size=hidden_size, input_dtypes=dtypes, weight_dtypes=dtypes)
+
+
 def _no_fused_scan(*_args, **_kwargs) -> None:
     """The mixer's own path, so the fused kernel a later ``mamba-ssm`` install would select cannot read ``in_proj`` and
     ``out_proj`` past their adapters, or refuse ``seq_idx``."""
     return None
+
+
+class _FirstPassGraph(NamedTuple):
+    """A mixer's graph from a reentrant checkpoint's first pass: the detached input it ran on, the output that graph
+    ends in, and the output's other members (attention's weights)."""
+
+    input: torch.Tensor
+    output: torch.Tensor
+    rest: tuple
+
+
+class _ReplayFirstPass(torch.autograd.Function):
+    """The recompute's mixer: the first pass's output, with the first pass's graph run as its backward."""
+
+    @staticmethod
+    def forward(ctx, hidden_states, graph):
+        ctx.graph = graph
+        return graph.output.detach()
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        graph, ctx.graph = ctx.graph, None
+        torch.autograd.backward(graph.output, grad_output)
+        return graph.input.grad, None
+
+
+@functools.cache
+def _device_memory(index: int) -> int:
+    return torch.cuda.get_device_properties(index).total_memory
+
+
+def _has_room_for_graph(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return True
+    fraction = env_float("HALO_NEMOTRON_SINGLE_PASS_MEMORY", _SINGLE_PASS_MEMORY_FRACTION)
+    return torch.cuda.memory_allocated(device) <= fraction * _device_memory(device.index)
+
+
+def _run_once_per_step(forward: Callable) -> Callable:
+    """``forward`` of a mixer that runs once per step inside a reentrant checkpoint: the first pass, which the
+    checkpoint runs without grad, builds the mixer's graph and keeps it in the checkpoint's recompute scope while the
+    device has room, and the recompute returns that output, whose backward is the kept graph. The gradients are the
+    recompute's, as both passes compute the same forward, and an EP layer's backward runs the same DeepEP calls from
+    the first pass's nodes as from its replay nodes. Without room, a scope, or with a cache, the mixer runs as
+    upstream's."""
+
+    @functools.wraps(forward)
+    def run(self, hidden_states, *args, **kwargs):
+        scope = active_recompute_scope()
+        if scope is None or not scope.grad_enabled or not self.training or kwargs.get("cache") is not None:
+            return forward(self, hidden_states, *args, **kwargs)
+        slot = scope.slot(self, "first_pass_graph")
+        if scope.is_recompute:
+            graph = slot.pop("graph", None)
+            if graph is None:
+                return forward(self, hidden_states, *args, **kwargs)
+            replayed = _ReplayFirstPass.apply(hidden_states, graph)
+            return (replayed, *graph.rest) if graph.rest else replayed
+        if torch.is_grad_enabled() or not env_flag("HALO_NEMOTRON_SINGLE_PASS", True):
+            return forward(self, hidden_states, *args, **kwargs)
+        with torch.enable_grad():
+            graph_input = hidden_states.detach().requires_grad_()
+            output = forward(self, graph_input, *args, **kwargs)
+        mixed, rest = (output[0], output[1:]) if isinstance(output, tuple) else (output, ())
+        rest = tuple(member.detach() if isinstance(member, torch.Tensor) else member for member in rest)
+        if _has_room_for_graph(mixed.device):
+            slot["graph"] = _FirstPassGraph(graph_input, mixed, rest)
+        mixed = mixed.detach()
+        return (mixed, *rest) if isinstance(output, tuple) else mixed
+
+    return run
 
 
 def _patch_mamba_mixer() -> None:
@@ -223,6 +446,84 @@ def _patch_mamba_mixer() -> None:
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
+
+
+_mix_once_per_step = _run_once_per_step(nn.Module.__call__)
+
+
+def _patch_block() -> None:
+    """Upstream's block, with its mixer called through :func:`_run_once_per_step`: whichever module the block holds,
+    an EP layer after the swap included."""
+
+    @deprecate_kwarg("past_key_values", "5.40.0", new_name="cache")
+    def forward(self, hidden_states, cache=None, attention_mask=None, position_ids=None, use_cache=False, **kwargs):
+        residual = hidden_states
+        hidden_states = self.norm(hidden_states.to(dtype=self.norm.weight.dtype))
+        if self.block_type == "linear_attention":
+            hidden_states = _mix_once_per_step(
+                self.mixer, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs
+            )
+        elif self.block_type == "full_attention":
+            hidden_states, _ = _mix_once_per_step(
+                self.mixer,
+                hidden_states,
+                cache=cache,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=use_cache,
+                **kwargs,
+            )
+        else:
+            hidden_states = _mix_once_per_step(self.mixer, hidden_states)
+        return residual + hidden_states
+
+    patch_layer_forward(nemotron_modeling.NemotronHBlock, forward)
+
+
+def _patch_gated_norm() -> None:
+    """On CUDA the mixer's gated norm runs as one fused kernel forward and two backward, and returns the gate's dtype,
+    the one ``in_proj`` computed in. ``out_proj`` computes in that same dtype, so the mixer's cast before it moves no
+    value."""
+    norm_cls = nemotron_modeling.NemotronHRMSNormGated
+    original_forward = norm_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states, gate=None):
+        if gate is None or not hidden_states.is_cuda:
+            return original_forward(self, hidden_states, gate)
+        return gated_rms_norm(
+            hidden_states,
+            self.weight,
+            gate,
+            group_size=self.group_size,
+            eps=self.variance_epsilon,
+            out_dtype=gate.dtype,
+        )
+
+    patch_layer_forward(norm_cls, forward)
+
+
+def _patch_block_norm() -> None:
+    """On CUDA each block's ``NemotronHRMSNorm``, and the final one, runs as the fused kernel with the weight in fp32 as
+    upstream's: one launch forward and two backward against about eight eager launches each way.
+    ``HALO_NEMOTRON_FUSED_BLOCK_NORM=0`` (read per call) runs upstream's eager norm instead."""
+    norm_cls = nemotron_modeling.NemotronHRMSNorm
+    original_forward = norm_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states):
+        if not hidden_states.is_cuda or not env_flag(_FUSED_BLOCK_NORM_ENV, True):
+            return original_forward(self, hidden_states)
+        return gated_rms_norm(
+            hidden_states,
+            self.weight,
+            group_size=hidden_states.shape[-1],
+            eps=self.variance_epsilon,
+            out_dtype=hidden_states.dtype,
+            weight_in_fp32=True,
+        )
+
+    patch_layer_forward(norm_cls, forward)
 
 
 def _require_peft_mamba_target_check():
@@ -286,7 +587,12 @@ set_composite_head_accessors(omni_modeling)
 
 
 def apply_nemotron_h_patches() -> None:
-    if nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan:
+    if nemotron_modeling.mamba2_chunk_scan is _dispatch_document_chunk_scan:
+        if is_nemotron_compact_moe_enabled():
+            install_nemotron_h_compact_moe()
+        apply_nemotron_fast_attention_patches()
+        if nemotron_fast_path_enabled():
+            install_nemotron_fast_path()
         return
     patch = "apply_nemotron_h_patches"
     verify_upstream_parameters(
@@ -314,15 +620,36 @@ def apply_nemotron_h_patches() -> None:
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
+    )
+    verify_upstream_parameters(nemotron_modeling.NemotronHRMSNorm.forward, ("self", "hidden_states"), patch)
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHBlock.forward,
+        ("self", "hidden_states", "cache", "attention_mask", "position_ids", "use_cache", "kwargs"),
+        patch,
+    )
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
-    nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
+    nemotron_modeling.mamba2_chunk_scan = _dispatch_document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    _patch_block()
+    _patch_gated_norm()
+    _patch_block_norm()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
+    if is_nemotron_compact_moe_enabled():
+        install_nemotron_h_compact_moe()
+    apply_nemotron_fast_attention_patches()
+    if nemotron_fast_path_enabled():
+        install_nemotron_fast_path()
+    register_kernel_warmup(warm_mamba_scan_kernels)
+    register_kernel_warmup(warm_gated_norm_kernels)
+    register_kernel_warmup(warm_block_norm_kernels)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
-            "Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan per group and document, its gated and block norms (Triton on CUDA), "
+            "its blocks to run each mixer once per step under reentrant checkpointing, its time-step limit, Radio's "
+            "lambda1, and PEFT's Mamba target check to admit out_proj"
         )
