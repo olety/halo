@@ -3,12 +3,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import importlib.util
+import os
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+from triton.runtime.cache import get_cache_manager
 
 import halo.env
 from halo.entrypoints.nemotron_precompile import (
@@ -30,7 +35,10 @@ from halo.kernels.nemotron_cuda_build import (
 from halo.kernels.nemotron_precompile import (
     NemotronTritonConfig,
     build_nemotron_triton_compile_specs,
+    is_triton_spec_disk_cached,
+    register_post_wait_hook,
     reset_nemotron_triton_precompile_state,
+    run_post_wait_hooks,
     shard_triton_specs,
     start_nemotron_triton_precompile,
     submit_nemotron_triton_specs,
@@ -275,12 +283,49 @@ def test_offline_triton_precompile_and_warm_cache_skip(
 
 
 def test_multi_tu_cuda_extensions_compile_and_warm_reload(monkeypatch, tmp_path):
-    monkeypatch.setattr(halo.env, "HALO_DATA_ROOT", str(tmp_path / "data"))
+    data_root = tmp_path / "data"
+    monkeypatch.setattr(halo.env, "HALO_DATA_ROOT", str(data_root))
+    sentinel_arch = "7.5 8.0 8.6 9.0 10.0 12.0+PTX"
+    monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", sentinel_arch)
+    monkeypatch.delenv("MAX_JOBS", raising=False)
     reset_nemotron_cuda_build_state()
 
-    t0 = time.perf_counter()
-    tg_mod = load_nemotron_tg_cuda_ops_parallel(get_nemotron_tg_cuda_source(), arch_tag="sm89")
-    tg_cold_s = time.perf_counter() - t0
+    tg_src = get_nemotron_tg_cuda_source()
+    fp8_src, fp8_bind = get_blockwise_fp8_cuda_sources()
+
+    # Build tg (sm89) and fp8 (sm90) concurrently on two threads as local_rank 0 does on SM90;
+    # neither may mutate os.environ["TORCH_CUDA_ARCH_LIST"] or os.environ["MAX_JOBS"].
+    results: dict[str, tuple[object, float]] = {}
+    errors: list[BaseException] = []
+
+    def _build_tg() -> None:
+        try:
+            t0 = time.perf_counter()
+            mod = load_nemotron_tg_cuda_ops_parallel(tg_src, arch_tag="sm89")
+            results["tg"] = (mod, time.perf_counter() - t0)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _build_fp8() -> None:
+        try:
+            t0 = time.perf_counter()
+            mod = load_blockwise_fp8_cuda_ops_parallel(fp8_src, fp8_bind, arch_tag="sm90")
+            results["fp8"] = (mod, time.perf_counter() - t0)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t_tg = threading.Thread(target=_build_tg)
+    t_fp8 = threading.Thread(target=_build_fp8)
+    t_tg.start()
+    t_fp8.start()
+    t_tg.join()
+    t_fp8.join()
+    assert not errors, f"concurrent multi-TU builds failed: {errors}"
+    assert os.environ.get("TORCH_CUDA_ARCH_LIST") == sentinel_arch
+    assert os.environ.get("MAX_JOBS") is None
+
+    tg_mod, tg_cold_s = results["tg"]
+    fp8_mod, fp8_cold_s = results["fp8"]
     for fn in (
         "gemm_2d",
         "grouped_mm",
@@ -298,18 +343,6 @@ def test_multi_tu_cuda_extensions_compile_and_warm_reload(monkeypatch, tmp_path)
         "reset_caches",
     ):
         assert hasattr(tg_mod, fn), f"nemotron_tg missing {fn}"
-
-    reset_nemotron_cuda_build_state()
-    t1 = time.perf_counter()
-    tg_warm = load_nemotron_tg_cuda_ops_parallel(get_nemotron_tg_cuda_source(), arch_tag="sm89")
-    tg_warm_s = time.perf_counter() - t1
-    assert hasattr(tg_warm, "gemm_2d")
-    assert tg_warm_s < 0.5 and tg_warm_s < tg_cold_s
-
-    fp8_src, fp8_bind = get_blockwise_fp8_cuda_sources()
-    t2 = time.perf_counter()
-    fp8_mod = load_blockwise_fp8_cuda_ops_parallel(fp8_src, fp8_bind, arch_tag="sm90")
-    fp8_cold_s = time.perf_counter() - t2
     for fn in (
         "probe_sm90_caps",
         "quantize_1x128_2d",
@@ -326,18 +359,94 @@ def test_multi_tu_cuda_extensions_compile_and_warm_reload(monkeypatch, tmp_path)
     ):
         assert hasattr(fp8_mod, fn), f"blockwise_fp8_sm90 missing {fn}"
 
+    tg_so = os.path.abspath(str(getattr(tg_mod, "__file__", "")))
+    fp8_so = os.path.abspath(str(getattr(fp8_mod, "__file__", "")))
+    assert tg_so.startswith(str(data_root / "cuda_ops"))
+    assert fp8_so.startswith(str(data_root / "cuda_ops"))
+    assert os.path.isfile(os.path.join(os.path.dirname(tg_so), ".build.ready"))
+    assert os.path.isfile(os.path.join(os.path.dirname(fp8_so), ".build.ready"))
+
+    # Concurrent warm reload across 8 threads must all hit the same ready .so with zero probe race or rebuild.
+    reset_nemotron_cuda_build_state()
+    barrier = threading.Barrier(8)
+    warm_paths: list[str] = []
+    warm_lock = threading.Lock()
+    warm_errors: list[BaseException] = []
+    t1 = time.perf_counter()
+
+    def _warm_worker() -> None:
+        try:
+            barrier.wait()
+            mod = load_nemotron_tg_cuda_ops_parallel(tg_src, arch_tag="sm89")
+            with warm_lock:
+                warm_paths.append(os.path.abspath(str(getattr(mod, "__file__", ""))))
+        except BaseException as exc:  # noqa: BLE001
+            warm_errors.append(exc)
+
+    threads = [threading.Thread(target=_warm_worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    tg_warm_s = time.perf_counter() - t1
+    assert not warm_errors
+    assert len(warm_paths) == 8 and set(warm_paths) == {tg_so}
+    assert tg_warm_s < 1.0 and tg_warm_s < tg_cold_s
+
     reset_nemotron_cuda_build_state()
     t3 = time.perf_counter()
     fp8_warm = load_blockwise_fp8_cuda_ops_parallel(fp8_src, fp8_bind, arch_tag="sm90")
     fp8_warm_s = time.perf_counter() - t3
     assert hasattr(fp8_warm, "fp8_mm_fwd")
     assert fp8_warm_s < 0.5 and fp8_warm_s < fp8_cold_s
+
+    # A truncated/corrupt .so without .build.ready for a never-loaded arch must never be dlopen'd: discard and rebuild.
+    reset_nemotron_cuda_build_state()
+    partial_root = tmp_path / "data_partial"
+    sm90_tag_dir = os.path.basename(os.path.dirname(tg_so)).replace("_sm89", "_sm90")
+    sm90_so_name = os.path.basename(tg_so).replace("_sm89", "_sm90")
+    partial_dir = partial_root / "cuda_ops" / sm90_tag_dir
+    partial_dir.mkdir(parents=True, exist_ok=True)
+    partial_so = partial_dir / sm90_so_name
+    partial_so.write_bytes(b"NOT_AN_ELF_PARTIAL_SO")
+    monkeypatch.setattr(halo.env, "HALO_DATA_ROOT", str(partial_root))
+    rebuilt = load_nemotron_tg_cuda_ops_parallel(tg_src, arch_tag="sm90")
+    assert hasattr(rebuilt, "gemm_2d")
+    assert (partial_dir / ".build.ready").is_file()
+    assert partial_so.stat().st_size > 1024
+
     print(
-        f"MTU build timings: tg_sm89={tg_cold_s:.2f}s (warm {tg_warm_s:.4f}s), "
+        f"MTU build timings: tg_sm89={tg_cold_s:.2f}s (warm8 {tg_warm_s:.4f}s), "
         f"fp8_sm90={fp8_cold_s:.2f}s (warm {fp8_warm_s:.4f}s)"
     )
     reset_nemotron_cuda_build_state()
     wait_nemotron_async_precompile()
+
+
+def test_triton_cache_requires_cubin_and_deferred_hooks(monkeypatch, tmp_path):
+    cache_dir = tmp_path / "triton_partial"
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(cache_dir))
+    reset_nemotron_triton_precompile_state()
+
+    specs = build_adamw_bf16_compile_specs(89, use_multi_tensor=True, ep_size=1)
+    spec = specs[0]
+    key_hash = hashlib.sha256(spec.cache_key.encode("utf-8")).hexdigest()
+    meta_name = f"{spec.kernel_name[:150]}.json"
+    cm = get_cache_manager(key_hash)
+    meta_path = cm.put("{}", meta_name, binary=False)
+    cm.put_group(meta_name, {meta_name: meta_path})
+    # Metadata without a .cubin must not be treated as a warm disk cache hit.
+    assert not is_triton_spec_disk_cached(spec)
+
+    hook_calls: list[int] = []
+    register_post_wait_hook(lambda: hook_calls.append(1))
+    wait_nemotron_triton_precompile(run_hooks=False)
+    assert hook_calls == []
+    run_post_wait_hooks()
+    assert hook_calls == [1]
+    run_post_wait_hooks()
+    assert hook_calls == [1]
+    reset_nemotron_triton_precompile_state()
 
 
 def test_spilled_attention_recompute_scope_and_inplace_microbatch_loss(monkeypatch):
@@ -384,6 +493,115 @@ def test_spilled_attention_recompute_scope_and_inplace_microbatch_loss(monkeypat
     loss *= 2.0
     loss.backward()
     assert mbf.loss_gradient is not None and float(mbf.loss_gradient) == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize(
+    ("async_flag", "smpo_fast", "padding_free", "expected_seq_idx"),
+    [
+        ("0", "0", False, "not_called"),
+        ("1", "0", False, False),
+        ("1", "1", False, None),
+        ("1", "0", True, True),
+    ],
+)
+def test_smpo_script_nemotron_async_precompile_contract(
+    monkeypatch, async_flag: str, smpo_fast: str, padding_free: bool, expected_seq_idx
+) -> None:
+    monkeypatch.setenv(NEMOTRON_ASYNC_PRECOMPILE_ENV, async_flag)
+    monkeypatch.setenv("HALO_SMPO_FAST_PATH", smpo_fast)
+
+    smpo_path = Path(__file__).resolve().parents[3] / "scripts/training/preference/smpo.py"
+    spec = importlib.util.spec_from_file_location("_test_smpo_script", smpo_path)
+    assert spec is not None and spec.loader is not None
+    smpo_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(smpo_mod)
+
+    events: list[str] = []
+    captured: dict[str, object] = {}
+
+    args = SimpleNamespace(text_only_model=False, reset_sinks=False)
+    smpo_cfg = SimpleNamespace(
+        use_cpu=False,
+        padding_free=padding_free,
+        max_prompt_length=2048,
+        max_grad_norm=1.0,
+        bf16=True,
+        optim="adamw_torch_fused",
+    )
+    model_cfg = SimpleNamespace(model_name_or_path="dummy/nemotron", model_revision=None, trust_remote_code=False)
+    dist_args = SimpleNamespace(bf16_optimizer=None, context_parallel_size=1, pipeline_parallel_size=1)
+    p_cfg = SimpleNamespace(ep_size=8, is_cp_mode=False, is_pp_mode=False)
+    ctx = SimpleNamespace(parallelism_config=p_cfg, local_rank=2)
+
+    monkeypatch.setattr(smpo_mod, "parse_script_args", lambda *a, **kw: (args, smpo_cfg, model_cfg, dist_args))
+    monkeypatch.setattr(smpo_mod, "init_training_script", lambda *a, **kw: ctx)
+    monkeypatch.setattr(smpo_mod.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(smpo_mod, "get_local_world_size", lambda: 8)
+    monkeypatch.setattr(smpo_mod, "probe_checkpoint", lambda *a, **kw: (_fake_nemotron_config(), False))
+    monkeypatch.setattr(smpo_mod, "resolve_training_dtype", lambda _c: torch.bfloat16)
+    monkeypatch.setattr(smpo_mod, "resolve_bf16_optimizer", lambda *a, **kw: True)
+
+    def _fake_start(cfg, **kw):
+        events.append("start_precompile")
+        captured.update(kw)
+        return False, False, 1
+
+    def _fake_wait(*a, **kw):
+        events.append("wait_precompile")
+
+    def _fake_load_datasets(*a, **kw):
+        events.append("load_datasets")
+        return {}, False
+
+    def _fake_load_model(*a, **kw):
+        events.append("load_model")
+        return SimpleNamespace(model=object(), tokenizer=object(), processing_class=object())
+
+    def _fake_prepare_data(*a, **kw):
+        events.append("prepare_data")
+        return None, None, None
+
+    monkeypatch.setattr(smpo_mod, "start_nemotron_async_precompile_from_config", _fake_start)
+    monkeypatch.setattr(smpo_mod, "wait_nemotron_async_precompile", _fake_wait)
+    monkeypatch.setattr(smpo_mod, "load_script_datasets", _fake_load_datasets)
+    monkeypatch.setattr(smpo_mod, "resolve_preference_vlm_run", lambda *a, **kw: False)
+    monkeypatch.setattr(smpo_mod, "resolve_smpo_attn_default", lambda *a, **kw: "sdpa")
+    monkeypatch.setattr(smpo_mod, "load_policy_model", _fake_load_model)
+    monkeypatch.setattr(smpo_mod, "apply_max_length", lambda *a, **kw: a[3])
+    monkeypatch.setattr(smpo_mod, "install_resolved_tokenizer", lambda *a, **kw: a[0])
+    monkeypatch.setattr(smpo_mod, "apply_text_path_padding_side", lambda *a, **kw: None)
+    monkeypatch.setattr(smpo_mod, "configure_adapter_training", lambda *a, **kw: None)
+    monkeypatch.setattr(smpo_mod, "apply_vision_options", lambda *a, **kw: None)
+    monkeypatch.setattr(smpo_mod, "log_model_info", lambda *a, **kw: None)
+    monkeypatch.setattr(smpo_mod, "prepare_script_preference_data", _fake_prepare_data)
+    monkeypatch.setattr(smpo_mod, "configure_balancing_and_build_callbacks", lambda *a, **kw: [])
+    monkeypatch.setattr(smpo_mod, "barrier", lambda: None)
+    monkeypatch.setattr(smpo_mod, "distributed_trainer_kwargs", lambda *a, **kw: {})
+    monkeypatch.setattr(smpo_mod, "SMPOTrainer", lambda *a, **kw: object())
+    monkeypatch.setattr(smpo_mod, "install_smpo_fast_path", lambda _t: False)
+    monkeypatch.setattr(smpo_mod, "run_trainer", lambda *a, **kw: events.append("run_trainer"))
+
+    smpo_mod.main()
+
+    if expected_seq_idx == "not_called":
+        assert "start_precompile" not in events
+        assert "wait_precompile" not in events
+    else:
+        assert events == [
+            "start_precompile",
+            "load_datasets",
+            "load_model",
+            "wait_precompile",
+            "prepare_data",
+            "run_trainer",
+        ]
+        assert captured["use_liger_kernel"] is False
+        assert captured["use_adamw_bf16"] is True
+        assert captured["max_length"] is None
+        assert captured["ep_size"] == 8
+        assert captured["local_rank"] == 2
+        assert captured["local_world_size"] == 8
+        assert captured["has_seq_idx"] is expected_seq_idx
 
 
 if __name__ == "__main__":

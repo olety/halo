@@ -15,7 +15,7 @@ import triton
 from liger_kernel.ops.cross_entropy import element_mul_kernel, liger_cross_entropy_kernel
 from liger_kernel.ops.fused_linear_cross_entropy import MAX_FUSED_SIZE
 
-from halo.env import adamw_bf16_multi_tensor_enabled, nemotron_async_precompile_enabled
+from halo.env import adamw_bf16_multi_tensor_enabled, data_path, nemotron_async_precompile_enabled
 from halo.kernels.blockwise_fp8_sm90 import get_blockwise_fp8_cuda_sources
 from halo.kernels.mamba2_scan.forward import resolve_kernel_config_gpu
 from halo.kernels.mamba2_scan.pipelined import mamba2_scan_pipelined_enabled
@@ -31,10 +31,11 @@ from halo.kernels.nemotron_precompile import (
     AlignedPointerStub,
     NemotronTritonConfig,
     TritonCompileSpec,
+    build_nemotron_triton_compile_specs,
     build_spec_emitter,
     reset_nemotron_triton_precompile_state,
+    run_post_wait_hooks,
     set_early_precompile_active,
-    start_nemotron_triton_precompile,
     submit_nemotron_triton_specs,
     wait_nemotron_triton_precompile,
 )
@@ -49,7 +50,9 @@ from halo.models.nemotron_h_compact_moe import (
 )
 from halo.optimizers.adamw_bf16 import get_adamw_bf16_triton_kernels
 from halo.optimizers.adamw_bf16_multi_tensor import get_adamw_bf16_multi_tensor_triton_kernels
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.collectives import collective_device
+from halo.runtime.consensus import barrier_on_exit
+from halo.runtime.ranks import is_global_main_process, is_local_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -75,26 +78,38 @@ def _current_triton_cache_dir() -> str:
     return os.environ.get("TRITON_CACHE_DIR") or str(triton.knobs.cache.dir)
 
 
-def _resolve_triton_shard(local_rank: int, local_world_size: int) -> tuple[int, int]:
-    """Shard Triton compilation across local ranks only when every rank shares the exact same cache directory."""
-    if local_world_size <= 1 or not (dist.is_available() and dist.is_initialized()):
-        return 0, 1
+def _is_shared_dir_across_ranks(path: str, local_world_size: int) -> bool:
+    """COLLECTIVE when ``world_size == local_world_size > 1``: whether every rank resolves ``path`` to one inode."""
+    if local_world_size <= 1 or not is_multi_rank_run():
+        return False
     if dist.get_world_size() != local_world_size:
-        return 0, 1
-    cache_dir = _current_triton_cache_dir()
+        return False
     try:
-        os.makedirs(cache_dir, exist_ok=True)
-        st = os.stat(cache_dir)
+        os.makedirs(path, exist_ok=True)
+        st = os.stat(path)
+        vals = [st.st_dev, st.st_ino, 1]
     except OSError:
-        return 0, 1
-    dev = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
-    min_t = torch.tensor([st.st_dev, st.st_ino], dtype=torch.int64, device=dev)
+        vals = [-1, -1, 0]
+    dev = collective_device()
+    min_t = torch.tensor(vals, dtype=torch.int64, device=dev)
     max_t = min_t.clone()
     dist.all_reduce(min_t, op=dist.ReduceOp.MIN)
     dist.all_reduce(max_t, op=dist.ReduceOp.MAX)
-    if torch.equal(min_t, max_t):
-        return int(local_rank), int(local_world_size)
-    return 0, 1
+    return bool(
+        int(min_t[2].item()) == 1
+        and int(min_t[0].item()) == int(max_t[0].item())
+        and int(min_t[1].item()) == int(max_t[1].item())
+    )
+
+
+def _deduplicate_triton_specs(specs: list[TritonCompileSpec]) -> list[TritonCompileSpec]:
+    seen: set[str] = set()
+    unique: list[TritonCompileSpec] = []
+    for spec in specs:
+        if spec.cache_key not in seen:
+            seen.add(spec.cache_key)
+            unique.append(spec)
+    return unique
 
 
 def build_adamw_bf16_compile_specs(
@@ -389,20 +404,42 @@ def start_nemotron_async_precompile_from_config(
     if gpu_key is None:
         gpu_key = resolve_kernel_config_gpu(torch.cuda.current_device()) if torch.cuda.is_available() else "default"
 
-    # Launch multi-TU CUDA builds only on local_rank == 0 so peer ranks share the disk-cached .so cleanly.
+    # Launch multi-TU CUDA builds only on local_rank == 0 when peers share cuda_ops; if each rank has its own dir,
+    # build locally so every rank overlaps its compile with model load.
     tg_started = False
     fp8_started = False
     fp8_req = nemotron_fp8_gemm_mode()
-    if local_rank == 0:
-        if nemotron_tunable_gemm_enabled():
+    need_tg_ext = nemotron_tunable_gemm_enabled()
+    # Skip building blockwise_fp8_sm90 on non-SM90 when native mode falls back to exact BF16.
+    need_fp8_ext = fp8_req == "emulate" or (fp8_req == "native" and sm == 90)
+    cuda_shared = _is_shared_dir_across_ranks(data_path("cuda_ops"), local_world_size)
+    should_build_cuda = (
+        local_rank == 0
+        if (
+            local_world_size <= 1
+            or cuda_shared
+            or not is_multi_rank_run()
+            or dist.get_world_size() != local_world_size
+        )
+        else True
+    )
+    if should_build_cuda:
+        if need_tg_ext:
             tg_started = start_nemotron_tg_cuda_build_async(get_nemotron_tg_cuda_source(), arch_tag=arch_tag)
-        # Skip building blockwise_fp8_sm90 on non-SM90 when native mode falls back to exact BF16.
-        need_fp8_ext = fp8_req == "emulate" or (fp8_req == "native" and sm == 90)
         if need_fp8_ext:
             fp8_src, fp8_bind = get_blockwise_fp8_cuda_sources()
             fp8_started = start_blockwise_fp8_cuda_build_async(fp8_src, fp8_bind, arch_tag=arch_tag)
 
-    shard_rank, shard_world = _resolve_triton_shard(local_rank, local_world_size)
+    triton_shared = _is_shared_dir_across_ranks(_current_triton_cache_dir(), local_world_size)
+    if triton_shared:
+        shard_world = int(local_world_size)
+        # Rotate local_rank 0 to the tail shard so the rank building CUDA extensions takes the lightest Triton slice.
+        if cuda_shared and (need_tg_ext or need_fp8_ext):
+            shard_rank = (int(local_rank) - 1) % shard_world
+        else:
+            shard_rank = int(local_rank)
+    else:
+        shard_rank, shard_world = 0, 1
     cfg = _nemotron_triton_config_from_checkpoint(
         checkpoint_config,
         sm=sm,
@@ -413,11 +450,9 @@ def start_nemotron_async_precompile_from_config(
         max_length=max_length,
         has_seq_idx=has_seq_idx,
     )
-    triton_queued = start_nemotron_triton_precompile(cfg, shard_rank=shard_rank, shard_world=shard_world)
-
-    extra_specs: list[TritonCompileSpec] = []
+    all_specs = list(build_nemotron_triton_compile_specs(cfg))
     if use_adamw_bf16:
-        extra_specs.extend(
+        all_specs.extend(
             build_adamw_bf16_compile_specs(
                 sm,
                 use_multi_tensor=adamw_bf16_multi_tensor_enabled(),
@@ -427,7 +462,7 @@ def start_nemotron_async_precompile_from_config(
     uses_exact_ce = cfg.fast_path and cfg.sync_graph_opt and cfg.fp8_gemm_mode == "off"
     if use_liger_kernel and not uses_exact_ce:
         fp8_active_on_sm = cfg.fp8_gemm_mode == "emulate" or (cfg.fp8_gemm_mode == "native" and sm == 90)
-        extra_specs.extend(
+        all_specs.extend(
             build_liger_ce_compile_specs(
                 sm,
                 dtype=dtype,
@@ -436,8 +471,8 @@ def start_nemotron_async_precompile_from_config(
                 include_fp8_predicted_variant=fp8_active_on_sm,
             )
         )
-    if extra_specs:
-        triton_queued += submit_nemotron_triton_specs(extra_specs, shard_rank=shard_rank, shard_world=shard_world)
+    all_specs = _deduplicate_triton_specs(all_specs)
+    triton_queued = submit_nemotron_triton_specs(all_specs, shard_rank=shard_rank, shard_world=shard_world)
 
     set_early_precompile_active(True)
     if is_global_main_process() and (tg_started or fp8_started or triton_queued):
@@ -455,11 +490,26 @@ def start_nemotron_async_precompile_from_config(
 
 
 def wait_nemotron_async_precompile(arch_tag: str | None = None) -> NemotronPrecompileStats:
-    """Join any active background Nemotron-H CUDA and Triton precompile threads and return timing stats."""
-    _, tg_wait_s, tg_build_s, tg_warm = wait_nemotron_tg_cuda_build(arch_tag=arch_tag)
-    _, fp8_wait_s, fp8_build_s, fp8_warm = wait_blockwise_fp8_cuda_build(arch_tag=arch_tag)
-    t_stats = wait_nemotron_triton_precompile()
-    set_early_precompile_active(False)
+    """COLLECTIVE when distributed is initialized: join active background CUDA and Triton precompile threads across
+    ranks before any post-wait hook loads shared artifacts, then run post-wait hooks local-rank-0-first so load-time
+    expert Triton warmups compile once per shared cache."""
+    try:
+        with barrier_on_exit("Nemotron async precompile"):
+            _, tg_wait_s, tg_build_s, tg_warm = wait_nemotron_tg_cuda_build(arch_tag=arch_tag)
+            _, fp8_wait_s, fp8_build_s, fp8_warm = wait_blockwise_fp8_cuda_build(arch_tag=arch_tag)
+            t_stats = wait_nemotron_triton_precompile(run_hooks=False)
+
+        if is_multi_rank_run():
+            with barrier_on_exit("Nemotron async precompile finalize (local rank 0)"):
+                if is_local_main_process():
+                    run_post_wait_hooks()
+            with barrier_on_exit("Nemotron async precompile finalize (peers)"):
+                if not is_local_main_process():
+                    run_post_wait_hooks()
+        else:
+            run_post_wait_hooks()
+    finally:
+        set_early_precompile_active(False)
     return NemotronPrecompileStats(
         tg_wait_s=tg_wait_s,
         tg_build_s=tg_build_s,

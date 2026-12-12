@@ -137,7 +137,7 @@ def is_triton_spec_disk_cached(spec: TritonCompileSpec) -> bool:
     key_hash = hashlib.sha256(spec.cache_key.encode("utf-8")).hexdigest()
     metadata_filename = f"{kernel_name[:150]}.json"
     metadata_group = get_cache_manager(key_hash).get_group(metadata_filename) or {}
-    return metadata_group.get(metadata_filename) is not None
+    return metadata_group.get(metadata_filename) is not None and any(k.endswith(".cubin") for k in metadata_group)
 
 
 def build_spec_emitter(sm: int):
@@ -1623,10 +1623,11 @@ def submit_nemotron_triton_specs(
     return _precompiler.submit(specs, shard_rank=shard_rank, shard_world=shard_world, max_workers=max_workers)
 
 
-def wait_nemotron_triton_precompile() -> NemotronTritonStats:
+def wait_nemotron_triton_precompile(*, run_hooks: bool = True) -> NemotronTritonStats:
     """Block until active background Nemotron-H Triton compiles finish and all worker threads exit."""
     stats = _precompiler.wait()
-    run_post_wait_hooks()
+    if run_hooks:
+        run_post_wait_hooks()
     return stats
 
 

@@ -202,3 +202,19 @@ def is_accelerate_fsdp_launch() -> bool:
 def is_accelerate_launch() -> bool:
     """``accelerate launch`` sets ``ACCELERATE_MIXED_PRECISION`` for every config; torchrun never does."""
     return env_str("ACCELERATE_MIXED_PRECISION") is not None or is_accelerate_fsdp_launch()
+
+
+PARALLEL_PYCACHE_ENV = "HALO_PARALLEL_PYCACHE"
+
+
+def parallel_pycache_enabled() -> bool:
+    """Whether ``HALO_PARALLEL_PYCACHE`` compiles uncached Python imports in parallel worker processes at startup."""
+    return env_flag(PARALLEL_PYCACHE_ENV, False)
+
+
+LAZY_IMPORTS_ENV = "HALO_LAZY_IMPORTS"
+
+
+def lazy_imports_enabled() -> bool:
+    """Whether ``HALO_LAZY_IMPORTS`` enables demand-loaded imports and fast metadata discovery at startup."""
+    return env_flag(LAZY_IMPORTS_ENV, False)

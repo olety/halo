@@ -23,7 +23,6 @@ from typing import Any
 import torch
 
 from halo.env import data_path
-from halo.hardware import available_cpu_count
 
 logger = logging.getLogger(__name__)
 
@@ -1219,13 +1218,15 @@ def _writable_jit_dir(tag: str) -> str:
         os.path.join(data_path("cuda_ops"), tag),
         os.path.join(tempfile.gettempdir(), f"halo_cuda_ops_{os.getuid()}", tag),
     ]
+    probe_name = f".write_probe.{os.getpid()}.{threading.get_ident()}"
     for path in candidates:
         try:
             os.makedirs(path, exist_ok=True)
-            probe = os.path.join(path, ".write_probe")
+            probe = os.path.join(path, probe_name)
             with open(probe, "w", encoding="utf-8"):
                 pass
-            os.unlink(probe)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(probe)
             return path
         except OSError:
             continue
@@ -1265,6 +1266,13 @@ def _load_existing_so(ext_name: str, so_path: str):
     return mod
 
 
+def _atomic_write_text(path: str, content: str) -> None:
+    tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.replace(tmp_path, path)
+
+
 def _write_if_changed(path: str, content: str) -> None:
     if os.path.isfile(path):
         try:
@@ -1273,8 +1281,11 @@ def _write_if_changed(path: str, content: str) -> None:
                     return
         except OSError:
             pass
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(content)
+    _atomic_write_text(path, content)
+
+
+def _is_ready_so(so_path: str, ready_path: str) -> bool:
+    return os.path.isfile(ready_path) and os.path.isfile(so_path) and os.path.getsize(so_path) > 0
 
 
 def _build_or_load_parallel(
@@ -1292,14 +1303,15 @@ def _build_or_load_parallel(
     ext_name = f"_halo_{tag}"
     build_dir = _writable_jit_dir(tag)
     so_path = os.path.join(build_dir, f"{ext_name}.so")
+    ready_path = os.path.join(build_dir, ".build.ready")
     lock_path = os.path.join(build_dir, ".build.lock")
 
-    # Fast path: warm shared library already built and non-empty.
-    if os.path.isfile(so_path) and os.path.getsize(so_path) > 0:
-        with open(lock_path, "w", encoding="utf-8") as lock_fh:
+    # Fast path: warm shared library marked ready and non-empty.
+    if _is_ready_so(so_path, ready_path):
+        with open(lock_path, "a", encoding="utf-8") as lock_fh:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_SH)
             try:
-                if os.path.isfile(so_path) and os.path.getsize(so_path) > 0:
+                if _is_ready_so(so_path, ready_path):
                     mod = _load_existing_so(ext_name, so_path)
                     if mod is not None:
                         return mod, time.perf_counter() - t0, True
@@ -1307,13 +1319,19 @@ def _build_or_load_parallel(
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
     cpp_ext = importlib.import_module("torch.utils.cpp_extension")
-    with open(lock_path, "w", encoding="utf-8") as lock_fh:
+    with open(lock_path, "a", encoding="utf-8") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         try:
-            if os.path.isfile(so_path) and os.path.getsize(so_path) > 0:
+            if _is_ready_so(so_path, ready_path):
                 mod = _load_existing_so(ext_name, so_path)
                 if mod is not None:
                     return mod, time.perf_counter() - t0, True
+
+            # Discard any half-written artifact left by an interrupted build before invoking ninja.
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(ready_path)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(so_path)
 
             compile_sources: list[str] = []
             for fname, content in sorted(files.items()):
@@ -1322,35 +1340,25 @@ def _build_or_load_parallel(
                 if fname.endswith((".cu", ".cpp")):
                     compile_sources.append(fpath)
 
-            prev_max_jobs = os.environ.get("MAX_JOBS")
-            prev_arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST")
-            if prev_max_jobs is None:
-                os.environ["MAX_JOBS"] = str(max(1, min(len(compile_sources), available_cpu_count())))
-            pinned_arch = False
-            if re.fullmatch(r"sm\d{2,3}", arch_tag):
+            # Pass explicit -gencode in extra_cuda_cflags so cpp_ext never mutates or races on os.environ.
+            cuda_cflags = list(extra_cuda_cflags)
+            if re.fullmatch(r"sm\d{2,3}", arch_tag) and not any("arch" in flag for flag in cuda_cflags):
                 digits = arch_tag[2:]
-                os.environ["TORCH_CUDA_ARCH_LIST"] = f"{digits[:-1]}.{digits[-1]}"
-                pinned_arch = True
-            try:
-                mod = cpp_ext.load(
-                    name=ext_name,
-                    sources=compile_sources,
-                    build_directory=build_dir,
-                    extra_cuda_cflags=extra_cuda_cflags,
-                    extra_cflags=extra_cflags,
-                    extra_include_paths=[build_dir, "/usr/local/cuda/include"],
-                    extra_ldflags=extra_ldflags,
-                    with_cuda=True,
-                    verbose=False,
-                )
-            finally:
-                if prev_max_jobs is None:
-                    os.environ.pop("MAX_JOBS", None)
-                if pinned_arch:
-                    if prev_arch_list is None:
-                        os.environ.pop("TORCH_CUDA_ARCH_LIST", None)
-                    else:
-                        os.environ["TORCH_CUDA_ARCH_LIST"] = prev_arch_list
+                cuda_cflags.append(f"-gencode=arch=compute_{digits},code=sm_{digits}")
+
+            mod = cpp_ext.load(
+                name=ext_name,
+                sources=compile_sources,
+                build_directory=build_dir,
+                extra_cuda_cflags=cuda_cflags,
+                extra_cflags=extra_cflags,
+                extra_include_paths=[build_dir, "/usr/local/cuda/include"],
+                extra_ldflags=extra_ldflags,
+                with_cuda=True,
+                verbose=False,
+            )
+            if os.path.isfile(so_path) and os.path.getsize(so_path) > 0:
+                _atomic_write_text(ready_path, f"{ext_name}\n")
         finally:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
