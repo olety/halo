@@ -59,8 +59,9 @@ def _array_buffers(array: pa.Array) -> list[tuple[pa.Buffer | None, int]] | None
 
 
 def _array_layout(array: pa.Array, places: Iterator[tuple[int, int, int]]) -> tuple:
+    place = next(places)
     vals = _array_layout(array.values, places) if _is_list(array.type) else None
-    return array.type, len(array), array.offset, next(places), vals
+    return array.type, len(array), array.offset, place, vals
 
 
 def _array_from_layout(views: list[pa.Buffer], layout: tuple) -> pa.Array:

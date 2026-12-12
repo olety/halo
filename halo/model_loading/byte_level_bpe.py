@@ -108,44 +108,33 @@ def _unsupported_reason(spec: dict) -> str | None:
 
 def _gate(spec: dict, model: ParsedBpeModel) -> str | None:
     s, added = spec["model"], spec["added_tokens"]
-    checks = (
-        (
-            spec.get("normalizer") not in (None, {"type": "NFC"}),
-            f"its normalizer {(spec.get('normalizer') or {}).get('type')} is neither NFC nor absent",
-        ),
-        (
-            _split_pattern(spec) is None,
-            "its pre-tokenizer is not a regex Split the C encoder lexes, then a ByteLevel without its own regex",
-        ),
-        (
-            any(s.get(k) != v for k, v in BPE_SETTINGS.items())
-            or bool(s.get("continuing_subword_prefix"))
-            or not isinstance(s.get("ignore_merges", False), bool),
-            "its model is not a plain BPE (dropout, byte fallback or a subword prefix)",
-        ),
-        (
-            bool(s.get("ignore_merges")) and np.diff(model.code_point_offsets).max(initial=0) > _LONGEST_TOKEN,
-            f"it ignores merges and holds a vocabulary entry past {_LONGEST_TOKEN} bytes",
-        ),
-        (
-            bool(s.get("end_of_word_suffix")) or any(model.find(c) is None for c in _BYTE_CHARACTERS),
-            "its BPE appends an end-of-word suffix or lacks a byte",
-        ),
-        (model.merges is None, "a merge names a token outside its vocabulary"),
-        (any(a["normalized"] for a in added), "it matches an added token after normalization"),
-        (not (0 <= model.ids.min() <= model.ids.max() <= _INT32_MAX), "its vocabulary holds ids outside int32"),
-        (not all(0 <= a["id"] <= _INT32_MAX for a in added), "an added token's id is outside int32"),
-        (
-            model.ids.max() > COMPACT_ID_MAX
-            or (model.merges is not None and model.merges.shape[1] > COMPACT_RANK_MAX),
-            "its vocabulary or merges exceed the compact C merge table",
-        ),
-        (
-            adds_ids_without_specials(spec.get("post_processor")),
-            "its post-processor changes a sequence's ids with special tokens off",
-        ),
-    )
-    return next((msg for bad, msg in checks if bad), None)
+    if spec.get("normalizer") not in (None, {"type": "NFC"}):
+        return f"its normalizer {(spec.get('normalizer') or {}).get('type')} is neither NFC nor absent"
+    if _split_pattern(spec) is None:
+        return "its pre-tokenizer is not a regex Split the C encoder lexes, then a ByteLevel without its own regex"
+    if (
+        any(s.get(k) != v for k, v in BPE_SETTINGS.items())
+        or s.get("continuing_subword_prefix")
+        or not isinstance(s.get("ignore_merges", False), bool)
+    ):
+        return "its model is not a plain BPE (dropout, byte fallback or a subword prefix)"
+    if s.get("ignore_merges") and np.diff(model.code_point_offsets).max(initial=0) > _LONGEST_TOKEN:
+        return f"it ignores merges and holds a vocabulary entry past {_LONGEST_TOKEN} bytes"
+    if s.get("end_of_word_suffix") or any(model.find(c) is None for c in _BYTE_CHARACTERS):
+        return "its BPE appends an end-of-word suffix or lacks a byte"
+    if model.merges is None:
+        return "a merge names a token outside its vocabulary"
+    if any(a["normalized"] for a in added):
+        return "it matches an added token after normalization"
+    if not len(model.ids) or not (0 <= model.ids.min() <= model.ids.max() <= _INT32_MAX):
+        return "its vocabulary holds ids outside int32"
+    if not all(0 <= a["id"] <= _INT32_MAX for a in added):
+        return "an added token's id is outside int32"
+    if model.ids.max() > COMPACT_ID_MAX or model.merges.shape[1] > COMPACT_RANK_MAX:
+        return "its vocabulary or merges exceed the compact C merge table"
+    if adds_ids_without_specials(spec.get("post_processor")):
+        return "its post-processor changes a sequence's ids with special tokens off"
+    return None
 
 
 def start_byte_level_bpe_compile(classes: str) -> concurrent.futures.Future:

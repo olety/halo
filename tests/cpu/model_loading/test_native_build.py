@@ -27,7 +27,9 @@ def test_a_library_compiles_once_per_process_and_loads(tmp_path):
     library = compiled.result(timeout=120)
     library.twice.restype, library.twice.argtypes = ctypes.c_int64, [ctypes.c_int64]
     assert library.twice(21) == 42
-    assert start_c_library_compile("twice", [source], ("-O1",)) is not compiled
+    other = start_c_library_compile("twice", [source], ("-O1",))
+    assert other is not compiled
+    other.result(timeout=120)
 
 
 def test_a_source_that_does_not_compile_raises_through_the_future(tmp_path):
@@ -63,8 +65,10 @@ def test_units_compile_at_once_and_link_into_one_library(tmp_path):
     source = tmp_path / "units.c"
     source.write_text(_UNITS_SOURCE)
     compiled = start_c_library_compile("units", [source], ("-O1",), [("-DUNIT=1",), ("-DUNIT=2",)])
-    assert start_c_library_compile("units", [source], ("-O1",)) is not compiled
+    other = start_c_library_compile("units", [source], ("-O1",))
+    assert other is not compiled
     library = compiled.result(timeout=120)
+    other.result(timeout=120)
     library.sum.restype = ctypes.c_int64
     assert library.sum() == 3
     assert not hasattr(library, "unit_one")
