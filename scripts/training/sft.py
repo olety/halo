@@ -69,7 +69,7 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
-from halo.env import nemotron_async_precompile_enabled
+from halo.env import nemotron_async_precompile_enabled, nemotron_cold_step1_opt_enabled
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
 from halo.model_loading.parallel.model_source import probe_checkpoint
@@ -385,10 +385,26 @@ def main():
         and model_type_matches(checkpoint_config, "nemotron_h")
     ):
         is_preproc_dir = isinstance(args.dataset, str) and os.path.isfile(os.path.join(args.dataset, "metadata.json"))
-        has_seq_idx_hint: bool | None = (
-            True
-            if (token_run or sft_config.packing or sft_config.padding_free or args.tree_packing)
-            else (None if is_preproc_dir else False)
+        cold_opt = nemotron_cold_step1_opt_enabled()
+        if token_run or sft_config.packing or sft_config.padding_free or args.tree_packing:
+            has_seq_idx_hint: bool | None = True
+        elif is_preproc_dir:
+            if cold_opt:
+                try:
+                    has_seq_idx_hint = bool(load_preprocessed_metadata(args.dataset).packed)
+                except Exception:
+                    has_seq_idx_hint = None
+            else:
+                has_seq_idx_hint = None
+        else:
+            has_seq_idx_hint = False
+        precompile_extra = (
+            {
+                "max_grad_norm": sft_config.max_grad_norm,
+                "average_tokens_across_devices": bool(sft_config.average_tokens_across_devices),
+            }
+            if cold_opt
+            else {}
         )
         start_nemotron_async_precompile_from_config(
             checkpoint_config,
@@ -405,6 +421,7 @@ def main():
             local_world_size=get_local_world_size(),
             max_length=sft_config.max_length,
             has_seq_idx=has_seq_idx_hint,
+            **precompile_extra,
         )
     if args.tree_packing:
         # Tree rows are packed text rows, never pre-processed, so the planned backend is the one the load makes.

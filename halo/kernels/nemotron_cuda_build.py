@@ -22,7 +22,7 @@ from typing import Any
 
 import torch
 
-from halo.env import data_path
+from halo.env import data_path, nemotron_cold_step1_opt_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +94,465 @@ def _strip_global_kernel_def(src: str, marker: str, *, label: str) -> tuple[str,
 # ---------------------------------------------------------------------------
 
 
-def generate_nemotron_tg_multi_tu_sources(cuda_src: str) -> dict[str, str]:
+_TG_CPYTHON_BINDINGS_CPP = r"""#include <Python.h>
+#include <torch/csrc/autograd/python_variable.h>
+#include "nemotron_tg_api.h"
+
+namespace {
+
+inline bool unpack_tensor(PyObject* obj, at::Tensor& out) {
+    if (!THPVariable_Check(obj)) {
+        PyErr_SetString(PyExc_TypeError, "expected a torch.Tensor");
+        return false;
+    }
+    out = THPVariable_Unpack(obj);
+    return true;
+}
+
+inline bool unpack_opt_tensor(PyObject* obj, std::optional<at::Tensor>& out) {
+    if (obj == Py_None) {
+        out = std::nullopt;
+        return true;
+    }
+    at::Tensor t;
+    if (!unpack_tensor(obj, t)) return false;
+    out = std::move(t);
+    return true;
+}
+
+#define TG_TRY try {
+#define TG_CATCH } catch (const std::exception& e) { PyErr_SetString(PyExc_RuntimeError, e.what()); return nullptr; }
+
+static PyObject* w_gemm_2d(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 10) { PyErr_SetString(PyExc_TypeError, "gemm_2d expects 10 args"); return nullptr; }
+    at::Tensor a, b;
+    std::optional<at::Tensor> c_opt;
+    if (!unpack_tensor(args[0], a) || !unpack_tensor(args[1], b) || !unpack_opt_tensor(args[8], c_opt)) return nullptr;
+    int64_t m = PyLong_AsLongLong(args[2]);
+    int64_t k = PyLong_AsLongLong(args[3]);
+    int64_t n = PyLong_AsLongLong(args[4]);
+    int op_a = static_cast<int>(PyLong_AsLong(args[5]));
+    int op_b = static_cast<int>(PyLong_AsLong(args[6]));
+    float beta = static_cast<float>(PyFloat_AsDouble(args[7]));
+    bool in_place_c = PyObject_IsTrue(args[9]) != 0;
+    if (PyErr_Occurred()) return nullptr;
+    TG_TRY
+    return THPVariable_Wrap(py_gemm_2d(a, b, m, k, n, op_a, op_b, beta, c_opt, in_place_c));
+    TG_CATCH
+}
+
+static PyObject* w_grouped_mm(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 8) { PyErr_SetString(PyExc_TypeError, "grouped_mm expects 8 args"); return nullptr; }
+    int op_kind = static_cast<int>(PyLong_AsLong(args[0]));
+    at::Tensor a, b, offs;
+    std::optional<at::Tensor> h_opt;
+    if (!unpack_tensor(args[1], a) || !unpack_tensor(args[2], b) || !unpack_tensor(args[3], offs) ||
+        !unpack_opt_tensor(args[4], h_opt)) return nullptr;
+    int64_t T = PyLong_AsLongLong(args[5]);
+    int64_t K = PyLong_AsLongLong(args[6]);
+    int64_t N = PyLong_AsLongLong(args[7]);
+    if (PyErr_Occurred()) return nullptr;
+    TG_TRY
+    return THPVariable_Wrap(py_grouped_mm(op_kind, a, b, offs, h_opt, T, K, N));
+    TG_CATCH
+}
+
+static PyObject* w_route_hist_scan(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 3) { PyErr_SetString(PyExc_TypeError, "route_hist_scan expects 3 args"); return nullptr; }
+    at::Tensor experts;
+    if (!unpack_tensor(args[0], experts)) return nullptr;
+    int n_local = static_cast<int>(PyLong_AsLong(args[1]));
+    int64_t n_valid = PyLong_AsLongLong(args[2]);
+    if (PyErr_Occurred()) return nullptr;
+    TG_TRY
+    auto [o0, o1, o2] = py_route_hist_scan(experts, n_local, n_valid);
+    PyObject* tup = PyTuple_New(3);
+    PyTuple_SET_ITEM(tup, 0, THPVariable_Wrap(o0));
+    PyTuple_SET_ITEM(tup, 1, THPVariable_Wrap(o1));
+    PyTuple_SET_ITEM(tup, 2, THPVariable_Wrap(o2));
+    return tup;
+    TG_CATCH
+}
+
+static PyObject* w_route_place_i32(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 5) { PyErr_SetString(PyExc_TypeError, "route_place_i32 expects 5 args"); return nullptr; }
+    at::Tensor e, w, bb;
+    if (!unpack_tensor(args[0], e) || !unpack_tensor(args[1], w) || !unpack_tensor(args[2], bb)) return nullptr;
+    int n_local = static_cast<int>(PyLong_AsLong(args[3]));
+    int64_t n_valid = PyLong_AsLongLong(args[4]);
+    if (PyErr_Occurred()) return nullptr;
+    TG_TRY
+    auto [o0, o1, o2, o3] = py_route_place_i32(e, w, bb, n_local, n_valid);
+    PyObject* tup = PyTuple_New(4);
+    PyTuple_SET_ITEM(tup, 0, THPVariable_Wrap(o0));
+    PyTuple_SET_ITEM(tup, 1, THPVariable_Wrap(o1));
+    PyTuple_SET_ITEM(tup, 2, THPVariable_Wrap(o2));
+    PyTuple_SET_ITEM(tup, 3, THPVariable_Wrap(o3));
+    return tup;
+    TG_CATCH
+}
+
+static PyObject* w_route_unscatter_grad_w(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 3) { PyErr_SetString(PyExc_TypeError, "route_unscatter_grad_w expects 3 args"); return nullptr; }
+    at::Tensor gs, dest;
+    if (!unpack_tensor(args[0], gs) || !unpack_tensor(args[1], dest)) return nullptr;
+    int64_t n_valid = PyLong_AsLongLong(args[2]);
+    if (PyErr_Occurred()) return nullptr;
+    TG_TRY
+    return THPVariable_Wrap(py_route_unscatter_grad_w(gs, dest, n_valid));
+    TG_CATCH
+}
+
+static PyObject* w_gather_bf16_i32(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 2) { PyErr_SetString(PyExc_TypeError, "gather_bf16_i32 expects 2 args"); return nullptr; }
+    at::Tensor src, idx;
+    if (!unpack_tensor(args[0], src) || !unpack_tensor(args[1], idx)) return nullptr;
+    TG_TRY
+    return THPVariable_Wrap(py_gather_bf16_i32(src, idx));
+    TG_CATCH
+}
+
+static PyObject* w_gather_reduce_bf16_i32(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 3) { PyErr_SetString(PyExc_TypeError, "gather_reduce_bf16_i32 expects 3 args"); return nullptr; }
+    at::Tensor src, inv;
+    std::optional<at::Tensor> w_opt;
+    if (!unpack_tensor(args[0], src) || !unpack_tensor(args[1], inv) || !unpack_opt_tensor(args[2], w_opt)) return nullptr;
+    TG_TRY
+    return THPVariable_Wrap(py_gather_reduce_bf16_i32(src, inv, w_opt));
+    TG_CATCH
+}
+
+static PyObject* w_relu2_fwd_bf16(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 2) { PyErr_SetString(PyExc_TypeError, "relu2_fwd_bf16 expects 2 args"); return nullptr; }
+    at::Tensor h;
+    if (!unpack_tensor(args[0], h)) return nullptr;
+    bool write_r = PyObject_IsTrue(args[1]) != 0;
+    if (PyErr_Occurred()) return nullptr;
+    TG_TRY
+    return THPVariable_Wrap(py_relu2_fwd_bf16(h, write_r));
+    TG_CATCH
+}
+
+static PyObject* w_relu2_adjoint_bwd_bf16(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 7) { PyErr_SetString(PyExc_TypeError, "relu2_adjoint_bwd_bf16 expects 7 args"); return nullptr; }
+    at::Tensor r, u, w;
+    if (!unpack_tensor(args[0], r) || !unpack_tensor(args[1], u) || !unpack_tensor(args[2], w)) return nullptr;
+    bool ndh = PyObject_IsTrue(args[3]) != 0;
+    bool nwa = PyObject_IsTrue(args[4]) != 0;
+    bool ndw = PyObject_IsTrue(args[5]) != 0;
+    bool ar = PyObject_IsTrue(args[6]) != 0;
+    if (PyErr_Occurred()) return nullptr;
+    TG_TRY
+    auto [o0, o1, o2] = py_relu2_adjoint_bwd_bf16(r, u, w, ndh, nwa, ndw, ar);
+    PyObject* tup = PyTuple_New(3);
+    PyTuple_SET_ITEM(tup, 0, THPVariable_Wrap(o0));
+    PyTuple_SET_ITEM(tup, 1, THPVariable_Wrap(o1));
+    PyTuple_SET_ITEM(tup, 2, THPVariable_Wrap(o2));
+    return tup;
+    TG_CATCH
+}
+
+static PyObject* w_relu2_mlp_bwd_bf16(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 4) { PyErr_SetString(PyExc_TypeError, "relu2_mlp_bwd_bf16 expects 4 args"); return nullptr; }
+    at::Tensor r, da;
+    if (!unpack_tensor(args[0], r) || !unpack_tensor(args[1], da)) return nullptr;
+    bool need_a = PyObject_IsTrue(args[2]) != 0;
+    bool ar = PyObject_IsTrue(args[3]) != 0;
+    if (PyErr_Occurred()) return nullptr;
+    TG_TRY
+    return THPVariable_Wrap(py_relu2_mlp_bwd_bf16(r, da, need_a, ar));
+    TG_CATCH
+}
+
+static PyObject* w_pack_qkv_bf16(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 3) { PyErr_SetString(PyExc_TypeError, "pack_qkv_bf16 expects 3 args"); return nullptr; }
+    at::Tensor dq, dk, dv;
+    if (!unpack_tensor(args[0], dq) || !unpack_tensor(args[1], dk) || !unpack_tensor(args[2], dv)) return nullptr;
+    TG_TRY
+    return THPVariable_Wrap(py_pack_qkv_bf16(dq, dk, dv));
+    TG_CATCH
+}
+
+static PyObject* w_stats(PyObject*, PyObject*) {
+    TG_TRY
+    auto [a, b, c, d, e, f] = py_stats();
+    return Py_BuildValue("(iiiiid)", a, b, c, d, e, f);
+    TG_CATCH
+}
+
+static PyObject* w_report(PyObject*, PyObject*) {
+    TG_TRY
+    auto vec = py_report();
+    PyObject* lst = PyList_New(static_cast<Py_ssize_t>(vec.size()));
+    for (size_t i = 0; i < vec.size(); ++i) {
+        PyList_SET_ITEM(lst, static_cast<Py_ssize_t>(i),
+                        PyUnicode_FromStringAndSize(vec[i].data(), static_cast<Py_ssize_t>(vec[i].size())));
+    }
+    return lst;
+    TG_CATCH
+}
+
+static PyObject* w_reset_caches(PyObject*, PyObject*) {
+    TG_TRY
+    py_reset_caches();
+    Py_RETURN_NONE;
+    TG_CATCH
+}
+
+static PyMethodDef kMethods[] = {
+    {"gemm_2d", reinterpret_cast<PyCFunction>(w_gemm_2d), METH_FASTCALL, nullptr},
+    {"grouped_mm", reinterpret_cast<PyCFunction>(w_grouped_mm), METH_FASTCALL, nullptr},
+    {"route_hist_scan", reinterpret_cast<PyCFunction>(w_route_hist_scan), METH_FASTCALL, nullptr},
+    {"route_place_i32", reinterpret_cast<PyCFunction>(w_route_place_i32), METH_FASTCALL, nullptr},
+    {"route_unscatter_grad_w", reinterpret_cast<PyCFunction>(w_route_unscatter_grad_w), METH_FASTCALL, nullptr},
+    {"gather_bf16_i32", reinterpret_cast<PyCFunction>(w_gather_bf16_i32), METH_FASTCALL, nullptr},
+    {"gather_reduce_bf16_i32", reinterpret_cast<PyCFunction>(w_gather_reduce_bf16_i32), METH_FASTCALL, nullptr},
+    {"relu2_fwd_bf16", reinterpret_cast<PyCFunction>(w_relu2_fwd_bf16), METH_FASTCALL, nullptr},
+    {"relu2_adjoint_bwd_bf16", reinterpret_cast<PyCFunction>(w_relu2_adjoint_bwd_bf16), METH_FASTCALL, nullptr},
+    {"relu2_mlp_bwd_bf16", reinterpret_cast<PyCFunction>(w_relu2_mlp_bwd_bf16), METH_FASTCALL, nullptr},
+    {"pack_qkv_bf16", reinterpret_cast<PyCFunction>(w_pack_qkv_bf16), METH_FASTCALL, nullptr},
+    {"stats", w_stats, METH_NOARGS, nullptr},
+    {"report", w_report, METH_NOARGS, nullptr},
+    {"reset_caches", w_reset_caches, METH_NOARGS, nullptr},
+    {nullptr, nullptr, 0, nullptr},
+};
+
+#define TG_STR_IMPL(x) #x
+#define TG_STR(x) TG_STR_IMPL(x)
+#define TG_INIT_NAME_IMPL(x) PyInit_##x
+#define TG_INIT_NAME(x) TG_INIT_NAME_IMPL(x)
+
+static struct PyModuleDef kModuleDef = {
+    PyModuleDef_HEAD_INIT,
+    TG_STR(TORCH_EXTENSION_NAME),
+    nullptr,
+    -1,
+    kMethods,
+};
+
+}  // namespace
+
+extern "C" PyMODINIT_FUNC TG_INIT_NAME(TORCH_EXTENSION_NAME)(void) {
+    return PyModule_Create(&kModuleDef);
+}
+"""
+
+_FP8_CPYTHON_BINDINGS_CPP = r"""#include <Python.h>
+#include <torch/csrc/autograd/python_variable.h>
+#include "fp8_api.h"
+
+namespace {
+
+inline bool unpack_tensor(PyObject* obj, at::Tensor& out) {
+    if (!THPVariable_Check(obj)) {
+        PyErr_SetString(PyExc_TypeError, "expected a torch.Tensor");
+        return false;
+    }
+    out = THPVariable_Unpack(obj);
+    return true;
+}
+
+inline bool unpack_opt_tensor(PyObject* obj, std::optional<at::Tensor>& out) {
+    if (obj == Py_None) {
+        out = std::nullopt;
+        return true;
+    }
+    at::Tensor t;
+    if (!unpack_tensor(obj, t)) return false;
+    out = std::move(t);
+    return true;
+}
+
+inline PyObject* wrap_pair(const std::tuple<at::Tensor, at::Tensor>& pair) {
+    PyObject* tup = PyTuple_New(2);
+    PyTuple_SET_ITEM(tup, 0, THPVariable_Wrap(std::get<0>(pair)));
+    PyTuple_SET_ITEM(tup, 1, THPVariable_Wrap(std::get<1>(pair)));
+    return tup;
+}
+
+#define FP8_TRY try {
+#define FP8_CATCH } catch (const std::exception& e) { PyErr_SetString(PyExc_RuntimeError, e.what()); return nullptr; }
+
+static PyObject* w_probe_sm90_caps(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 1) { PyErr_SetString(PyExc_TypeError, "probe_sm90_caps expects 1 arg"); return nullptr; }
+    int64_t dev = PyLong_AsLongLong(args[0]);
+    if (PyErr_Occurred()) return nullptr;
+    FP8_TRY
+    auto vec = probe_sm90_caps_py(dev);
+    PyObject* lst = PyList_New(static_cast<Py_ssize_t>(vec.size()));
+    for (size_t i = 0; i < vec.size(); ++i) {
+        PyList_SET_ITEM(lst, static_cast<Py_ssize_t>(i), PyLong_FromLongLong(vec[i]));
+    }
+    return lst;
+    FP8_CATCH
+}
+
+static PyObject* w_quantize_1x128_2d(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 1) { PyErr_SetString(PyExc_TypeError, "quantize_1x128_2d expects 1 arg"); return nullptr; }
+    at::Tensor x;
+    if (!unpack_tensor(args[0], x)) return nullptr;
+    FP8_TRY
+    return wrap_pair(quantize_1x128_2d_py(x));
+    FP8_CATCH
+}
+
+static PyObject* w_quantize_1x128_t_2d(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 1) { PyErr_SetString(PyExc_TypeError, "quantize_1x128_t_2d expects 1 arg"); return nullptr; }
+    at::Tensor x;
+    if (!unpack_tensor(args[0], x)) return nullptr;
+    FP8_TRY
+    return wrap_pair(quantize_1x128_t_2d_py(x));
+    FP8_CATCH
+}
+
+static PyObject* w_quantize_128x128_2d(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 2) { PyErr_SetString(PyExc_TypeError, "quantize_128x128_2d expects 2 args"); return nullptr; }
+    at::Tensor w;
+    if (!unpack_tensor(args[0], w)) return nullptr;
+    bool tr = PyObject_IsTrue(args[1]) != 0;
+    if (PyErr_Occurred()) return nullptr;
+    FP8_TRY
+    return wrap_pair(quantize_128x128_2d_py(w, tr));
+    FP8_CATCH
+}
+
+static PyObject* w_quantize_128x128_3d(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 2) { PyErr_SetString(PyExc_TypeError, "quantize_128x128_3d expects 2 args"); return nullptr; }
+    at::Tensor w;
+    if (!unpack_tensor(args[0], w)) return nullptr;
+    bool fd = PyObject_IsTrue(args[1]) != 0;
+    if (PyErr_Occurred()) return nullptr;
+    FP8_TRY
+    return wrap_pair(quantize_128x128_3d_py(w, fd));
+    FP8_CATCH
+}
+
+static PyObject* w_fp8_mm_fwd(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 3) { PyErr_SetString(PyExc_TypeError, "fp8_mm_fwd expects 3 args"); return nullptr; }
+    at::Tensor x, w;
+    if (!unpack_tensor(args[0], x) || !unpack_tensor(args[1], w)) return nullptr;
+    int64_t mode = PyLong_AsLongLong(args[2]);
+    if (PyErr_Occurred()) return nullptr;
+    FP8_TRY
+    return THPVariable_Wrap(fp8_mm_fwd_py(x, w, mode));
+    FP8_CATCH
+}
+
+static PyObject* w_fp8_mm_dgrad(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 3) { PyErr_SetString(PyExc_TypeError, "fp8_mm_dgrad expects 3 args"); return nullptr; }
+    at::Tensor dy, w;
+    if (!unpack_tensor(args[0], dy) || !unpack_tensor(args[1], w)) return nullptr;
+    int64_t mode = PyLong_AsLongLong(args[2]);
+    if (PyErr_Occurred()) return nullptr;
+    FP8_TRY
+    return THPVariable_Wrap(fp8_mm_dgrad_py(dy, w, mode));
+    FP8_CATCH
+}
+
+static PyObject* w_fp8_mm_dgrad_prequant_w(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 4) { PyErr_SetString(PyExc_TypeError, "fp8_mm_dgrad_prequant_w expects 4 args"); return nullptr; }
+    at::Tensor dy, wq, ws;
+    if (!unpack_tensor(args[0], dy) || !unpack_tensor(args[1], wq) || !unpack_tensor(args[2], ws)) return nullptr;
+    int64_t mode = PyLong_AsLongLong(args[3]);
+    if (PyErr_Occurred()) return nullptr;
+    FP8_TRY
+    return THPVariable_Wrap(fp8_mm_dgrad_prequant_w_py(dy, wq, ws, mode));
+    FP8_CATCH
+}
+
+static PyObject* w_fp8_mm_wgrad(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 4) { PyErr_SetString(PyExc_TypeError, "fp8_mm_wgrad expects 4 args"); return nullptr; }
+    at::Tensor dy, x;
+    if (!unpack_tensor(args[0], dy) || !unpack_tensor(args[1], x)) return nullptr;
+    int64_t mode = PyLong_AsLongLong(args[2]);
+    bool fp32_out = PyObject_IsTrue(args[3]) != 0;
+    if (PyErr_Occurred()) return nullptr;
+    FP8_TRY
+    return THPVariable_Wrap(fp8_mm_wgrad_py(dy, x, mode, fp32_out));
+    FP8_CATCH
+}
+
+static PyObject* w_fp8_grouped_mm_fwd(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 6) { PyErr_SetString(PyExc_TypeError, "fp8_grouped_mm_fwd expects 6 args"); return nullptr; }
+    at::Tensor a, w, offs;
+    std::optional<at::Tensor> offs_cpu;
+    if (!unpack_tensor(args[0], a) || !unpack_tensor(args[1], w) || !unpack_tensor(args[2], offs) ||
+        !unpack_opt_tensor(args[3], offs_cpu)) return nullptr;
+    int64_t mode = PyLong_AsLongLong(args[4]);
+    bool use_bf16 = PyObject_IsTrue(args[5]) != 0;
+    if (PyErr_Occurred()) return nullptr;
+    FP8_TRY
+    return THPVariable_Wrap(fp8_grouped_mm_fwd_py(a, w, offs, offs_cpu, mode, use_bf16));
+    FP8_CATCH
+}
+
+static PyObject* w_fp8_grouped_mm_dgrad(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 6) { PyErr_SetString(PyExc_TypeError, "fp8_grouped_mm_dgrad expects 6 args"); return nullptr; }
+    at::Tensor dy, w, offs;
+    std::optional<at::Tensor> offs_cpu;
+    if (!unpack_tensor(args[0], dy) || !unpack_tensor(args[1], w) || !unpack_tensor(args[2], offs) ||
+        !unpack_opt_tensor(args[3], offs_cpu)) return nullptr;
+    int64_t mode = PyLong_AsLongLong(args[4]);
+    bool use_bf16 = PyObject_IsTrue(args[5]) != 0;
+    if (PyErr_Occurred()) return nullptr;
+    FP8_TRY
+    return THPVariable_Wrap(fp8_grouped_mm_dgrad_py(dy, w, offs, offs_cpu, mode, use_bf16));
+    FP8_CATCH
+}
+
+static PyObject* w_fp8_grouped_mm_wgrad(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 7) { PyErr_SetString(PyExc_TypeError, "fp8_grouped_mm_wgrad expects 7 args"); return nullptr; }
+    at::Tensor a, b, offs;
+    std::optional<at::Tensor> offs_cpu;
+    if (!unpack_tensor(args[0], a) || !unpack_tensor(args[1], b) || !unpack_tensor(args[2], offs) ||
+        !unpack_opt_tensor(args[3], offs_cpu)) return nullptr;
+    int64_t E = PyLong_AsLongLong(args[4]);
+    int64_t mode = PyLong_AsLongLong(args[5]);
+    bool use_bf16 = PyObject_IsTrue(args[6]) != 0;
+    if (PyErr_Occurred()) return nullptr;
+    FP8_TRY
+    return THPVariable_Wrap(fp8_grouped_mm_wgrad_py(a, b, offs, offs_cpu, E, mode, use_bf16));
+    FP8_CATCH
+}
+
+static PyMethodDef kMethods[] = {
+    {"probe_sm90_caps", reinterpret_cast<PyCFunction>(w_probe_sm90_caps), METH_FASTCALL, nullptr},
+    {"quantize_1x128_2d", reinterpret_cast<PyCFunction>(w_quantize_1x128_2d), METH_FASTCALL, nullptr},
+    {"quantize_1x128_t_2d", reinterpret_cast<PyCFunction>(w_quantize_1x128_t_2d), METH_FASTCALL, nullptr},
+    {"quantize_128x128_2d", reinterpret_cast<PyCFunction>(w_quantize_128x128_2d), METH_FASTCALL, nullptr},
+    {"quantize_128x128_3d", reinterpret_cast<PyCFunction>(w_quantize_128x128_3d), METH_FASTCALL, nullptr},
+    {"fp8_mm_fwd", reinterpret_cast<PyCFunction>(w_fp8_mm_fwd), METH_FASTCALL, nullptr},
+    {"fp8_mm_dgrad", reinterpret_cast<PyCFunction>(w_fp8_mm_dgrad), METH_FASTCALL, nullptr},
+    {"fp8_mm_dgrad_prequant_w", reinterpret_cast<PyCFunction>(w_fp8_mm_dgrad_prequant_w), METH_FASTCALL, nullptr},
+    {"fp8_mm_wgrad", reinterpret_cast<PyCFunction>(w_fp8_mm_wgrad), METH_FASTCALL, nullptr},
+    {"fp8_grouped_mm_fwd", reinterpret_cast<PyCFunction>(w_fp8_grouped_mm_fwd), METH_FASTCALL, nullptr},
+    {"fp8_grouped_mm_dgrad", reinterpret_cast<PyCFunction>(w_fp8_grouped_mm_dgrad), METH_FASTCALL, nullptr},
+    {"fp8_grouped_mm_wgrad", reinterpret_cast<PyCFunction>(w_fp8_grouped_mm_wgrad), METH_FASTCALL, nullptr},
+    {nullptr, nullptr, 0, nullptr},
+};
+
+#define FP8_STR_IMPL(x) #x
+#define FP8_STR(x) FP8_STR_IMPL(x)
+#define FP8_INIT_NAME_IMPL(x) PyInit_##x
+#define FP8_INIT_NAME(x) FP8_INIT_NAME_IMPL(x)
+
+static struct PyModuleDef kModuleDef = {
+    PyModuleDef_HEAD_INIT,
+    FP8_STR(TORCH_EXTENSION_NAME),
+    nullptr,
+    -1,
+    kMethods,
+};
+
+}  // namespace
+
+extern "C" PyMODINIT_FUNC FP8_INIT_NAME(TORCH_EXTENSION_NAME)(void) {
+    return PyModule_Create(&kModuleDef);
+}
+"""
+
+
+def generate_nemotron_tg_multi_tu_sources(cuda_src: str, *, minimal_headers: bool = False) -> dict[str, str]:
     """Split ``NEMOTRON_TUNABLE_GEMM_CUDA_SRC`` into 2 pure-CUDA ``.cu`` TUs and 3 host ``.cpp`` TUs."""
     # Exact kernel regions sliced directly from the single source of truth.
     route_gather_kernels = _slice_between(
@@ -508,6 +966,7 @@ void launch_tg_build_grouped_meta(
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -725,6 +1184,32 @@ namespace py = pybind11;
 {bindings_body}
 """
 
+    if minimal_headers:
+        tg_api_h = tg_api_h.replace("#include <ATen/ATen.h>", "#include <ATen/core/Tensor.h>", 1)
+        host_cublaslt = host_cublaslt.replace(
+            "#include <ATen/ATen.h>",
+            "#include <ATen/core/Tensor.h>\n"
+            "#include <ATen/TensorOperators.h>\n"
+            "#include <ATen/ops/empty.h>\n"
+            "#include <ATen/ops/empty_like.h>\n"
+            "#include <ATen/ops/zeros.h>\n"
+            "#include <ATen/ops/mm.h>\n"
+            "#include <ATen/ops/addmm.h>\n"
+            "#include <ATen/ops/_grouped_mm.h>",
+            1,
+        )
+        host_launchers = host_launchers.replace(
+            "#include <ATen/ATen.h>",
+            "#include <ATen/core/Tensor.h>\n"
+            "#include <ATen/TensorOperators.h>\n"
+            "#include <ATen/ops/empty.h>\n"
+            "#include <ATen/ops/empty_like.h>\n"
+            "#include <ATen/ops/zeros.h>\n"
+            "#include <ATen/ops/ones.h>",
+            1,
+        )
+        bindings_cpp = _TG_CPYTHON_BINDINGS_CPP
+
     return {
         "nemotron_tg_kernels.h": tg_kernels_h,
         "nemotron_tg_api.h": tg_api_h,
@@ -741,7 +1226,9 @@ namespace py = pybind11;
 # ---------------------------------------------------------------------------
 
 
-def generate_blockwise_fp8_multi_tu_sources(cuda_src: str, bindings_src: str) -> dict[str, str]:
+def generate_blockwise_fp8_multi_tu_sources(
+    cuda_src: str, bindings_src: str, *, minimal_headers: bool = False
+) -> dict[str, str]:
     """Split ``SM90_BLOCKWISE_FP8_CUDA_SRC`` + bindings into 2 pure-CUDA ``.cu`` TUs and 2 host ``.cpp`` TUs."""
     # Extract device helpers & constants verbatim.
     dev_helpers = _slice_between(
@@ -1198,6 +1685,22 @@ namespace py = pybind11;
 {pybind_block}
 """
 
+    if minimal_headers:
+        fp8_api_h = fp8_api_h.replace("#include <ATen/ATen.h>", "#include <ATen/core/Tensor.h>", 1)
+        host_fp8_cpp = host_fp8_cpp.replace(
+            "#include <ATen/ATen.h>",
+            "#include <ATen/core/Tensor.h>\n"
+            "#include <ATen/TensorOperators.h>\n"
+            "#include <ATen/ops/empty.h>\n"
+            "#include <ATen/ops/zeros.h>\n"
+            "#include <ATen/ops/arange.h>\n"
+            "#include <ATen/ops/mm.h>\n"
+            "#include <ATen/ops/allclose.h>\n"
+            "#include <ATen/ops/isfinite.h>",
+            1,
+        )
+        bindings_cpp = _FP8_CPYTHON_BINDINGS_CPP
+
     return {
         "fp8_kernels.h": fp8_kernels_h,
         "fp8_api.h": fp8_api_h,
@@ -1461,13 +1964,14 @@ def _load_cuda_ops_parallel(
 
 def start_nemotron_tg_cuda_build_async(cuda_src: str, arch_tag: str | None = None) -> bool:
     """Launch multi-TU build of ``nemotron_tunable_gemm`` on a daemon thread. Returns ``True`` if launched."""
-    files = generate_nemotron_tg_multi_tu_sources(cuda_src)
+    fast = nemotron_cold_step1_opt_enabled()
+    files = generate_nemotron_tg_multi_tu_sources(cuda_src, minimal_headers=fast)
     return _start_cuda_build_async(
         "nemotron_tg",
         files,
         arch_tag,
         extra_cuda_cflags=["-O3"],
-        extra_cflags=["-O2"],
+        extra_cflags=["-O1"] if fast else ["-O2"],
         extra_ldflags=["-L/usr/local/cuda/lib64", "-lcublasLt", "-lcudart"],
     )
 
@@ -1479,26 +1983,28 @@ def wait_nemotron_tg_cuda_build(arch_tag: str | None = None) -> tuple[Any | None
 
 def load_nemotron_tg_cuda_ops_parallel(cuda_src: str, arch_tag: str | None = None):
     """Return the multi-TU ``nemotron_tunable_gemm`` module, joining any background build or building directly."""
-    files = generate_nemotron_tg_multi_tu_sources(cuda_src)
+    fast = nemotron_cold_step1_opt_enabled()
+    files = generate_nemotron_tg_multi_tu_sources(cuda_src, minimal_headers=fast)
     return _load_cuda_ops_parallel(
         "nemotron_tg",
         files,
         arch_tag,
         extra_cuda_cflags=["-O3"],
-        extra_cflags=["-O2"],
+        extra_cflags=["-O1"] if fast else ["-O2"],
         extra_ldflags=["-L/usr/local/cuda/lib64", "-lcublasLt", "-lcudart"],
     )
 
 
 def start_blockwise_fp8_cuda_build_async(cuda_src: str, bindings_src: str, arch_tag: str | None = None) -> bool:
     """Launch multi-TU build of ``blockwise_fp8_sm90`` on a daemon thread. Returns ``True`` if launched."""
-    files = generate_blockwise_fp8_multi_tu_sources(cuda_src, bindings_src)
+    fast = nemotron_cold_step1_opt_enabled()
+    files = generate_blockwise_fp8_multi_tu_sources(cuda_src, bindings_src, minimal_headers=fast)
     return _start_cuda_build_async(
         "sm90_blk_fp8",
         files,
         arch_tag,
         extra_cuda_cflags=["-O3", "--use_fast_math", "-lineinfo"],
-        extra_cflags=["-O2"],
+        extra_cflags=["-O1"] if fast else ["-O2"],
         extra_ldflags=[],
     )
 
@@ -1510,13 +2016,14 @@ def wait_blockwise_fp8_cuda_build(arch_tag: str | None = None) -> tuple[Any | No
 
 def load_blockwise_fp8_cuda_ops_parallel(cuda_src: str, bindings_src: str, arch_tag: str | None = None):
     """Return the multi-TU ``blockwise_fp8_sm90`` module, joining any background build or building directly."""
-    files = generate_blockwise_fp8_multi_tu_sources(cuda_src, bindings_src)
+    fast = nemotron_cold_step1_opt_enabled()
+    files = generate_blockwise_fp8_multi_tu_sources(cuda_src, bindings_src, minimal_headers=fast)
     return _load_cuda_ops_parallel(
         "sm90_blk_fp8",
         files,
         arch_tag,
         extra_cuda_cflags=["-O3", "--use_fast_math", "-lineinfo"],
-        extra_cflags=["-O2"],
+        extra_cflags=["-O1"] if fast else ["-O2"],
         extra_ldflags=[],
     )
 

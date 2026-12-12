@@ -98,6 +98,7 @@ NEMOTRON_TUNABLE_GEMM_CUDA_SRC = r"""
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -148,6 +149,15 @@ inline int tg_get_cc_major(int dev) {
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
     cc_map.emplace(dev, major);
     return major;
+}
+
+inline bool tg_cold_step1_opt_enabled() {
+    const char* v = std::getenv("HALO_NEMOTRON_COLD_STEP1_OPT");
+    if (!v || !*v) return false;
+    return std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+           std::strcmp(v, "TRUE") == 0 || std::strcmp(v, "yes") == 0 ||
+           std::strcmp(v, "YES") == 0 || std::strcmp(v, "on") == 0 ||
+           std::strcmp(v, "ON") == 0;
 }
 
 inline at::Tensor tg_alloc_bytes(int dev, size_t bytes) {
@@ -1028,10 +1038,15 @@ std::pair<bool, TgAlgoCand> tg_search_best_lt_algo(
     float rough_ms,
     float& out_best_ms
 ) {
+    const bool fast_cold = tg_cold_step1_opt_enabled();
     int coarse_w = 1, coarse_it = 3, fine_w = 2, fine_it = 8;
     size_t max_pass1 = 200;
     double budget_ms = 450.0;
-    if (rough_ms >= 5.0f) {
+    if (fast_cold) {
+        coarse_w = 0; coarse_it = 1; fine_w = 1; fine_it = 2;
+        max_pass1 = 16;
+        budget_ms = (rough_ms >= 5.0f) ? 60.0 : (rough_ms >= 1.0f ? 32.0 : 18.0);
+    } else if (rough_ms >= 5.0f) {
         coarse_w = 0; coarse_it = 1; fine_w = 1; fine_it = 3;
         max_pass1 = 90; budget_ms = 1200.0;
     } else if (rough_ms >= 1.0f) {
@@ -1045,7 +1060,7 @@ std::pair<bool, TgAlgoCand> tg_search_best_lt_algo(
     };
 
     std::vector<TgAlgoCand> candidates;
-    candidates.reserve(400);
+    candidates.reserve(fast_cold ? 32 : 400);
     auto add_cand = [&](const cublasLtMatmulAlgo_t& algo, size_t ws, int aid) -> bool {
         if (ws > max_ws) return false;
         for (const auto& c : candidates) {
@@ -1057,9 +1072,10 @@ std::pair<bool, TgAlgoCand> tg_search_best_lt_algo(
 
     // 1. Heuristic candidates first.
     constexpr int kMaxHeur = 64;
+    const int req_heur = fast_cold ? 16 : kMaxHeur;
     cublasLtMatmulHeuristicResult_t hres[kMaxHeur];
     int n_heur = 0;
-    if (cublasLtMatmulAlgoGetHeuristic(handle, desc, la, lb, lc, lc, pref, kMaxHeur, hres, &n_heur) == CUBLAS_STATUS_SUCCESS) {
+    if (cublasLtMatmulAlgoGetHeuristic(handle, desc, la, lb, lc, lc, pref, req_heur, hres, &n_heur) == CUBLAS_STATUS_SUCCESS) {
         for (int i = 0; i < n_heur; ++i) {
             if (hres[i].state == CUBLAS_STATUS_SUCCESS) {
                 int32_t aid = 0;
@@ -1070,98 +1086,100 @@ std::pair<bool, TgAlgoCand> tg_search_best_lt_algo(
         }
     }
 
-    // 2. Collect capabilities across all valid algo IDs.
+    // 2. Collect capabilities across all valid algo IDs (skipped in fast_cold when heuristics provide >= 4 algos).
     int algo_ids[64];
     int n_ids = 0;
     std::vector<TgAlgoCapInfo> infos;
     std::unordered_map<int, size_t> info_by_id;
 
-    if (cublasLtMatmulAlgoGetIds(handle, CUBLAS_COMPUTE_32F, CUDA_R_32F,
-                                 CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF,
-                                 64, algo_ids, &n_ids) == CUBLAS_STATUS_SUCCESS) {
-        for (int i = 0; i < n_ids; ++i) {
-            TgAlgoCapInfo info;
-            info.algo_id = algo_ids[i];
-            if (cublasLtMatmulAlgoInit(handle, CUBLAS_COMPUTE_32F, CUDA_R_32F,
-                                       CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF,
-                                       info.algo_id, &info.base) != CUBLAS_STATUS_SUCCESS) {
-                continue;
-            }
-            size_t tmp_sz = 0;
-            if (is_grouped) {
-#if defined(CUBLASLT_ALGO_CAP_POINTER_ARRAY_GROUPED_SUPPORT)
-                int32_t grp_sup = 0;
-                if (cublasLtMatmulAlgoCapGetAttribute(&info.base, CUBLASLT_ALGO_CAP_POINTER_ARRAY_GROUPED_SUPPORT,
-                                                      &grp_sup, sizeof(grp_sup), &tmp_sz) != CUBLAS_STATUS_SUCCESS ||
-                    grp_sup == 0) {
+    if (!fast_cold || candidates.size() < 4) {
+        if (cublasLtMatmulAlgoGetIds(handle, CUBLAS_COMPUTE_32F, CUDA_R_32F,
+                                     CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF,
+                                     64, algo_ids, &n_ids) == CUBLAS_STATUS_SUCCESS) {
+            for (int i = 0; i < n_ids; ++i) {
+                TgAlgoCapInfo info;
+                info.algo_id = algo_ids[i];
+                if (cublasLtMatmulAlgoInit(handle, CUBLAS_COMPUTE_32F, CUDA_R_32F,
+                                           CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF,
+                                           info.algo_id, &info.base) != CUBLAS_STATUS_SUCCESS) {
                     continue;
                 }
-#else
-                continue;
-#endif
-            }
-
-            size_t tile_bytes = 0;
-            cublasLtMatmulAlgoCapGetAttribute(&info.base, CUBLASLT_ALGO_CAP_TILE_IDS, nullptr, 0, &tile_bytes);
-            if (tile_bytes >= sizeof(uint32_t)) {
-                info.tiles.resize(tile_bytes / sizeof(uint32_t));
-                cublasLtMatmulAlgoCapGetAttribute(&info.base, CUBLASLT_ALGO_CAP_TILE_IDS, info.tiles.data(), tile_bytes, &tile_bytes);
-            } else {
-                info.tiles.push_back(CUBLASLT_MATMUL_TILE_UNDEFINED);
-            }
-
-            size_t stage_bytes = 0;
-            cublasLtMatmulAlgoCapGetAttribute(&info.base, CUBLASLT_ALGO_CAP_STAGES_IDS, nullptr, 0, &stage_bytes);
-            if (stage_bytes >= sizeof(uint32_t)) {
-                info.stages.resize(stage_bytes / sizeof(uint32_t));
-                cublasLtMatmulAlgoCapGetAttribute(&info.base, CUBLASLT_ALGO_CAP_STAGES_IDS, info.stages.data(), stage_bytes, &stage_bytes);
-            } else {
-                info.stages.push_back(CUBLASLT_MATMUL_STAGES_UNDEFINED);
-            }
-
-            cublasLtMatmulAlgoCapGetAttribute(&info.base, CUBLASLT_ALGO_CAP_SPLITK_SUPPORT, &info.splitk_sup, sizeof(info.splitk_sup), &tmp_sz);
-            cublasLtMatmulAlgoCapGetAttribute(&info.base, CUBLASLT_ALGO_CAP_CTA_SWIZZLING_SUPPORT, &info.swizzle_sup, sizeof(info.swizzle_sup), &tmp_sz);
-            cublasLtMatmulAlgoCapGetAttribute(&info.base, CUBLASLT_ALGO_CAP_CUSTOM_OPTION_MAX, &info.custom_max, sizeof(info.custom_max), &tmp_sz);
-
-            info_by_id[info.algo_id] = infos.size();
-            infos.push_back(std::move(info));
-        }
-    }
-
-    // 3. Breadth-first Pass 1: round-robin over tileId x splitK.
-    bool allow_splitk_p1 = (!is_grouped) && (k >= 1024) && ((m * n <= 16777216LL) || (k >= 2 * std::min(m, n)));
-    bool allow_splitk8_p1 = (!is_grouped) && (k >= 2048) && (m * n <= 8388608LL);
-    size_t max_tiles = 0;
-    for (const auto& info : infos) max_tiles = std::max(max_tiles, info.tiles.size());
-
-    for (size_t ti = 0; ti < max_tiles && candidates.size() < max_pass1; ++ti) {
-        for (const auto& info : infos) {
-            if (ti >= info.tiles.size() || candidates.size() >= max_pass1) continue;
-            uint32_t tile = info.tiles[ti];
-            std::vector<int32_t> sks = {1};
-            if (allow_splitk_p1 && info.splitk_sup) {
-                sks.push_back(2);
-                sks.push_back(4);
-                if (allow_splitk8_p1) sks.push_back(8);
-            }
-            for (int32_t sk : sks) {
-                if (candidates.size() >= max_pass1) break;
-                uint32_t try_stages[2] = {CUBLASLT_MATMUL_STAGES_UNDEFINED, info.stages[0]};
-                int n_try_stg = (info.stages[0] == CUBLASLT_MATMUL_STAGES_UNDEFINED) ? 1 : 2;
-                for (int si = 0; si < n_try_stg; ++si) {
-                    cublasLtMatmulAlgo_t algo = info.base;
-                    cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile));
-                    cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &try_stages[si], sizeof(uint32_t));
-                    if (sk > 1) {
-                        cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk));
-                        uint32_t red = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
-                        cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red));
+                size_t tmp_sz = 0;
+                if (is_grouped) {
+#if defined(CUBLASLT_ALGO_CAP_POINTER_ARRAY_GROUPED_SUPPORT)
+                    int32_t grp_sup = 0;
+                    if (cublasLtMatmulAlgoCapGetAttribute(&info.base, CUBLASLT_ALGO_CAP_POINTER_ARRAY_GROUPED_SUPPORT,
+                                                          &grp_sup, sizeof(grp_sup), &tmp_sz) != CUBLAS_STATUS_SUCCESS ||
+                        grp_sup == 0) {
+                        continue;
                     }
-                    cublasLtMatmulHeuristicResult_t chk{};
-                    if (cublasLtMatmulAlgoCheck(handle, desc, la, lb, lc, lc, &algo, &chk) == CUBLAS_STATUS_SUCCESS &&
-                        chk.state == CUBLAS_STATUS_SUCCESS) {
-                        add_cand(algo, chk.workspaceSize, info.algo_id);
-                        break;
+#else
+                    continue;
+#endif
+                }
+
+                size_t tile_bytes = 0;
+                cublasLtMatmulAlgoCapGetAttribute(&info.base, CUBLASLT_ALGO_CAP_TILE_IDS, nullptr, 0, &tile_bytes);
+                if (tile_bytes >= sizeof(uint32_t)) {
+                    info.tiles.resize(tile_bytes / sizeof(uint32_t));
+                    cublasLtMatmulAlgoCapGetAttribute(&info.base, CUBLASLT_ALGO_CAP_TILE_IDS, info.tiles.data(), tile_bytes, &tile_bytes);
+                } else {
+                    info.tiles.push_back(CUBLASLT_MATMUL_TILE_UNDEFINED);
+                }
+
+                size_t stage_bytes = 0;
+                cublasLtMatmulAlgoCapGetAttribute(&info.base, CUBLASLT_ALGO_CAP_STAGES_IDS, nullptr, 0, &stage_bytes);
+                if (stage_bytes >= sizeof(uint32_t)) {
+                    info.stages.resize(stage_bytes / sizeof(uint32_t));
+                    cublasLtMatmulAlgoCapGetAttribute(&info.base, CUBLASLT_ALGO_CAP_STAGES_IDS, info.stages.data(), stage_bytes, &stage_bytes);
+                } else {
+                    info.stages.push_back(CUBLASLT_MATMUL_STAGES_UNDEFINED);
+                }
+
+                cublasLtMatmulAlgoCapGetAttribute(&info.base, CUBLASLT_ALGO_CAP_SPLITK_SUPPORT, &info.splitk_sup, sizeof(info.splitk_sup), &tmp_sz);
+                cublasLtMatmulAlgoCapGetAttribute(&info.base, CUBLASLT_ALGO_CAP_CTA_SWIZZLING_SUPPORT, &info.swizzle_sup, sizeof(info.swizzle_sup), &tmp_sz);
+                cublasLtMatmulAlgoCapGetAttribute(&info.base, CUBLASLT_ALGO_CAP_CUSTOM_OPTION_MAX, &info.custom_max, sizeof(info.custom_max), &tmp_sz);
+
+                info_by_id[info.algo_id] = infos.size();
+                infos.push_back(std::move(info));
+            }
+        }
+
+        // 3. Breadth-first Pass 1: round-robin over tileId x splitK.
+        bool allow_splitk_p1 = (!is_grouped) && (k >= 1024) && ((m * n <= 16777216LL) || (k >= 2 * std::min(m, n)));
+        bool allow_splitk8_p1 = (!is_grouped) && (k >= 2048) && (m * n <= 8388608LL);
+        size_t max_tiles = 0;
+        for (const auto& info : infos) max_tiles = std::max(max_tiles, info.tiles.size());
+
+        for (size_t ti = 0; ti < max_tiles && candidates.size() < max_pass1; ++ti) {
+            for (const auto& info : infos) {
+                if (ti >= info.tiles.size() || candidates.size() >= max_pass1) continue;
+                uint32_t tile = info.tiles[ti];
+                std::vector<int32_t> sks = {1};
+                if (allow_splitk_p1 && info.splitk_sup) {
+                    sks.push_back(2);
+                    sks.push_back(4);
+                    if (allow_splitk8_p1) sks.push_back(8);
+                }
+                for (int32_t sk : sks) {
+                    if (candidates.size() >= max_pass1) break;
+                    uint32_t try_stages[2] = {CUBLASLT_MATMUL_STAGES_UNDEFINED, info.stages[0]};
+                    int n_try_stg = (info.stages[0] == CUBLASLT_MATMUL_STAGES_UNDEFINED) ? 1 : 2;
+                    for (int si = 0; si < n_try_stg; ++si) {
+                        cublasLtMatmulAlgo_t algo = info.base;
+                        cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile));
+                        cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &try_stages[si], sizeof(uint32_t));
+                        if (sk > 1) {
+                            cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk));
+                            uint32_t red = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                            cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red));
+                        }
+                        cublasLtMatmulHeuristicResult_t chk{};
+                        if (cublasLtMatmulAlgoCheck(handle, desc, la, lb, lc, lc, &algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+                            chk.state == CUBLAS_STATUS_SUCCESS) {
+                            add_cand(algo, chk.workspaceSize, info.algo_id);
+                            break;
+                        }
                     }
                 }
             }
@@ -1172,9 +1190,11 @@ std::pair<bool, TgAlgoCand> tg_search_best_lt_algo(
 
     // 4. Coarse screen Pass 1.
     std::vector<std::pair<float, size_t>> scored;
-    scored.reserve(candidates.size() + 180);
+    scored.reserve(candidates.size() + (fast_cold ? 0 : 180));
+    const size_t min_screen = fast_cold ? 6 : 13;
+    const double p1_limit = fast_cold ? budget_ms : budget_ms * 0.55;
     for (size_t i = 0; i < candidates.size(); ++i) {
-        if (i > 12 && elapsed_ms() > budget_ms * 0.55) break;
+        if (i >= min_screen && elapsed_ms() > p1_limit) break;
         float ms = tg_time_lt_ms(handle, desc, a_ptr, la, b_ptr, lb, c_ptr, lc, d_ptr, lc, beta,
                                  candidates[i].algo, ws_ptr, candidates[i].ws,
                                  stream, ev0, ev1, coarse_w, coarse_it);
@@ -1183,91 +1203,93 @@ std::pair<bool, TgAlgoCand> tg_search_best_lt_algo(
     if (scored.empty()) return {false, TgAlgoCand{}};
     std::sort(scored.begin(), scored.end());
 
-    // 5. Pass 2: coordinate refinement over top-6 winners (stages, SM90 clusters, swizzle, customOpt, splitK).
-    size_t p1_count = candidates.size();
-    int refine_k = std::min<int>(6, static_cast<int>(scored.size()));
-    std::vector<uint16_t> clusters = {static_cast<uint16_t>(CUBLASLT_CLUSTER_SHAPE_AUTO)};
-    if (cc_major >= 9) {
-        clusters.push_back(static_cast<uint16_t>(CUBLASLT_CLUSTER_SHAPE_1x1x1));
-        clusters.push_back(static_cast<uint16_t>(CUBLASLT_CLUSTER_SHAPE_2x1x1));
-        clusters.push_back(static_cast<uint16_t>(CUBLASLT_CLUSTER_SHAPE_1x2x1));
-        clusters.push_back(static_cast<uint16_t>(CUBLASLT_CLUSTER_SHAPE_2x2x1));
-        clusters.push_back(static_cast<uint16_t>(CUBLASLT_CLUSTER_SHAPE_4x1x1));
-        clusters.push_back(static_cast<uint16_t>(CUBLASLT_CLUSTER_SHAPE_1x4x1));
-    }
-
-    for (int r = 0; r < refine_k && candidates.size() < p1_count + 160; ++r) {
-        const auto& win = candidates[scored[r].second];
-        auto it = info_by_id.find(win.algo_id);
-        if (it == info_by_id.end()) continue;
-        const auto& info = infos[it->second];
-
-        uint32_t tile = CUBLASLT_MATMUL_TILE_UNDEFINED;
-        uint32_t win_stg = CUBLASLT_MATMUL_STAGES_UNDEFINED;
-        int32_t win_sk = 1;
-        size_t sw = 0;
-        cublasLtMatmulAlgoConfigGetAttribute(&win.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sw);
-        cublasLtMatmulAlgoConfigGetAttribute(&win.algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &win_stg, sizeof(win_stg), &sw);
-        cublasLtMatmulAlgoConfigGetAttribute(&win.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &win_sk, sizeof(win_sk), &sw);
-        if (win_sk < 1) win_sk = 1;
-
-        size_t added_for_r = 0;
-        auto try_add = [&](uint32_t stg, uint16_t cl, uint32_t swz, int32_t sk, int32_t co) {
-            if (added_for_r >= 28 || candidates.size() >= p1_count + 160) return;
-            cublasLtMatmulAlgo_t algo = info.base;
-            cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile));
-            cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stg, sizeof(stg));
-            cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &swz, sizeof(swz));
-            cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &co, sizeof(co));
-            if (cc_major >= 9) {
-                cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, &cl, sizeof(cl));
-            }
-            if (sk > 1) {
-                cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk));
-                uint32_t red = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
-                cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red));
-            }
-            cublasLtMatmulHeuristicResult_t chk{};
-            if (cublasLtMatmulAlgoCheck(handle, desc, la, lb, lc, lc, &algo, &chk) == CUBLAS_STATUS_SUCCESS &&
-                chk.state == CUBLAS_STATUS_SUCCESS) {
-                if (add_cand(algo, chk.workspaceSize, info.algo_id)) ++added_for_r;
-            }
-        };
-
-        uint16_t cl_auto = static_cast<uint16_t>(CUBLASLT_CLUSTER_SHAPE_AUTO);
-        for (uint32_t stg : info.stages) {
-            try_add(stg, cl_auto, 0, win_sk, 0);
-        }
+    // 5. Pass 2: coordinate refinement over top-6 winners (skipped in fast_cold).
+    if (!fast_cold) {
+        size_t p1_count = candidates.size();
+        int refine_k = std::min<int>(6, static_cast<int>(scored.size()));
+        std::vector<uint16_t> clusters = {static_cast<uint16_t>(CUBLASLT_CLUSTER_SHAPE_AUTO)};
         if (cc_major >= 9) {
-            for (uint16_t cl : clusters) {
-                try_add(win_stg, cl, 0, win_sk, 0);
-                if (info.swizzle_sup) try_add(win_stg, cl, 1, win_sk, 0);
+            clusters.push_back(static_cast<uint16_t>(CUBLASLT_CLUSTER_SHAPE_1x1x1));
+            clusters.push_back(static_cast<uint16_t>(CUBLASLT_CLUSTER_SHAPE_2x1x1));
+            clusters.push_back(static_cast<uint16_t>(CUBLASLT_CLUSTER_SHAPE_1x2x1));
+            clusters.push_back(static_cast<uint16_t>(CUBLASLT_CLUSTER_SHAPE_2x2x1));
+            clusters.push_back(static_cast<uint16_t>(CUBLASLT_CLUSTER_SHAPE_4x1x1));
+            clusters.push_back(static_cast<uint16_t>(CUBLASLT_CLUSTER_SHAPE_1x4x1));
+        }
+
+        for (int r = 0; r < refine_k && candidates.size() < p1_count + 160; ++r) {
+            const auto& win = candidates[scored[r].second];
+            auto it = info_by_id.find(win.algo_id);
+            if (it == info_by_id.end()) continue;
+            const auto& info = infos[it->second];
+
+            uint32_t tile = CUBLASLT_MATMUL_TILE_UNDEFINED;
+            uint32_t win_stg = CUBLASLT_MATMUL_STAGES_UNDEFINED;
+            int32_t win_sk = 1;
+            size_t sw = 0;
+            cublasLtMatmulAlgoConfigGetAttribute(&win.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sw);
+            cublasLtMatmulAlgoConfigGetAttribute(&win.algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &win_stg, sizeof(win_stg), &sw);
+            cublasLtMatmulAlgoConfigGetAttribute(&win.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &win_sk, sizeof(win_sk), &sw);
+            if (win_sk < 1) win_sk = 1;
+
+            size_t added_for_r = 0;
+            auto try_add = [&](uint32_t stg, uint16_t cl, uint32_t swz, int32_t sk, int32_t co) {
+                if (added_for_r >= 28 || candidates.size() >= p1_count + 160) return;
+                cublasLtMatmulAlgo_t algo = info.base;
+                cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile));
+                cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_STAGES_ID, &stg, sizeof(stg));
+                cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, &swz, sizeof(swz));
+                cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, &co, sizeof(co));
+                if (cc_major >= 9) {
+                    cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, &cl, sizeof(cl));
+                }
+                if (sk > 1) {
+                    cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk));
+                    uint32_t red = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+                    cublasLtMatmulAlgoConfigSetAttribute(&algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red));
+                }
+                cublasLtMatmulHeuristicResult_t chk{};
+                if (cublasLtMatmulAlgoCheck(handle, desc, la, lb, lc, lc, &algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+                    chk.state == CUBLAS_STATUS_SUCCESS) {
+                    if (add_cand(algo, chk.workspaceSize, info.algo_id)) ++added_for_r;
+                }
+            };
+
+            uint16_t cl_auto = static_cast<uint16_t>(CUBLASLT_CLUSTER_SHAPE_AUTO);
+            for (uint32_t stg : info.stages) {
+                try_add(stg, cl_auto, 0, win_sk, 0);
+            }
+            if (cc_major >= 9) {
+                for (uint16_t cl : clusters) {
+                    try_add(win_stg, cl, 0, win_sk, 0);
+                    if (info.swizzle_sup) try_add(win_stg, cl, 1, win_sk, 0);
+                }
+            }
+            int cmax = std::min<int>(info.custom_max, 3);
+            for (uint32_t swz = 0; swz <= (info.swizzle_sup ? 1u : 0u); ++swz) {
+                for (int32_t co = 0; co <= cmax; ++co) {
+                    try_add(win_stg, cl_auto, swz, win_sk, co);
+                }
+            }
+            if (!is_grouped && info.splitk_sup && k >= 1024) {
+                for (int32_t sk : {2, 4, 8}) {
+                    try_add(win_stg, cl_auto, 0, sk, 0);
+                }
             }
         }
-        int cmax = std::min<int>(info.custom_max, 3);
-        for (uint32_t swz = 0; swz <= (info.swizzle_sup ? 1u : 0u); ++swz) {
-            for (int32_t co = 0; co <= cmax; ++co) {
-                try_add(win_stg, cl_auto, swz, win_sk, co);
-            }
+
+        for (size_t i = p1_count; i < candidates.size(); ++i) {
+            if (elapsed_ms() > budget_ms) break;
+            float ms = tg_time_lt_ms(handle, desc, a_ptr, la, b_ptr, lb, c_ptr, lc, d_ptr, lc, beta,
+                                     candidates[i].algo, ws_ptr, candidates[i].ws,
+                                     stream, ev0, ev1, coarse_w, coarse_it);
+            if (ms > 0.0f) scored.emplace_back(ms, i);
         }
-        if (!is_grouped && info.splitk_sup && k >= 1024) {
-            for (int32_t sk : {2, 4, 8}) {
-                try_add(win_stg, cl_auto, 0, sk, 0);
-            }
-        }
+        std::sort(scored.begin(), scored.end());
     }
 
-    for (size_t i = p1_count; i < candidates.size(); ++i) {
-        if (elapsed_ms() > budget_ms) break;
-        float ms = tg_time_lt_ms(handle, desc, a_ptr, la, b_ptr, lb, c_ptr, lc, d_ptr, lc, beta,
-                                 candidates[i].algo, ws_ptr, candidates[i].ws,
-                                 stream, ev0, ev1, coarse_w, coarse_it);
-        if (ms > 0.0f) scored.emplace_back(ms, i);
-    }
-    std::sort(scored.begin(), scored.end());
-
-    // 6. Accurate fine timing on top-6 candidates.
-    int final_k = std::min<int>(6, static_cast<int>(scored.size()));
+    // 6. Accurate fine timing on top candidates.
+    int final_k = std::min<int>(fast_cold ? 2 : 6, static_cast<int>(scored.size()));
     float best_ms = 1e30f;
     bool found = false;
     TgAlgoCand best_cand{};
@@ -1318,15 +1340,18 @@ Plan2D tg_tune_2d(
     cudaEventCreate(&ev0);
     cudaEventCreate(&ev1);
 
+    const bool fast_cold = tg_cold_step1_opt_enabled();
     float rough_ms = tg_time_torch_2d_ms(lt_a, lt_b, op_a, op_b, beta, c_in, tune_d, stream, ev0, ev1, 1, 2);
-    int ab_w = (rough_ms >= 5.0f) ? 1 : (rough_ms >= 1.0f ? 2 : 3);
-    int ab_it = (rough_ms >= 5.0f) ? 3 : (rough_ms >= 1.0f ? 5 : 8);
+    int ab_w = fast_cold ? 0 : ((rough_ms >= 5.0f) ? 1 : (rough_ms >= 1.0f ? 2 : 3));
+    int ab_it = fast_cold ? ((rough_ms >= 1.0f) ? 2 : 3) : ((rough_ms >= 5.0f) ? 3 : (rough_ms >= 1.0f ? 5 : 8));
 
-    tg_run_torch_2d(lt_a, lt_b, op_a, op_b, beta, c_in, tune_d);
     double ref_sum = 0.0, ref_norm = 0.0;
-    tg_compute_stats(tune_d, ref_sum, ref_norm);
-
-    float init_base_ms = tg_time_torch_2d_ms(lt_a, lt_b, op_a, op_b, beta, c_in, tune_d, stream, ev0, ev1, ab_w, ab_it);
+    float init_base_ms = rough_ms;
+    if (!fast_cold) {
+        tg_run_torch_2d(lt_a, lt_b, op_a, op_b, beta, c_in, tune_d);
+        tg_compute_stats(tune_d, ref_sum, ref_norm);
+        init_base_ms = tg_time_torch_2d_ms(lt_a, lt_b, op_a, op_b, beta, c_in, tune_d, stream, ev0, ev1, ab_w, ab_it);
+    }
     plan.base_ms = init_base_ms;
     plan.best_ms = init_base_ms;
 
@@ -1354,21 +1379,23 @@ Plan2D tg_tune_2d(
         ws_ptr, max_ws, stream, ev0, ev1, rough_ms, cand_ms
     );
 
-    if (ok && cand_ms < init_base_ms * 1.02f) {
+    const float ab_gate = fast_cold ? kMinGainRatio : 1.02f;
+    if (ok && cand_ms < init_base_ms * ab_gate) {
         // Interleaved 3-round A/B zero-regression confirmation.
         float t_runs[3], l_runs[3];
         bool ab_ok = true;
         for (int r = 0; r < 3; ++r) {
+            const int round_w = (fast_cold && r > 0) ? 0 : 1;
             if ((r & 1) == 0) {
-                t_runs[r] = tg_time_torch_2d_ms(lt_a, lt_b, op_a, op_b, beta, c_in, tune_d, stream, ev0, ev1, 1, ab_it);
+                t_runs[r] = tg_time_torch_2d_ms(lt_a, lt_b, op_a, op_b, beta, c_in, tune_d, stream, ev0, ev1, round_w, ab_it);
                 l_runs[r] = tg_time_lt_ms(handle, &desc_buf, lt_a.data_ptr(), &la_buf, lt_b.data_ptr(), &lb_buf,
                                           c_ptr, &lc_buf, tune_d.data_ptr(), &lc_buf, beta,
-                                          best_cand.algo, ws_ptr, best_cand.ws, stream, ev0, ev1, 1, ab_it);
+                                          best_cand.algo, ws_ptr, best_cand.ws, stream, ev0, ev1, round_w, ab_it);
             } else {
                 l_runs[r] = tg_time_lt_ms(handle, &desc_buf, lt_a.data_ptr(), &la_buf, lt_b.data_ptr(), &lb_buf,
                                           c_ptr, &lc_buf, tune_d.data_ptr(), &lc_buf, beta,
-                                          best_cand.algo, ws_ptr, best_cand.ws, stream, ev0, ev1, 1, ab_it);
-                t_runs[r] = tg_time_torch_2d_ms(lt_a, lt_b, op_a, op_b, beta, c_in, tune_d, stream, ev0, ev1, 1, ab_it);
+                                          best_cand.algo, ws_ptr, best_cand.ws, stream, ev0, ev1, round_w, ab_it);
+                t_runs[r] = tg_time_torch_2d_ms(lt_a, lt_b, op_a, op_b, beta, c_in, tune_d, stream, ev0, ev1, round_w, ab_it);
             }
             if (l_runs[r] <= 0.0f) { ab_ok = false; break; }
         }
@@ -1383,6 +1410,10 @@ Plan2D tg_tune_2d(
                 if (st == CUBLAS_STATUS_SUCCESS) {
                     double cs = 0.0, cn = 0.0;
                     tg_compute_stats(tune_d, cs, cn);
+                    if (fast_cold) {
+                        tg_run_torch_2d(lt_a, lt_b, op_a, op_b, beta, c_in, tune_d);
+                        tg_compute_stats(tune_d, ref_sum, ref_norm);
+                    }
                     if (tg_parity_ok(cs, cn, ref_sum, ref_norm, tune_d.numel())) {
                         plan.mode = kGemmModeCublasLt;
                         plan.algo = best_cand.algo;
@@ -1634,11 +1665,20 @@ GroupedPlan tg_tune_grouped(
     cudaEventCreate(&ev0);
     cudaEventCreate(&ev1);
 
-    at::Tensor ref_out = tg_run_torch_grouped(op_kind, a_base, b_base, offs);
+    const bool fast_cold = tg_cold_step1_opt_enabled();
     double ref_sum = 0.0, ref_norm = 0.0;
-    tg_compute_stats(ref_out, ref_sum, ref_norm);
-    const int64_t ref_numel = ref_out.numel();
-    ref_out = at::Tensor();
+    int64_t ref_numel = 0;
+    bool ref_ready = false;
+    auto ensure_ref = [&]() {
+        if (ref_ready) return;
+        at::Tensor ref_out = tg_run_torch_grouped(op_kind, a_base, b_base, offs);
+        tg_compute_stats(ref_out, ref_sum, ref_norm);
+        ref_numel = ref_out.numel();
+        ref_ready = true;
+    };
+    if (!fast_cold) {
+        ensure_ref();
+    }
 
     auto time_torch_grp = [&](int w, int it) -> float {
         for (int i = 0; i < w; ++i) { (void)tg_run_torch_grouped(op_kind, a_base, b_base, offs); }
@@ -1652,8 +1692,8 @@ GroupedPlan tg_tune_grouped(
     };
 
     float rough_ms = time_torch_grp(1, 2);
-    int ab_it = (rough_ms >= 5.0f) ? 3 : (rough_ms >= 1.0f ? 5 : 8);
-    float base_ms = time_torch_grp(2, ab_it);
+    int ab_it = fast_cold ? ((rough_ms >= 1.0f) ? 2 : 3) : ((rough_ms >= 5.0f) ? 3 : (rough_ms >= 1.0f ? 5 : 8));
+    float base_ms = fast_cold ? rough_ms : time_torch_grp(2, ab_it);
     plan.base_ms = base_ms;
     plan.best_ms = base_ms;
 
@@ -1702,20 +1742,22 @@ GroupedPlan tg_tune_grouped(
                 a_ptrs, b_ptrs, d_ptrs, d_ptrs,
                 ws_ptr, max_ws, stream, ev0, ev1, rough_ms, cand_ms
             );
-            if (ok && cand_ms < base_ms * 1.02f) {
+            const float ab_gate = fast_cold ? kMinGainRatio : 1.02f;
+            if (ok && cand_ms < base_ms * ab_gate) {
                 float t_runs[3], l_runs[3];
                 bool ab_ok = true;
                 for (int r = 0; r < 3; ++r) {
+                    const int round_w = (fast_cold && r > 0) ? 0 : 1;
                     if ((r & 1) == 0) {
-                        t_runs[r] = time_torch_grp(1, ab_it);
+                        t_runs[r] = time_torch_grp(round_w, ab_it);
                         l_runs[r] = tg_time_lt_ms(handle, &desc_buf, a_ptrs, &la_buf, b_ptrs, &lb_buf,
                                                   d_ptrs, &ld_buf, d_ptrs, &ld_buf, 0.0f,
-                                                  best_cand.algo, ws_ptr, best_cand.ws, stream, ev0, ev1, 1, ab_it);
+                                                  best_cand.algo, ws_ptr, best_cand.ws, stream, ev0, ev1, round_w, ab_it);
                     } else {
                         l_runs[r] = tg_time_lt_ms(handle, &desc_buf, a_ptrs, &la_buf, b_ptrs, &lb_buf,
                                                   d_ptrs, &ld_buf, d_ptrs, &ld_buf, 0.0f,
-                                                  best_cand.algo, ws_ptr, best_cand.ws, stream, ev0, ev1, 1, ab_it);
-                        t_runs[r] = time_torch_grp(1, ab_it);
+                                                  best_cand.algo, ws_ptr, best_cand.ws, stream, ev0, ev1, round_w, ab_it);
+                        t_runs[r] = time_torch_grp(round_w, ab_it);
                     }
                     if (l_runs[r] <= 0.0f) { ab_ok = false; break; }
                 }
@@ -1731,6 +1773,7 @@ GroupedPlan tg_tune_grouped(
                         if (st == CUBLAS_STATUS_SUCCESS) {
                             double cs = 0.0, cn = 0.0;
                             tg_compute_stats(out, cs, cn);
+                            ensure_ref();
                             if (tg_parity_ok(cs, cn, ref_sum, ref_norm, ref_numel)) {
                                 plan.mode = kGrpModeCublasLtGrouped;
                                 plan.algo = best_cand.algo;
@@ -1748,6 +1791,7 @@ GroupedPlan tg_tune_grouped(
 
     // Candidate 2: Zero-sync per-expert 2D cuBLASLt loop when host_offs is already available (EP8 DeepEP counts, E <= 32).
     if (host_offs_opt.has_value() && host_offs_opt->defined() && host_offs_opt->device().is_cpu() && E <= kMaxLoop2DExperts) {
+        ensure_ref();
         at::Tensor l2_out = tg_run_loop2d_grouped(op_kind, a_base, b_base, *host_offs_opt, E, T, K, N);
         double cs = 0.0, cn = 0.0;
         tg_compute_stats(l2_out, cs, cn);
@@ -1765,12 +1809,13 @@ GroupedPlan tg_tune_grouped(
             };
             float t_runs[3], l_runs[3];
             for (int r = 0; r < 3; ++r) {
+                const int round_w = (fast_cold && r > 0) ? 0 : 1;
                 if ((r & 1) == 0) {
-                    t_runs[r] = time_torch_grp(1, ab_it);
-                    l_runs[r] = time_loop2d(1, ab_it);
+                    t_runs[r] = time_torch_grp(round_w, ab_it);
+                    l_runs[r] = time_loop2d(round_w, ab_it);
                 } else {
-                    l_runs[r] = time_loop2d(1, ab_it);
-                    t_runs[r] = time_torch_grp(1, ab_it);
+                    l_runs[r] = time_loop2d(round_w, ab_it);
+                    t_runs[r] = time_torch_grp(round_w, ab_it);
                 }
             }
             float t_med = tg_median3(t_runs[0], t_runs[1], t_runs[2]);

@@ -136,12 +136,19 @@ def ep_step_fast_enabled() -> bool:
 
 
 NEMOTRON_ASYNC_PRECOMPILE_ENV = "HALO_NEMOTRON_ASYNC_PRECOMPILE"
+NEMOTRON_COLD_STEP1_OPT_ENV = "HALO_NEMOTRON_COLD_STEP1_OPT"
 
 
 def nemotron_async_precompile_enabled() -> bool:
     """Whether Nemotron-H runs opt-in async multi-TU CUDA compilation, parallel CPU-only Triton precompilation
     with dead-variant pruning, and Step-1 expert-warmup deduplication beside model load (default off)."""
     return env_flag(NEMOTRON_ASYNC_PRECOMPILE_ENV)
+
+
+def nemotron_cold_step1_opt_enabled() -> bool:
+    """Whether Nemotron-H runs opt-in cold Step-1 specialization dedup, async Triton spec packing,
+    minimal-header CPython-API multi-TU CUDA builds, and fast cold Step-1 autotuning (default off)."""
+    return env_flag(NEMOTRON_COLD_STEP1_OPT_ENV)
 
 
 def watchdog_bounded_seconds() -> float:

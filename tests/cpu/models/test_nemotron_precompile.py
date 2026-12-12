@@ -23,7 +23,12 @@ from halo.entrypoints.nemotron_precompile import (
     start_nemotron_async_precompile_from_config,
     wait_nemotron_async_precompile,
 )
-from halo.env import NEMOTRON_ASYNC_PRECOMPILE_ENV, nemotron_async_precompile_enabled
+from halo.env import (
+    NEMOTRON_ASYNC_PRECOMPILE_ENV,
+    NEMOTRON_COLD_STEP1_OPT_ENV,
+    nemotron_async_precompile_enabled,
+    nemotron_cold_step1_opt_enabled,
+)
 from halo.kernels.blockwise_fp8_sm90 import get_blockwise_fp8_cuda_sources
 from halo.kernels.nemotron_cuda_build import (
     generate_blockwise_fp8_multi_tu_sources,
@@ -496,18 +501,19 @@ def test_spilled_attention_recompute_scope_and_inplace_microbatch_loss(monkeypat
 
 
 @pytest.mark.parametrize(
-    ("async_flag", "smpo_fast", "padding_free", "expected_seq_idx"),
+    ("async_flag", "cold_opt_flag", "smpo_fast", "padding_free", "expected_seq_idx"),
     [
-        ("0", "0", False, "not_called"),
-        ("1", "0", False, False),
-        ("1", "1", False, None),
-        ("1", "0", True, True),
+        ("0", "0", "0", False, "not_called"),
+        ("1", "0", "0", False, False),
+        ("1", "1", "1", False, None),
+        ("1", "1", "0", True, True),
     ],
 )
 def test_smpo_script_nemotron_async_precompile_contract(
-    monkeypatch, async_flag: str, smpo_fast: str, padding_free: bool, expected_seq_idx
+    monkeypatch, async_flag: str, cold_opt_flag: str, smpo_fast: str, padding_free: bool, expected_seq_idx
 ) -> None:
     monkeypatch.setenv(NEMOTRON_ASYNC_PRECOMPILE_ENV, async_flag)
+    monkeypatch.setenv(NEMOTRON_COLD_STEP1_OPT_ENV, cold_opt_flag)
     monkeypatch.setenv("HALO_SMPO_FAST_PATH", smpo_fast)
 
     smpo_path = Path(__file__).resolve().parents[3] / "scripts/training/preference/smpo.py"
@@ -602,6 +608,134 @@ def test_smpo_script_nemotron_async_precompile_contract(
         assert captured["local_rank"] == 2
         assert captured["local_world_size"] == 8
         assert captured["has_seq_idx"] is expected_seq_idx
+        if cold_opt_flag == "1":
+            assert captured["max_grad_norm"] == 1.0
+        else:
+            assert "max_grad_norm" not in captured
+
+
+def test_cold_step1_opt_default_off_and_pruned_specs(monkeypatch, tmp_path):
+    monkeypatch.delenv(NEMOTRON_COLD_STEP1_OPT_ENV, raising=False)
+    assert not nemotron_cold_step1_opt_enabled()
+
+    # Minimal-header + CPython C-API generators keep pure-CUDA isolation and drop pybind11/ATen monolith.
+    tg_fast = generate_nemotron_tg_multi_tu_sources(get_nemotron_tg_cuda_source(), minimal_headers=True)
+    assert "<ATen/ATen.h>" not in tg_fast["nemotron_tg_api.h"]
+    assert "<ATen/ATen.h>" not in tg_fast["host_tg_cublaslt.cpp"]
+    assert "<ATen/ATen.h>" not in tg_fast["host_tg_launchers.cpp"]
+    assert "pybind11" not in tg_fast["bindings.cpp"]
+    assert "PyInit_" in tg_fast["bindings.cpp"]
+
+    fp8_src, fp8_bind = get_blockwise_fp8_cuda_sources()
+    fp8_fast = generate_blockwise_fp8_multi_tu_sources(fp8_src, fp8_bind, minimal_headers=True)
+    assert "<ATen/ATen.h>" not in fp8_fast["fp8_api.h"]
+    assert "<ATen/ATen.h>" not in fp8_fast["host_fp8.cpp"]
+    assert "pybind11" not in fp8_fast["bindings.cpp"]
+    assert "PyInit_" in fp8_fast["bindings.cpp"]
+
+    # Pruned SM90 EP8 spec set removes fp32 norms/mamba, unused epilogues, dead AdamW/Liger combos,
+    # and moves moe_route_sort into the parallel Triton pool.
+    monkeypatch.setenv(NEMOTRON_COLD_STEP1_OPT_ENV, "1")
+    cfg_base = NemotronTritonConfig(
+        sm=90,
+        dtype=torch.bfloat16,
+        hidden_size=2688,
+        vocab_size=131072,
+        num_experts=128,
+        top_k=6,
+        ep_size=8,
+        gpu_key="H200",
+        max_length=8192,
+        has_seq_idx=False,
+        fp8_gemm_mode="native",
+    )
+    cfg_opt = NemotronTritonConfig(
+        sm=90,
+        dtype=torch.bfloat16,
+        hidden_size=2688,
+        vocab_size=131072,
+        num_experts=128,
+        top_k=6,
+        ep_size=8,
+        gpu_key="H200",
+        max_length=8192,
+        has_seq_idx=False,
+        fp8_gemm_mode="native",
+        param_dtypes=(torch.bfloat16,),
+        has_shared_expert=True,
+        cold_step1_opt=True,
+    )
+    specs_base = build_nemotron_triton_compile_specs(cfg_base)
+    specs_opt = build_nemotron_triton_compile_specs(cfg_opt)
+    labels_opt = {s.label for s in specs_opt}
+    assert len(specs_opt) < len(specs_base)
+    assert all("_fp32" not in lbl for lbl in labels_opt)
+    assert "mamba_pipe_scan_fwd_bf16_hpc8_seq0" in labels_opt
+    assert "mamba_pipe_scan_fwd_bf16_hpc4_seq0" not in labels_opt
+    assert "ep_wire_epilogue_b0_s1_r0" in labels_opt
+    assert "ep_wire_epilogue_b1_s1_r0" in labels_opt
+    assert "ep_wire_epilogue_b0_s0_r1" not in labels_opt
+    assert "moe_route_sort_hist_e16_k6" in labels_opt
+    assert "moe_route_sort_scan_e16" in labels_opt
+    assert "moe_route_sort_place_e16_k6" in labels_opt
+
+    adam_base = build_adamw_bf16_compile_specs(90, use_multi_tensor=True, ep_size=8)
+    adam_opt = build_adamw_bf16_compile_specs(
+        90, use_multi_tensor=True, ep_size=8, max_grad_norm=1.0, cold_step1_opt=True
+    )
+    assert len(adam_base) == 28
+    assert len(adam_opt) == 8
+    assert all("_sk0_" in s.label for s in adam_opt if "norm_sq" not in s.label)
+
+    liger_base = build_liger_ce_compile_specs(
+        90, dtype=torch.bfloat16, hidden_size=2688, vocab_size=131072, include_fp8_predicted_variant=True
+    )
+    liger_opt = build_liger_ce_compile_specs(
+        90,
+        dtype=torch.bfloat16,
+        hidden_size=2688,
+        vocab_size=131072,
+        include_fp8_predicted_variant=True,
+        average_tokens_across_devices=True,
+        cold_step1_opt=True,
+    )
+    assert len(liger_base) == 4
+    assert len(liger_opt) == 2
+    assert all("_sum_" in s.label for s in liger_opt)
+
+    # Async spec-packing coordinator compiles all pruned SM90 specs with 0 failures and leaves 0 lingering threads.
+    cache_dir = tmp_path / "triton_sm90_cold_opt"
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(cache_dir))
+    monkeypatch.setenv(NEMOTRON_ASYNC_PRECOMPILE_ENV, "1")
+    monkeypatch.setenv("HALO_NEMOTRON_FAST_PATH", "1")
+    monkeypatch.setenv("HALO_MAMBA2_SCAN_PIPELINED", "1")
+    monkeypatch.setenv("HALO_NEMOTRON_EP_OVERLAP", "1")
+    monkeypatch.setenv("HALO_NEMOTRON_FP8_GEMM", "native")
+    monkeypatch.setenv("HALO_NEMOTRON_TUNABLE_GEMM", "0")
+    monkeypatch.setenv("HALO_ADAMW_BF16_MULTI_TENSOR", "1")
+    reset_nemotron_async_precompile_state()
+    try:
+        fake_cfg = _fake_nemotron_config()
+        fake_cfg.n_shared_experts = 1
+        # Avoid CUDA build in CPU test by targeting sm=89 with fp8 native (skips fp8 build) + tg=0.
+        tg_s, fp8_s, queued = start_nemotron_async_precompile_from_config(
+            fake_cfg,
+            sm=89,
+            gpu_key="default",
+            ep_size=1,
+            max_length=1024,
+            has_seq_idx=False,
+            max_grad_norm=1.0,
+            average_tokens_across_devices=True,
+        )
+        assert not tg_s and not fp8_s and queued == 1
+        stats = wait_nemotron_async_precompile(arch_tag="sm89")
+        assert stats.triton_failed == 0
+        assert stats.triton_submitted > 0
+        assert stats.triton_completed == stats.triton_submitted
+        assert not [t for t in threading.enumerate() if t.is_alive() and t.name.startswith("halo-")]
+    finally:
+        reset_nemotron_async_precompile_state()
 
 
 if __name__ == "__main__":

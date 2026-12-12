@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from halo.env import env_flag, nemotron_async_precompile_enabled
+from halo.env import env_flag, nemotron_async_precompile_enabled, nemotron_cold_step1_opt_enabled
 from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.kernels.nemotron_ep_wire import (
     chunk_epilogue_add,
@@ -27,7 +27,10 @@ from halo.kernels.nemotron_h_moe import (
     warm_nemotron_moe_kernels,
     warm_nemotron_moe_readonly_kernels,
 )
-from halo.kernels.nemotron_precompile import warm_nemotron_expert_kernels_once
+from halo.kernels.nemotron_precompile import (
+    warm_nemotron_ep_overlap_grouped_mm_only,
+    warm_nemotron_expert_kernels_once,
+)
 from halo.models.gradient_checkpointing import active_recompute_scope
 
 _AB_MIN_TOKENS = 2048
@@ -1208,7 +1211,10 @@ def run_overlapped_ep_moe(
 
     # Warm every Triton kernel ahead of the first collective so no rank stalls inside DeepEP's barrier.
     if nemotron_async_precompile_enabled():
-        warm_nemotron_expert_kernels_once(mixer, flat.device, dtype, hidden, topk_idx.shape[1])
+        if nemotron_cold_step1_opt_enabled():
+            warm_nemotron_ep_overlap_grouped_mm_only(mixer, flat.device, dtype, hidden, topk_idx.shape[1])
+        else:
+            warm_nemotron_expert_kernels_once(mixer, flat.device, dtype, hidden, topk_idx.shape[1])
     else:
         mixer._warm_expert_kernels(flat.device, dtype, hidden, topk_idx.shape[1])
     warm_nemotron_moe_kernels(flat.device, int(mixer.top_k))

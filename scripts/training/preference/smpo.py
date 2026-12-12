@@ -38,7 +38,7 @@ from halo.entrypoints.script import (
     with_distributed_teardown,
 )
 from halo.entrypoints.smpo_fast_path import install_smpo_fast_path, resolve_smpo_attn_default, smpo_fast_path_enabled
-from halo.env import nemotron_async_precompile_enabled
+from halo.env import nemotron_async_precompile_enabled, nemotron_cold_step1_opt_enabled
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
@@ -71,6 +71,7 @@ def main():
             has_seq_idx_hint: bool | None = (
                 True if smpo_config.padding_free else (None if smpo_fast_path_enabled() else False)
             )
+            precompile_extra = {"max_grad_norm": smpo_config.max_grad_norm} if nemotron_cold_step1_opt_enabled() else {}
             start_nemotron_async_precompile_from_config(
                 checkpoint_config,
                 dtype=resolve_training_dtype(smpo_config),
@@ -86,6 +87,7 @@ def main():
                 local_world_size=get_local_world_size(),
                 max_length=None,
                 has_seq_idx=has_seq_idx_hint,
+                **precompile_extra,
             )
             async_precompile_started = True
 

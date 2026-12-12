@@ -18,7 +18,7 @@ import torch.nn.functional as F
 import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 from transformers.modeling_outputs import MoeModelOutputWithPast
 
-from halo.env import env_flag, env_float, env_str, nemotron_async_precompile_enabled
+from halo.env import env_flag, env_float, env_str, nemotron_async_precompile_enabled, nemotron_cold_step1_opt_enabled
 from halo.kernels.blockwise_fp8_sm90 import (
     BlockwiseFP8Mode,
     fp8_linear,
@@ -68,6 +68,7 @@ from halo.kernels.nemotron_precompile import (
     register_post_wait_hook,
     start_nemotron_triton_precompile,
     wait_nemotron_triton_precompile,
+    warm_nemotron_ep_overlap_grouped_mm_only,
     warm_nemotron_expert_kernels_once,
 )
 from halo.kernels.nemotron_tunable_gemm import (
@@ -2174,8 +2175,13 @@ def _warm_nemotron_model_kernels_async(model: nn.Module, tcfg, first_param: torc
         if nemotron_tunable_gemm_enabled():
             warm_nemotron_tunable_gemm()
         # Warm expert route-sort/permute/grouped-GEMM kernels once before Step 1 so Steps 1..25 see zero live builds.
+        ep_overlap_fast = nemotron_cold_step1_opt_enabled() and nemotron_ep_overlap_enabled()
         for m in moe_mixers:
-            if hasattr(m, "_warm_expert_kernels") and not hasattr(m.up_proj, "to_local"):
+            if ep_overlap_fast and hasattr(m, "up_proj"):
+                m_up = m.up_proj.to_local() if hasattr(m.up_proj, "to_local") else m.up_proj
+                if m_up.device.type == "cuda":
+                    warm_nemotron_ep_overlap_grouped_mm_only(m, m_up.device, dtype, int(m_up.shape[1]), int(m.top_k))
+            elif hasattr(m, "_warm_expert_kernels") and not hasattr(m.up_proj, "to_local"):
                 m_dev = m.up_proj.device
                 if m_dev.type == "cuda":
                     warm_nemotron_expert_kernels_once(m, m_dev, dtype, int(m.up_proj.shape[1]), int(m.top_k))

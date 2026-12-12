@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,7 +17,12 @@ import triton
 from liger_kernel.ops.cross_entropy import element_mul_kernel, liger_cross_entropy_kernel
 from liger_kernel.ops.fused_linear_cross_entropy import MAX_FUSED_SIZE
 
-from halo.env import adamw_bf16_multi_tensor_enabled, data_path, nemotron_async_precompile_enabled
+from halo.env import (
+    adamw_bf16_multi_tensor_enabled,
+    data_path,
+    nemotron_async_precompile_enabled,
+    nemotron_cold_step1_opt_enabled,
+)
 from halo.kernels.blockwise_fp8_sm90 import get_blockwise_fp8_cuda_sources
 from halo.kernels.mamba2_scan.forward import resolve_kernel_config_gpu
 from halo.kernels.mamba2_scan.pipelined import mamba2_scan_pipelined_enabled
@@ -55,6 +62,25 @@ from halo.runtime.consensus import barrier_on_exit
 from halo.runtime.ranks import is_global_main_process, is_local_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
+
+# Lock-protected background spec-packing coordinator thread (active only under HALO_NEMOTRON_COLD_STEP1_OPT=1).
+_spec_coord_lock = threading.Lock()
+_spec_coord_thread: threading.Thread | None = None
+_spec_coord_error: BaseException | None = None
+
+
+def _join_spec_coordinator() -> None:
+    global _spec_coord_thread, _spec_coord_error
+    with _spec_coord_lock:
+        thread = _spec_coord_thread
+    if thread is not None:
+        thread.join()
+    with _spec_coord_lock:
+        err = _spec_coord_error
+        _spec_coord_thread = None
+        _spec_coord_error = None
+    if err is not None:
+        logger.warning("Nemotron async Triton spec coordinator failed: %s", err)
 
 
 @dataclass(frozen=True)
@@ -117,6 +143,8 @@ def build_adamw_bf16_compile_specs(
     *,
     use_multi_tensor: bool = True,
     ep_size: int = 1,
+    max_grad_norm: float | None = None,
+    cold_step1_opt: bool = False,
 ) -> list[TritonCompileSpec]:
     """Build exact ``AdamWBF16`` Triton ``ASTSource`` specs (multi-tensor + EP prescaled or stock) for ``sm``."""
     emit, specs = build_spec_emitter(sm)
@@ -131,12 +159,30 @@ def build_adamw_bf16_compile_specs(
     block_size = int(base["block_size"])
     adam_warps = int(base["num_warps"])
 
+    if cold_step1_opt:
+        # BF16 training uses no GradScaler, so skip_ptr is always None (HAS_SKIP=False).
+        skip_modes: tuple[bool, ...] = (False,)
+        if max_grad_norm is not None and 0.0 < float(max_grad_norm) < math.inf:
+            # Deferred clipping always produces a non-None clip_coef (fp32 on EP>1 and on mixed fp32/bf16 Nemotron-H).
+            gs_modes: tuple[tuple[AlignedPointerStub | None, str], ...] = (
+                ((fp32, "fp32"),) if ep_size > 1 else ((fp32, "fp32"), (bf16, "bf16"))
+            )
+        elif max_grad_norm is not None and float(max_grad_norm) <= 0.0:
+            gs_modes = ((None, "none"),)
+        else:
+            gs_modes = ((fp32, "fp32"), (bf16, "bf16"), (None, "none"))
+        numel_div_modes: tuple[bool, ...] = (True, False) if ep_size > 1 else (True,)
+    else:
+        skip_modes = (True, False)
+        gs_modes = ((fp32, "fp32"), (bf16, "bf16"), (None, "none"))
+        numel_div_modes = (True, False)
+
     if use_multi_tensor:
         table_size = int(mt["table_size"])
         maxnreg = int(mt["maxnreg"])
         pre_modes: tuple[bool, ...] = (False, True) if ep_size > 1 else (False,)
         for has_pre in pre_modes:
-            for numel_div in (True, False):
+            for numel_div in numel_div_modes:
                 emit(
                     f"adamw_norm_sq_t{table_size}_pre{int(has_pre)}_d{int(numel_div)}",
                     mt["norm_sq"],
@@ -155,10 +201,10 @@ def build_adamw_bf16_compile_specs(
                     num_warps=int(mt["norm_num_warps"]),
                 )
         if ep_size > 1:
-            for gs_stub, gs_tag in ((fp32, "fp32"), (bf16, "bf16"), (None, "none")):
+            for gs_stub, gs_tag in gs_modes:
                 has_gs = gs_stub is not None
-                for has_skip in (True, False):
-                    for numel_div in (True, False):
+                for has_skip in skip_modes:
+                    for numel_div in numel_div_modes:
                         emit(
                             f"adamw_prescaled_t{table_size}_gs{gs_tag}_sk{int(has_skip)}_d{int(numel_div)}",
                             mt["adam_bf16_sr_prescaled"],
@@ -190,10 +236,10 @@ def build_adamw_bf16_compile_specs(
         table_size = int(base["max_tensors_per_launch"]) if cap in base["multi_tensor_caps"] else 1
         maxnreg = int(base["max_registers"])
 
-    for gs_stub, gs_tag in ((fp32, "fp32"), (bf16, "bf16"), (None, "none")):
+    for gs_stub, gs_tag in gs_modes:
         has_gs = gs_stub is not None
-        for has_skip in (True, False):
-            for numel_div in (True, False):
+        for has_skip in skip_modes:
+            for numel_div in numel_div_modes:
                 emit(
                     f"adamw_sr_t{table_size}_gs{gs_tag}_sk{int(has_skip)}_d{int(numel_div)}",
                     base["adam_bf16_sr"],
@@ -229,6 +275,8 @@ def build_liger_ce_compile_specs(
     hidden_size: int,
     vocab_size: int,
     include_fp8_predicted_variant: bool = False,
+    average_tokens_across_devices: bool | None = None,
+    cold_step1_opt: bool = False,
 ) -> list[TritonCompileSpec]:
     """Build live Liger FLCE (and optional SM90 FP8 CE predicted-tokens) Triton specs for ``sm``."""
     emit, specs = build_spec_emitter(sm)
@@ -240,8 +288,15 @@ def build_liger_ce_compile_specs(
     hidden = int(hidden_size)
     block_v = min(MAX_FUSED_SIZE, triton.next_power_of_2(max(1, vocab)))
 
+    if cold_step1_opt and average_tokens_across_devices is True:
+        reductions: tuple[str, ...] = ("sum",)
+    elif cold_step1_opt and average_tokens_across_devices is False:
+        reductions = ("mean",)
+    else:
+        reductions = ("sum", "mean")
+
     if include_fp8_predicted_variant:
-        for reduction in ("sum", "mean"):
+        for reduction in reductions:
             for n_non_ignore in (613, 608):
                 emit(
                     f"liger_fp8_ce_{reduction}_n{n_non_ignore % 16}",
@@ -277,8 +332,9 @@ def build_liger_ce_compile_specs(
                     num_warps=32,
                 )
     else:
-        for reduction in ("sum", "mean"):
-            for ret_acc in (True, False):
+        ret_acc_modes: tuple[bool, ...] = (True,) if cold_step1_opt else (True, False)
+        for reduction in reductions:
+            for ret_acc in ret_acc_modes:
                 for n_non_ignore in (613, 608):
                     emit(
                         f"liger_ce_{reduction}_acc{int(ret_acc)}_n{n_non_ignore % 16}",
@@ -337,10 +393,18 @@ def _nemotron_triton_config_from_checkpoint(
     ep_size: int,
     max_length: int | None,
     has_seq_idx: bool | None,
+    cold_step1_opt: bool = False,
 ) -> NemotronTritonConfig:
     tcfg = text_config(checkpoint_config)
     pattern = str(get_config_field(tcfg, "hybrid_override_pattern", "M") or "")
     has_mamba = "M" in pattern if pattern else True
+    n_shared = get_config_field(tcfg, "n_shared_experts", None)
+    has_shared_expert = (int(n_shared) > 0) if (cold_step1_opt and n_shared is not None) else None
+    # NemotronHForCausalLM keeps only e_score_correction_bias and gate.weight in fp32; Mamba D/dt_bias and RMSNorm
+    # weights load in bf16 when dtype=bfloat16.
+    param_dtypes: tuple[torch.dtype, ...] = (
+        (torch.bfloat16,) if (cold_step1_opt and dtype == torch.bfloat16) else (torch.bfloat16, torch.float32)
+    )
     return NemotronTritonConfig(
         sm=sm,
         dtype=dtype,
@@ -369,8 +433,11 @@ def _nemotron_triton_config_from_checkpoint(
         use_liger_kernel=use_liger_kernel,
         ep_size=ep_size,
         gpu_key=gpu_key,
+        param_dtypes=param_dtypes,
         max_length=max_length,
         has_seq_idx=has_seq_idx,
+        has_shared_expert=has_shared_expert,
+        cold_step1_opt=cold_step1_opt,
     )
 
 
@@ -387,14 +454,18 @@ def start_nemotron_async_precompile_from_config(
     has_seq_idx: bool | None = None,
     sm: int | None = None,
     gpu_key: str | None = None,
+    max_grad_norm: float | None = None,
+    average_tokens_across_devices: bool | None = None,
 ) -> tuple[bool, bool, int]:
     """Launch Nemotron-H multi-TU CUDA builds (on ``local_rank == 0``) and parallel Triton precompilation beside
     dataset and model loading. Returns ``(tg_cuda_started, fp8_cuda_started, triton_specs_queued)``."""
+    global _spec_coord_thread, _spec_coord_error
     if not nemotron_async_precompile_enabled():
         return False, False, 0
     if checkpoint_config is None or not model_type_matches(checkpoint_config, "nemotron_h"):
         return False, False, 0
 
+    cold_opt = nemotron_cold_step1_opt_enabled()
     if sm is None:
         if not torch.cuda.is_available():
             return False, False, 0
@@ -404,8 +475,8 @@ def start_nemotron_async_precompile_from_config(
     if gpu_key is None:
         gpu_key = resolve_kernel_config_gpu(torch.cuda.current_device()) if torch.cuda.is_available() else "default"
 
-    # Launch multi-TU CUDA builds only on local_rank == 0 when peers share cuda_ops; if each rank has its own dir,
-    # build locally so every rank overlaps its compile with model load.
+    # Launch multi-TU CUDA builds only on local_rank == 0 (or split rank 0 / rank 1 under cold_opt when both
+    # extensions build on a shared dir); if each rank has its own dir, build locally.
     tg_started = False
     fp8_started = False
     fp8_req = nemotron_fp8_gemm_mode()
@@ -413,33 +484,38 @@ def start_nemotron_async_precompile_from_config(
     # Skip building blockwise_fp8_sm90 on non-SM90 when native mode falls back to exact BF16.
     need_fp8_ext = fp8_req == "emulate" or (fp8_req == "native" and sm == 90)
     cuda_shared = _is_shared_dir_across_ranks(data_path("cuda_ops"), local_world_size)
-    should_build_cuda = (
-        local_rank == 0
-        if (
-            local_world_size <= 1
-            or cuda_shared
-            or not is_multi_rank_run()
-            or dist.get_world_size() != local_world_size
-        )
-        else True
+    single_rank_cuda = (
+        local_world_size <= 1 or cuda_shared or not is_multi_rank_run() or dist.get_world_size() != local_world_size
     )
-    if should_build_cuda:
-        if need_tg_ext:
+    split_dual_cuda = cold_opt and cuda_shared and local_world_size >= 2 and need_tg_ext and need_fp8_ext
+    if split_dual_cuda:
+        if local_rank == 0:
             tg_started = start_nemotron_tg_cuda_build_async(get_nemotron_tg_cuda_source(), arch_tag=arch_tag)
-        if need_fp8_ext:
+        elif local_rank == 1:
             fp8_src, fp8_bind = get_blockwise_fp8_cuda_sources()
             fp8_started = start_blockwise_fp8_cuda_build_async(fp8_src, fp8_bind, arch_tag=arch_tag)
+    else:
+        should_build_cuda = local_rank == 0 if single_rank_cuda else True
+        if should_build_cuda:
+            if need_tg_ext:
+                tg_started = start_nemotron_tg_cuda_build_async(get_nemotron_tg_cuda_source(), arch_tag=arch_tag)
+            if need_fp8_ext:
+                fp8_src, fp8_bind = get_blockwise_fp8_cuda_sources()
+                fp8_started = start_blockwise_fp8_cuda_build_async(fp8_src, fp8_bind, arch_tag=arch_tag)
 
     triton_shared = _is_shared_dir_across_ranks(_current_triton_cache_dir(), local_world_size)
     if triton_shared:
         shard_world = int(local_world_size)
-        # Rotate local_rank 0 to the tail shard so the rank building CUDA extensions takes the lightest Triton slice.
-        if cuda_shared and (need_tg_ext or need_fp8_ext):
+        # Rotate CUDA-building rank(s) to the tail shard(s) so they take the lightest Triton slice.
+        if split_dual_cuda:
+            shard_rank = (int(local_rank) - 2) % shard_world
+        elif cuda_shared and (need_tg_ext or need_fp8_ext):
             shard_rank = (int(local_rank) - 1) % shard_world
         else:
             shard_rank = int(local_rank)
     else:
         shard_rank, shard_world = 0, 1
+
     cfg = _nemotron_triton_config_from_checkpoint(
         checkpoint_config,
         sm=sm,
@@ -449,30 +525,60 @@ def start_nemotron_async_precompile_from_config(
         ep_size=ep_size,
         max_length=max_length,
         has_seq_idx=has_seq_idx,
+        cold_step1_opt=cold_opt,
     )
-    all_specs = list(build_nemotron_triton_compile_specs(cfg))
-    if use_adamw_bf16:
-        all_specs.extend(
-            build_adamw_bf16_compile_specs(
-                sm,
-                use_multi_tensor=adamw_bf16_multi_tensor_enabled(),
-                ep_size=ep_size,
+    use_multi_tensor = adamw_bf16_multi_tensor_enabled()
+
+    def _build_and_submit_triton() -> int:
+        all_specs = list(build_nemotron_triton_compile_specs(cfg))
+        if use_adamw_bf16:
+            all_specs.extend(
+                build_adamw_bf16_compile_specs(
+                    sm,
+                    use_multi_tensor=use_multi_tensor,
+                    ep_size=ep_size,
+                    max_grad_norm=max_grad_norm,
+                    cold_step1_opt=cold_opt,
+                )
             )
-        )
-    uses_exact_ce = cfg.fast_path and cfg.sync_graph_opt and cfg.fp8_gemm_mode == "off"
-    if use_liger_kernel and not uses_exact_ce:
-        fp8_active_on_sm = cfg.fp8_gemm_mode == "emulate" or (cfg.fp8_gemm_mode == "native" and sm == 90)
-        all_specs.extend(
-            build_liger_ce_compile_specs(
-                sm,
-                dtype=dtype,
-                hidden_size=cfg.hidden_size,
-                vocab_size=cfg.vocab_size,
-                include_fp8_predicted_variant=fp8_active_on_sm,
+        uses_exact_ce = cfg.fast_path and cfg.sync_graph_opt and cfg.fp8_gemm_mode == "off"
+        if use_liger_kernel and not uses_exact_ce:
+            fp8_active_on_sm = cfg.fp8_gemm_mode == "emulate" or (cfg.fp8_gemm_mode == "native" and sm == 90)
+            all_specs.extend(
+                build_liger_ce_compile_specs(
+                    sm,
+                    dtype=dtype,
+                    hidden_size=cfg.hidden_size,
+                    vocab_size=cfg.vocab_size,
+                    include_fp8_predicted_variant=fp8_active_on_sm,
+                    average_tokens_across_devices=average_tokens_across_devices,
+                    cold_step1_opt=cold_opt,
+                )
             )
-        )
-    all_specs = _deduplicate_triton_specs(all_specs)
-    triton_queued = submit_nemotron_triton_specs(all_specs, shard_rank=shard_rank, shard_world=shard_world)
+        all_specs = _deduplicate_triton_specs(all_specs)
+        return submit_nemotron_triton_specs(all_specs, shard_rank=shard_rank, shard_world=shard_world)
+
+    if cold_opt:
+        # Overlap Triton ASTSource binder/cache-key construction (~2s first-run main-thread cost on both cold and
+        # warm launches) with dataset and model load on one daemon coordinator thread joined in wait().
+        _join_spec_coordinator()
+
+        def _coord_run() -> None:
+            global _spec_coord_error
+            try:
+                _build_and_submit_triton()
+            except BaseException as exc:  # noqa: BLE001
+                with _spec_coord_lock:
+                    _spec_coord_error = exc
+
+        coord = threading.Thread(target=_coord_run, name="halo-nemotron-spec-coord", daemon=True)
+        with _spec_coord_lock:
+            _spec_coord_thread = coord
+            _spec_coord_error = None
+        coord.start()
+        triton_queued = 1
+    else:
+        triton_queued = _build_and_submit_triton()
 
     set_early_precompile_active(True)
     if is_global_main_process() and (tg_started or fp8_started or triton_queued):
@@ -495,6 +601,7 @@ def wait_nemotron_async_precompile(arch_tag: str | None = None) -> NemotronPreco
     expert Triton warmups compile once per shared cache."""
     try:
         with barrier_on_exit("Nemotron async precompile"):
+            _join_spec_coordinator()
             _, tg_wait_s, tg_build_s, tg_warm = wait_nemotron_tg_cuda_build(arch_tag=arch_tag)
             _, fp8_wait_s, fp8_build_s, fp8_warm = wait_blockwise_fp8_cuda_build(arch_tag=arch_tag)
             t_stats = wait_nemotron_triton_precompile(run_hooks=False)
@@ -527,6 +634,7 @@ def wait_nemotron_async_precompile(arch_tag: str | None = None) -> NemotronPreco
 
 def reset_nemotron_async_precompile_state() -> None:
     """Join any active background builds and clear process-local CUDA and Triton precompile caches."""
+    _join_spec_coordinator()
     reset_nemotron_cuda_build_state()
     reset_nemotron_triton_precompile_state()
 

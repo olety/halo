@@ -24,6 +24,7 @@ from triton.runtime.cache import get_cache_manager
 from triton.runtime.jit import create_function_from_signature, get_cache_invalidating_env_vars
 
 from halo.hardware import available_cpu_count
+from halo.kernels import moe_route_sort as _moe_route_sort
 from halo.kernels.exact_chunked_ce import get_exact_chunked_ce_triton_kernels
 from halo.kernels.gated_rms_norm import get_gated_rms_norm_triton_kernels
 from halo.kernels.mamba2_scan.backward import BACKWARD_KERNEL_CONFIGS, get_mamba2_backward_triton_kernels
@@ -104,6 +105,8 @@ class NemotronTritonConfig:
     param_dtypes: tuple[torch.dtype, ...] = (torch.bfloat16, torch.float32)
     max_length: int | None = None
     has_seq_idx: bool | None = None
+    has_shared_expert: bool | None = None
+    cold_step1_opt: bool = False
 
 
 @dataclass(frozen=True)
@@ -240,6 +243,11 @@ def _emit_pipelined_mamba2_specs(emit, cfg: NemotronTritonConfig) -> None:
             if nchunks_max <= 8
             else (int(pk["sp_bwd_long_block_c"]), int(pk["sp_bwd_short_block_c"]))
         )
+    elif cfg.cold_step1_opt and cfg.max_length is not None and cfg.max_length > 2048:
+        nchunks_max = math.ceil(cfg.max_length / chunk_size)
+        conv_block_ls = (int(pk["conv_block_l"]), 64)
+        scan_hpcs = (int(pk["choose_scan_fwd_hpc"](hpg, nchunks_max)),)
+        sp_bwd_bcs = (int(pk["sp_bwd_long_block_c"]), int(pk["sp_bwd_short_block_c"]))
     else:
         # Longest-job-first: active long bucket first, plus short bucket for any shorter batch.
         conv_block_ls = (int(pk["conv_block_l"]), 64)
@@ -848,10 +856,11 @@ def _emit_gated_and_block_norm_specs(emit, cfg: NemotronTritonConfig) -> None:
     block_gs = cfg.hidden_size
     block_s = max(16, triton.next_power_of_2(block_gs))
     b_cfgs = resolve_cfgs(block_gs)
+    store_rstd_modes: tuple[bool, ...] = (True,) if cfg.cold_step1_opt else (True, False)
     for w_dt in p_dtypes:
         w_stub = AlignedPointerStub(w_dt)
         w_tag = "bf16" if w_dt == torch.bfloat16 else "fp32"
-        for store_rstd in (True, False):
+        for store_rstd in store_rstd_modes:
             emit(
                 f"block_rmsnorm_fwd_{w_tag}_r{int(store_rstd)}",
                 nk["fwd"],
@@ -947,7 +956,7 @@ def _emit_gated_and_block_norm_specs(emit, cfg: NemotronTritonConfig) -> None:
         cast_dw_prod = eff_mul != torch.float32
         cast_dy_to_mul = (eff_mul != torch.float32) and (cfg.dtype == torch.float32)
 
-        for store_rstd in (True, False):
+        for store_rstd in store_rstd_modes:
             emit(
                 f"gated_rmsnorm_fwd_{w_tag}_r{int(store_rstd)}",
                 nk["fwd"],
@@ -1101,9 +1110,13 @@ def _emit_moe_router_and_wire_specs(emit, cfg: NemotronTritonConfig) -> None:
         )
 
         # 2. Compact ReLU^2 kernels: readonly (WRITE_R=False / APPLY_RELU=True) is live on fast_path & ep_overlap;
-        # inplace (WRITE_R=True / APPLY_RELU=False) is only needed when fast_path is off.
-        write_r_modes: tuple[bool, ...] = (False,) if cfg.fast_path else (True, False)
-        apply_relu_modes: tuple[bool, ...] = (True,) if cfg.fast_path else (False, True)
+        # inplace (WRITE_R=True / APPLY_RELU=False) is only needed when fast_path is off. Under tunable_gemm on BF16
+        # EP1, nemotron_tg executes all three ReLU^2 kernels in pure CUDA, so the Triton fallbacks are dead.
+        skip_triton_relu2 = (
+            cfg.cold_step1_opt and cfg.tunable_gemm and cfg.ep_size <= 1 and cfg.dtype == torch.bfloat16
+        )
+        write_r_modes: tuple[bool, ...] = () if skip_triton_relu2 else ((False,) if cfg.fast_path else (True, False))
+        apply_relu_modes: tuple[bool, ...] = () if skip_triton_relu2 else ((True,) if cfg.fast_path else (False, True))
         for write_r in write_r_modes:
             emit(
                 f"relu2_fwd_wr{int(write_r)}",
@@ -1274,53 +1287,72 @@ def _emit_moe_router_and_wire_specs(emit, cfg: NemotronTritonConfig) -> None:
                 ROWS=int(wk["pad_rows"]),
                 num_warps=8,
             )
-            epilogue_combos = (
-                (False, True, False),
-                (False, False, True),
-                (False, False, False),
-                (False, True, True),
-                (True, True, False),
-                (True, False, True),
-                (True, False, False),
-                (True, True, True),
-            )
+            if cfg.cold_step1_opt and cfg.has_shared_expert is True:
+                epilogue_combos: tuple[tuple[bool, bool, bool], ...] = (
+                    (False, True, False),
+                    (True, True, False),
+                )
+            elif cfg.cold_step1_opt and cfg.has_shared_expert is False:
+                epilogue_combos = (
+                    (False, False, True),
+                    (False, False, False),
+                    (True, False, True),
+                    (True, False, False),
+                )
+            else:
+                epilogue_combos = (
+                    (False, True, False),
+                    (False, False, True),
+                    (False, False, False),
+                    (False, True, True),
+                    (True, True, False),
+                    (True, False, True),
+                    (True, False, False),
+                    (True, True, True),
+                )
         else:
             # EP1 overlapped path calls chunk_epilogue_add with part_b=None only.
-            epilogue_combos = (
-                (False, True, False),
-                (False, False, True),
-            )
-        padded_h_hint = hidden + 128 if cfg.ep_size > 1 else hidden
-        for has_w in (True, False):
+            if cfg.cold_step1_opt and cfg.has_shared_expert is True:
+                epilogue_combos = ((False, True, False),)
+            elif cfg.cold_step1_opt and cfg.has_shared_expert is False:
+                epilogue_combos = ((False, False, True),)
+            else:
+                epilogue_combos = (
+                    (False, True, False),
+                    (False, False, True),
+                )
+        if cfg.ep_size > 1 or not cfg.cold_step1_opt:
+            padded_h_hint = hidden + 128 if cfg.ep_size > 1 else hidden
+            for has_w in (True, False):
+                emit(
+                    f"ep_wire_gather_reduce_k{top_k}_w{int(has_w)}",
+                    wk["gather_reduce_padded"],
+                    bf16,
+                    bf16,
+                    i64,
+                    bf16,
+                    16 * top_k,
+                    hidden,
+                    padded_h_hint,
+                    TOP_K=top_k,
+                    HAS_WEIGHT=has_w,
+                    BLOCK_H=block_h,
+                )
             emit(
-                f"ep_wire_gather_reduce_k{top_k}_w{int(has_w)}",
-                wk["gather_reduce_padded"],
-                bf16,
-                bf16,
+                f"ep_wire_unsort_dw_k{top_k}",
+                wk["unsort_weight_grad"],
+                fp32,
                 i64,
-                bf16,
+                i64,
+                i64,
+                fp32,
+                16,
                 16 * top_k,
-                hidden,
-                padded_h_hint,
+                max(1, num_experts // max(1, cfg.ep_size)),
                 TOP_K=top_k,
-                HAS_WEIGHT=has_w,
-                BLOCK_H=block_h,
+                ROWS=int(wk["unsort_rows"]),
+                num_warps=4,
             )
-        emit(
-            f"ep_wire_unsort_dw_k{top_k}",
-            wk["unsort_weight_grad"],
-            fp32,
-            i64,
-            i64,
-            i64,
-            fp32,
-            16,
-            16 * top_k,
-            max(1, num_experts // max(1, cfg.ep_size)),
-            TOP_K=top_k,
-            ROWS=int(wk["unsort_rows"]),
-            num_warps=4,
-        )
         for has_b, has_sh, has_res in epilogue_combos:
             emit(
                 f"ep_wire_epilogue_b{int(has_b)}_s{int(has_sh)}_r{int(has_res)}",
@@ -1343,6 +1375,61 @@ def _emit_moe_router_and_wire_specs(emit, cfg: NemotronTritonConfig) -> None:
                 BLOCK_H=block_h,
                 ROWS=ep_rows,
                 num_warps=8,
+            )
+
+        if cfg.cold_step1_opt and (cfg.ep_size > 1 or not cfg.tunable_gemm):
+            # Precompile moe_route_sort in the parallel Triton pool when the Triton sorter is live (EP>1 overlapped
+            # path or TG=0); on EP1 with tunable_gemm=True, nemotron_tg runs route_hist_scan/route_place_i32 in CUDA.
+            i32 = AlignedPointerStub(torch.int32)
+            n_local = max(1, num_experts // max(1, cfg.ep_size))
+            k_pad = triton.next_power_of_2(top_k)
+            rows_rs = _moe_route_sort._BLOCK_SLOTS // k_pad
+            e_pad_rs = triton.next_power_of_2(n_local)
+            scan_chunk = max(1, _moe_route_sort._SCAN_TILE // e_pad_rs)
+            emit(
+                f"moe_route_sort_hist_e{n_local}_k{top_k}",
+                _moe_route_sort._histogram_kernel,
+                i64,
+                i32,
+                16,
+                n_local,
+                TOP_K=top_k,
+                K_PAD=k_pad,
+                ROWS=rows_rs,
+                E_PAD=e_pad_rs,
+            )
+            emit(
+                f"moe_route_sort_scan_e{n_local}",
+                _moe_route_sort._scan_kernel,
+                i32,
+                i32,
+                i32,
+                i32,
+                2,
+                n_local,
+                16 * top_k,
+                E_PAD=e_pad_rs,
+                CHUNK=scan_chunk,
+            )
+            emit(
+                f"moe_route_sort_place_e{n_local}_k{top_k}",
+                _moe_route_sort._place_kernel,
+                i64,
+                fp32,
+                i32,
+                i32,
+                i64,
+                fp32,
+                i64,
+                i64,
+                16,
+                n_local,
+                16 * top_k,
+                TOP_K=top_k,
+                K_PAD=k_pad,
+                ROWS=rows_rs,
+                E_PAD=e_pad_rs,
+                LANE_BITS=_moe_route_sort._LANE_BITS,
             )
 
 
@@ -1655,6 +1742,52 @@ def warm_nemotron_expert_kernels_once(
     return True
 
 
+def warm_nemotron_ep_overlap_grouped_mm_only(
+    mixer: Any,
+    device: torch.device,
+    dtype: torch.dtype,
+    hidden: int,
+    top_k: int,
+) -> bool:
+    """Warm only ``F.grouped_mm`` once per unique MoE geometry when ``HALO_NEMOTRON_EP_OVERLAP`` +
+    ``HALO_NEMOTRON_COLD_STEP1_OPT`` already precompiled ``moe_route_sort`` in the background pool and never call
+    ``moe_permute`` or ``_warm_expert_activation``. Returns ``True`` when this call ran the warmup."""
+    if getattr(mixer, "_expert_kernels_warmed", False):
+        return False
+    dev_idx = device.index if device.type == "cuda" and device.index is not None else -1
+    grouped = bool(getattr(mixer, "_use_grouped_mm", False))
+    dispatched = int(getattr(mixer, "ep_size", 1)) > 1
+    experts_per_rank = int(getattr(mixer, "experts_per_rank", 0))
+    geom_key = (dev_idx, dtype, int(hidden), int(top_k), experts_per_rank, grouped, dispatched)
+    if geom_key in _warmed_expert_geoms:
+        mixer._expert_kernels_warmed = True
+        return False
+    mixer._expert_kernels_warmed = True
+    if grouped and device.type == "cuda" and experts_per_rank > 0 and hasattr(mixer, "up_proj"):
+        up_w = mixer.up_proj
+        if hasattr(up_w, "to_local"):
+            up_w = up_w.to_local()
+        if up_w.device.type == "cuda" and up_w.ndim == 3:
+            w_tmp = (
+                (up_w.detach() if up_w.dtype == dtype else up_w.detach().to(dtype))
+                .new_zeros((experts_per_rank, hidden, 16))
+                .requires_grad_(True)
+            )
+            with (
+                torch.inference_mode(False),
+                torch.enable_grad(),
+                torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+            ):
+                for rows_per_expert in (1, 17):
+                    rows = experts_per_rank * rows_per_expert
+                    toks = torch.zeros((rows, hidden), device=device, dtype=dtype, requires_grad=True)
+                    offs = torch.arange(1, experts_per_rank + 1, device=device, dtype=torch.int32) * rows_per_expert
+                    out = torch.nn.functional.grouped_mm(toks, w_tmp, offs=offs)
+                    torch.autograd.grad(out.sum(), (toks, w_tmp))
+    _warmed_expert_geoms.add(geom_key)
+    return True
+
+
 def reset_nemotron_triton_precompile_state() -> None:
     """Join active background compiles and clear process-local deduplication and expert-warmup sets."""
     global _early_precompile_active
@@ -1682,5 +1815,6 @@ __all__ = [
     "start_nemotron_triton_precompile",
     "submit_nemotron_triton_specs",
     "wait_nemotron_triton_precompile",
+    "warm_nemotron_ep_overlap_grouped_mm_only",
     "warm_nemotron_expert_kernels_once",
 ]

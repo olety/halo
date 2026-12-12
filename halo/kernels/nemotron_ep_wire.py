@@ -8,6 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.env import nemotron_cold_step1_opt_enabled
 from halo.kernels.moe_permute import padded_gather_reduce
 
 _BLOCK_H = 1024
@@ -135,6 +136,41 @@ def _unsort_weight_grad_kernel(
         val = tl.zeros((ROWS,), dtype=tl.float32)
         matched = tl.zeros((ROWS,), dtype=tl.int32)
         for j in tl.static_range(TOP_K):
+            bit = 1 << j
+            pos = tl.load(inv_map_ptr + base + j, mask=row_ok, other=n_valid).to(tl.int64)
+            pos_ok = target_ok & (pos >= 0) & (pos < n_valid)
+            cand_e = tl.load(sorted_experts_ptr + pos, mask=pos_ok, other=-1).to(tl.int64)
+            hit = pos_ok & (matched == 0) & ((used_mask & bit) == 0) & (cand_e == target_e)
+            cand_dw = tl.load(dw_ptr + pos, mask=hit, other=0.0).to(tl.float32)
+            val = tl.where(hit, cand_dw, val)
+            used_mask = tl.where(hit, used_mask | bit, used_mask)
+            matched = tl.where(hit, 1, matched)
+        tl.store(out_ptr + base + k, val, mask=row_ok)
+
+
+@triton.jit(do_not_specialize=["n_rows", "n_valid", "num_local_experts"])
+def _unsort_weight_grad_dyn_kernel(
+    dw_ptr,
+    sorted_experts_ptr,
+    inv_map_ptr,
+    recv_idx_ptr,
+    out_ptr,
+    n_rows,
+    n_valid,
+    num_local_experts,
+    TOP_K: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    row_ok = rows < n_rows
+    base = rows * TOP_K
+    used_mask = tl.zeros((ROWS,), dtype=tl.int32)
+    for k in range(TOP_K):
+        target_e = tl.load(recv_idx_ptr + base + k, mask=row_ok, other=-1).to(tl.int64)
+        target_ok = row_ok & (target_e >= 0) & (target_e < num_local_experts)
+        val = tl.zeros((ROWS,), dtype=tl.float32)
+        matched = tl.zeros((ROWS,), dtype=tl.int32)
+        for j in range(TOP_K):
             bit = 1 << j
             pos = tl.load(inv_map_ptr + base + j, mask=row_ok, other=n_valid).to(tl.int64)
             pos_ok = target_ok & (pos >= 0) & (pos < n_valid)
@@ -294,7 +330,10 @@ def unsort_weight_grad(
         inv_c = inv_map.contiguous()
         idx_c = recv_topk_idx.contiguous()
         grid = (triton.cdiv(n_rows, _UNSORT_ROWS),)
-        _unsort_weight_grad_kernel[grid](
+        unsort_kernel = (
+            _unsort_weight_grad_dyn_kernel if nemotron_cold_step1_opt_enabled() else _unsort_weight_grad_kernel
+        )
+        unsort_kernel[grid](
             dw_c,
             se_c,
             inv_c,
@@ -378,7 +417,9 @@ def get_nemotron_ep_wire_triton_kernels() -> dict[str, Any]:
         "pad_wire": _pad_wire_kernel,
         "gather_reduce_padded": _gather_reduce_padded_kernel,
         "chunk_epilogue_add": _chunk_epilogue_add_kernel,
-        "unsort_weight_grad": _unsort_weight_grad_kernel,
+        "unsort_weight_grad": (
+            _unsort_weight_grad_dyn_kernel if nemotron_cold_step1_opt_enabled() else _unsort_weight_grad_kernel
+        ),
         "block_h": _BLOCK_H,
         "pad_rows": _PAD_ROWS,
         "epilogue_rows": _EPILOGUE_ROWS,
