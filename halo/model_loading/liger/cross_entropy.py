@@ -4,6 +4,7 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 from __future__ import annotations
 
 import functools
+import weakref
 from collections.abc import Callable
 
 import torch
@@ -15,14 +16,88 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.blockwise_fp8_sm90 import fp8_fused_linear_cross_entropy
+from halo.kernels.exact_chunked_ce import exact_chunked_linear_ce, shift_causal_labels
+from halo.kernels.logprobs import (
+    LABEL_IGNORE_INDEX,
+    LOGIT_CHUNK_ELEMENTS,
+    chunked_token_sum,
+    cross_entropy_sum,
+    logit_chunk_rows,
+)
+from halo.kernels.nemotron_h_moe import nemotron_fp8_gemm_mode
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
-from halo.models.introspection.config_access import get_config_field
+from halo.models.introspection.config_access import get_config_field, model_type_matches
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.nemotron_block_graph import nemotron_sync_graph_opt_enabled
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+# 512 MiB logits cap (2048 rows at V=131072 bf16): hits power-of-2 cuBLAS M/K tiles across 8k-48k without the
+# 1.5 GiB transient peak or cuBLAS slowdown measured at 4992-row chunks.
+_NEMOTRON_CE_CHUNK_BYTES = 512 * 1024 * 1024
+_async_count_buffers: weakref.WeakKeyDictionary[nn.Module, _AsyncCountBuffer] = weakref.WeakKeyDictionary()
+
+
+class _AsyncCountBuffer:
+    """Pinned scalar + CUDA event overlapping the supervised-row count D2H copy with the backbone forward."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.host_scalar = torch.empty((), dtype=torch.int64, pin_memory=True)
+        self.ready_event = torch.cuda.Event(enable_timing=False)
+
+    def prefetch(self, valid_mask: torch.Tensor) -> None:
+        count_gpu = valid_mask.sum(dtype=torch.int64)
+        self.host_scalar.copy_(count_gpu, non_blocking=True)
+        self.ready_event.record(torch.cuda.current_stream(valid_mask.device))
+
+    def read_count(self) -> int:
+        self.ready_event.synchronize()
+        return int(self.host_scalar.item())
+
+
+def _prefetch_supervised_count(
+    model: nn.Module, labels: torch.Tensor | None, shift_labels: torch.Tensor | None, ignore_index: int
+) -> tuple[torch.Tensor, torch.Tensor | None, _AsyncCountBuffer | int] | None:
+    """Schedule the supervised-token count before the backbone runs so the post-backbone head has zero pipeline stall."""
+    if shift_labels is None:
+        if labels is None:
+            return None
+        flat_targets = shift_causal_labels(labels, ignore_index=ignore_index).reshape(-1)
+    else:
+        flat_targets = shift_labels.reshape(-1)
+    valid_mask = flat_targets != ignore_index
+    if not flat_targets.is_cuda:
+        return flat_targets, valid_mask, int(valid_mask.sum().item())
+    buf = _async_count_buffers.get(model)
+    if buf is None or buf.device != flat_targets.device:
+        buf = _AsyncCountBuffer(flat_targets.device)
+        _async_count_buffers[model] = buf
+    buf.prefetch(valid_mask)
+    return flat_targets, valid_mask, buf
+
+
+def _resolve_prefetched_compaction(
+    prefetched: tuple[torch.Tensor, torch.Tensor | None, _AsyncCountBuffer | int] | None,
+    total_rows: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor | None, int] | None:
+    """Resolve a prefetched supervised count into ``(flat_targets, valid_idx, num_supervised)`` with zero GPU sync."""
+    if prefetched is None:
+        return None
+    flat_targets, valid_mask, count_or_buf = prefetched
+    if flat_targets.numel() != total_rows:
+        return None
+    num_supervised = count_or_buf if isinstance(count_or_buf, int) else count_or_buf.read_count()
+    if flat_targets.device != device:
+        flat_targets = flat_targets.to(device)
+        valid_mask = None if valid_mask is None else valid_mask.to(device)
+    valid_idx = None
+    if 0 < num_supervised < total_rows and valid_mask is not None:
+        valid_idx = torch.nonzero_static(valid_mask, size=num_supervised).squeeze(1)
+    return flat_targets, valid_idx, num_supervised
 
 
 @functools.lru_cache(maxsize=1)
@@ -127,8 +202,39 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def _supervised_rows(
+    hidden_states: torch.Tensor, labels, shift_labels, hidden_size: int, ignore_index: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The rows of ``hidden_states`` a shifted label supervises, ``[N, hidden_size]``, with those labels, ``[N]``. The
+    other rows add nothing to the loss or its gradients, so the head's GEMMs skip them. All rows when every row or no
+    row is supervised (Liger's chunking divides by the row count). The shift is LigerForCausalLMLoss's own; counting
+    the rows syncs the host once, as Liger's own count of them does."""
+    if shift_labels is None:
+        shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:]
+    rows = hidden_states.reshape(-1, hidden_size)
+    targets = shift_labels.reshape(-1).to(rows.device)
+    supervised = (targets != ignore_index).nonzero().squeeze(1)
+    if supervised.numel() in (0, targets.numel()):
+        return rows, targets
+    return rows.index_select(0, supervised), targets.index_select(0, supervised)
+
+
+def _fused_loss_chunk_mem_const(rows: int, hidden_size: int) -> int:
+    """Liger's ``chunk_mem_const`` for ``rows`` hidden states: its chunk holds about that many times rows x hidden_size
+    logits, by default once, so a 131,072-token vocabulary over a 2,688-wide head splits 1,024 rows into 32 chunks that
+    each re-read the head's weight and add into its gradient. This sizes a chunk to :data:`LOGIT_CHUNK_ELEMENTS`, the
+    other chunked logit paths' budget, up to Liger's rounding of its chunk rows to a power of two."""
+    return max(1, -(-LOGIT_CHUNK_ELEMENTS // max(rows * hidden_size, 1)))
+
+
 def _fused_causal_lm_loss(
-    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+    model: nn.Module,
+    transform,
+    hidden_states: torch.Tensor,
+    labels,
+    shift_labels,
+    kwargs: dict,
+    prefetched: tuple[torch.Tensor, torch.Tensor | None, _AsyncCountBuffer | int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
     if getattr(model.lm_head, "bias", None) is not None:
@@ -138,19 +244,108 @@ def _fused_causal_lm_loss(
             f"differ from the unfused one. Set fused_linear_cross_entropy: false for this "
             f"checkpoint."
         )
-    # LigerForCausalLMLoss applies the shift, the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean
-    # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
-    # use_liger_kernel.
+    # LigerForCausalLMLoss applies the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean would
+    # normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under use_liger_kernel.
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
+    hidden_size = model.lm_head.weight.shape[-1]
+    ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+    is_nemotron = model_type_matches(getattr(model, "config", None), "nemotron_h")
+    standard_ce = (
+        kwargs.get("ce_weight") is None
+        and kwargs.get("weight") is None
+        and not kwargs.get("return_z_loss", False)
+        and not kwargs.get("use_token_scaling", False)
+        and float(kwargs.get("lse_square_scale", 0.0)) == 0.0
+        and float(kwargs.get("label_smoothing", 0.0)) == 0.0
+    )
+    fp8_mode = nemotron_fp8_gemm_mode()
+    sync_opt = is_nemotron and nemotron_sync_graph_opt_enabled()
+    resolved = (
+        _resolve_prefetched_compaction(
+            prefetched, fused_hidden_states.numel() // hidden_size, fused_hidden_states.device
+        )
+        if sync_opt
+        else None
+    )
+
+    if sync_opt and fp8_mode == "off" and standard_ce:
+        num_items_in_batch = kwargs.get("num_items_in_batch")
+        reduction = kwargs.get("reduction", "mean")
+        if num_items_in_batch is not None or reduction in ("mean", "sum"):
+            eff_num_items = (
+                num_items_in_batch if num_items_in_batch is not None else (1.0 if reduction == "sum" else None)
+            )
+            flat_targets_arg = resolved[0] if resolved is not None else shift_labels
+            valid_idx_arg = resolved[1] if resolved is not None else None
+            num_sup_arg = resolved[2] if resolved is not None else None
+            return exact_chunked_linear_ce(
+                fused_hidden_states,
+                model.lm_head.weight,
+                labels=None if flat_targets_arg is not None else labels,
+                bias=None,
+                shift_labels=flat_targets_arg,
+                valid_idx=valid_idx_arg,
+                num_supervised=num_sup_arg,
+                num_items_in_batch=eff_num_items,
+                ignore_index=ignore_index,
+                softcap=kwargs.get("final_logit_softcapping", transform.softcap),
+                return_token_accuracy=bool(kwargs.get("return_token_accuracy", False)),
+                max_chunk_bytes=_NEMOTRON_CE_CHUNK_BYTES,
+            )
+
+    if resolved is not None:
+        flat_targets, valid_idx, num_sup = resolved
+        all_rows = fused_hidden_states.reshape(-1, hidden_size)
+        if valid_idx is not None and 0 < num_sup < flat_targets.numel():
+            rows, targets = all_rows.index_select(0, valid_idx), flat_targets.index_select(0, valid_idx)
+        else:
+            rows, targets = all_rows, flat_targets
+    else:
+        rows, targets = _supervised_rows(fused_hidden_states, labels, shift_labels, hidden_size, ignore_index)
+    chunk_mem_const = _fused_loss_chunk_mem_const(rows.shape[0], hidden_size)
+    if fp8_mode != "off" and is_nemotron and standard_ce:
+        num_items_in_batch = kwargs.get("num_items_in_batch")
+        reduction = "sum" if num_items_in_batch is not None else kwargs.get("reduction", "mean")
+        softcap = kwargs.get("final_logit_softcapping", transform.softcap)
+        fp8_res = fp8_fused_linear_cross_entropy(
+            rows,
+            model.lm_head.weight,
+            targets,
+            bias=None,
+            ignore_index=ignore_index,
+            reduction=reduction,
+            softcap=softcap,
+            accum_dtype=kwargs.get("accum_dtype"),
+            chunk_mem_const=chunk_mem_const,
+            mode=fp8_mode,
+        )
+        if fp8_res is not None:
+            raw_loss, predicted = fp8_res
+            if num_items_in_batch is not None:
+                denom = (
+                    num_items_in_batch.to(raw_loss.device)
+                    if torch.is_tensor(num_items_in_batch)
+                    else num_items_in_batch
+                )
+                loss = raw_loss / denom
+            else:
+                loss = raw_loss
+            token_accuracy = (
+                (predicted == targets).sum() / (targets != ignore_index).sum().clamp(min=1)
+                if kwargs.get("return_token_accuracy", False)
+                else None
+            )
+            return loss, token_accuracy
     result = LigerForCausalLMLoss(
-        hidden_states=fused_hidden_states,
+        hidden_states=rows,
         lm_head_weight=model.lm_head.weight,
-        labels=labels,
-        shift_labels=shift_labels,
-        # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
-        hidden_size=model.lm_head.weight.shape[-1],
+        labels=None,
+        shift_labels=targets,
+        hidden_size=hidden_size,
+        chunk_mem_const=chunk_mem_const,
         **kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
@@ -179,6 +374,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         **kwargs,
     ) -> LigerMoeCausalLMOutputWithPast:
         shift_labels = kwargs.pop("shift_labels", None)
+        halo_all_attended = kwargs.pop("halo_all_attended", None)
         # From kwargs: `honors_router_logits_flag` looks for this parameter on the forward, and declaring it would
         # report that a family whose head lacks it honors the flag, moving its router balancing off `bias_update`.
         explicit_router_logits = kwargs.pop("output_router_logits", None)
@@ -189,7 +385,24 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
+        is_nemotron = model_type_matches(getattr(self, "config", None), "nemotron_h")
+        sync_opt = is_nemotron and nemotron_sync_graph_opt_enabled()
+        prefetched = (
+            _prefetch_supervised_count(self, labels, shift_labels, kwargs.get("ignore_index", LABEL_IGNORE_INDEX))
+            if sync_opt and skip_logits and isinstance(logits_to_keep, int) and logits_to_keep == 0
+            else None
+        )
+
         cache_name = resolve_cache_name(self.model.forward)
+        model_fwd = getattr(type(self.model), "forward", None)
+        can_consume_flag = getattr(model_fwd, "_halo_nemotron_fast", False) or getattr(
+            model_fwd, "_halo_nemotron_fast_attn", False
+        )
+        model_extra = (
+            {"halo_all_attended": halo_all_attended}
+            if sync_opt and halo_all_attended is not None and can_consume_flag
+            else {}
+        )
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -197,6 +410,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
             **{cache_name: cache},
+            **model_extra,
             **kwargs,
         )
 
@@ -205,7 +419,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         logits = loss = token_accuracy = None
         if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self, transform, kept_hidden_states, labels, shift_labels, kwargs, prefetched=prefetched
             )
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)

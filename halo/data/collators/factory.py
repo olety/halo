@@ -10,11 +10,16 @@ from halo.data.collators.packing import (
 from halo.data.collators.padded import (
     DataCollatorForCausalLMWithPadding,
     DataCollatorForCompletionOnlyLM,
+    DataCollatorForLanguageModelingWithAllAttended,
     DataCollatorForLanguageModelingWithVarlen,
 )
 from halo.data.completion_spans import PACKED_SPAN_POLICY, PADDED_SPAN_POLICY, reject_untrainable_text_completions
 from halo.data.turn_markers import resolve_eos_token_ids
+from halo.models.attention.nemotron_fast_attention import resolve_nemotron_fast_attention_policy
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
+from halo.models.families.nemotron_fast import nemotron_fast_path_enabled
+from halo.models.introspection.config_access import model_type_matches
+from halo.models.nemotron_block_graph import nemotron_sync_graph_opt_enabled
 from halo.models.segment_markers import segment_markers_for
 from halo.runtime.ranks import is_global_main_process
 
@@ -80,6 +85,11 @@ def select_data_collator(
     one_document = (
         emit_varlen_one_document and not keeps_packed_rows and supports_one_document_varlen_set(model_config)
     )
+    emit_all_attended = (
+        nemotron_sync_graph_opt_enabled()
+        and model_type_matches(model_config, "nemotron_h")
+        and (nemotron_fast_path_enabled() or resolve_nemotron_fast_attention_policy().enabled)
+    )
     flat_markers = {"return_seq_idx": markers.seq_idx}
     packed_markers = {
         "return_seq_idx": markers.seq_idx,
@@ -111,11 +121,21 @@ def select_data_collator(
     elif train_on_completions_only:
         prefix, name = "📝", f"DataCollatorForCompletionOnlyLM{last_only}"
         collator = DataCollatorForCompletionOnlyLM(
-            **completion_kwargs, emit_varlen_one_document=one_document, pad_to_multiple_of=pad_to_multiple_of
+            **completion_kwargs,
+            emit_varlen_one_document=one_document,
+            emit_all_attended_flag=emit_all_attended,
+            pad_to_multiple_of=pad_to_multiple_of,
         )
     elif one_document:
         prefix, name = "ℹ️", "DataCollatorForLanguageModelingWithVarlen (TRL's, with the one-document varlen set)"
         collator = DataCollatorForLanguageModelingWithVarlen(
+            pad_token_id=tokenizer.pad_token_id,
+            pad_to_multiple_of=pad_to_multiple_of,
+            emit_all_attended_flag=emit_all_attended,
+        )
+    elif emit_all_attended:
+        prefix, name = "ℹ️", "DataCollatorForLanguageModelingWithAllAttended (TRL's, with CPU all-attended flag)"
+        collator = DataCollatorForLanguageModelingWithAllAttended(
             pad_token_id=tokenizer.pad_token_id, pad_to_multiple_of=pad_to_multiple_of
         )
     else:

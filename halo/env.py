@@ -123,6 +123,27 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def adamw_bf16_multi_tensor_enabled() -> bool:
+    """Whether AdamWBF16 runs its opt-in zero-spill multi-tensor launch and fused deferred clipping path."""
+    return env_flag("HALO_ADAMW_BF16_MULTI_TENSOR")
+
+
+def ep_step_fast_enabled() -> bool:
+    """Whether the opt-in fixed-per-step-work elimination path (host-loop cache, single-sync logging,
+    async H2D prefetch hints, text-only FSDP2 post-backward fast path, paired clip-to-step handoff, and
+    budget-gated activation trimming) is enabled (default off)."""
+    return env_flag("HALO_EP_STEP_FAST")
+
+
+NEMOTRON_ASYNC_PRECOMPILE_ENV = "HALO_NEMOTRON_ASYNC_PRECOMPILE"
+
+
+def nemotron_async_precompile_enabled() -> bool:
+    """Whether Nemotron-H runs opt-in async multi-TU CUDA compilation, parallel CPU-only Triton precompilation
+    with dead-variant pruning, and Step-1 expert-warmup deduplication beside model load (default off)."""
+    return env_flag(NEMOTRON_ASYNC_PRECOMPILE_ENV)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

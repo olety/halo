@@ -30,7 +30,7 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.parallel.lazy_plan import is_lazy_loadable
 from halo.model_loading.parallel.loader import load_distributed_model
 from halo.models.attention.selection import effective_attn_implementation
-from halo.models.families.nemotron_h import _document_chunk_scan
+from halo.models.families.nemotron_h import _dispatch_document_chunk_scan
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.introspection.config_access import text_config
 from halo.models.segment_markers import SegmentMarkers, segment_marker_kwargs
@@ -116,7 +116,7 @@ def _load_checks(model, source: str, rss_gib: float) -> dict[str, bool]:
         "every_moe_layer_ep_wrapped": sum(isinstance(m, EPNemotronHMoELayer) for m in model.modules())
         == block_types.count("moe"),
         "load_reads_only_the_cut_layers": rss_gib < LOAD_RSS_GIB,
-        "scan_is_the_toolkits": nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan,
+        "scan_is_the_toolkits": nemotron_modeling.mamba2_chunk_scan is _dispatch_document_chunk_scan,
         "mixers_take_the_configs_time_step_limit": bool(mixers)
         and all(mixer.time_step_limit == (0.0, math.inf) for mixer in mixers),
         "attention_resolves_to_fa4": effective_attn_implementation(model.config) == "flash_attention_4",

@@ -14,6 +14,15 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.segment_markers import single_row_varlen_kwargs
 
 
+def _tag_all_attended(batch: dict[str, Any]) -> None:
+    """Record CPU-side whether every token is attended so Nemotron-H skips a device-to-host ``.all()`` sync."""
+    mask = batch.get("attention_mask")
+    if mask is None:
+        batch["halo_all_attended"] = True
+    elif isinstance(mask, torch.Tensor) and not mask.is_cuda:
+        batch["halo_all_attended"] = bool(mask.all())
+
+
 class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
     """Every label outside the assistant completions is ignored. Pass ``response_prompt_template`` as token ids where
     the tokenizer encodes it context-dependently."""
@@ -25,6 +34,7 @@ class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
         train_on_last_assistant_only: bool = False,
         eos_token_ids: frozenset[int] | None = None,
         emit_varlen_one_document: bool = False,
+        emit_all_attended_flag: bool = False,
         **kwargs,
     ):
         super().__init__(*args, mlm=False, **kwargs)
@@ -35,6 +45,7 @@ class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
         self.eos_token_ids = eos_token_ids if eos_token_ids is not None else resolve_eos_token_ids(self.tokenizer)
         self.span_bounds = resolve_span_bounds(self.tokenizer, self.response_token_ids, self.eos_token_ids)
         self.emit_varlen_one_document = emit_varlen_one_document
+        self.emit_all_attended_flag = emit_all_attended_flag
 
         warn_if_pad_equals_eos(self.tokenizer)
 
@@ -50,15 +61,32 @@ class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
         )
         if self.emit_varlen_one_document:
             batch.update(single_row_varlen_kwargs(batch))
+        if self.emit_all_attended_flag:
+            _tag_all_attended(batch)
         return batch
 
 
 class DataCollatorForLanguageModelingWithVarlen(TRLDataCollatorForLanguageModeling):
     """TRL's SFT collator, handing a one-document batch its varlen set."""
 
+    def __init__(self, *args, emit_all_attended_flag: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.emit_all_attended_flag = emit_all_attended_flag
+
     def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
         batch = super().torch_call(examples)
         batch.update(single_row_varlen_kwargs(batch))
+        if self.emit_all_attended_flag:
+            _tag_all_attended(batch)
+        return batch
+
+
+class DataCollatorForLanguageModelingWithAllAttended(TRLDataCollatorForLanguageModeling):
+    """TRL's SFT collator with a CPU-computed ``halo_all_attended`` flag for sync-free Nemotron-H forwards."""
+
+    def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
+        batch = super().torch_call(examples)
+        _tag_all_attended(batch)
         return batch
 
 

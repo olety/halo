@@ -19,7 +19,6 @@ from halo.entrypoints.data_setup import (
 from halo.entrypoints.model_setup import (
     apply_max_length,
     apply_text_path_padding_side,
-    default_padded_attn_implementation,
     install_resolved_tokenizer,
     load_policy_model,
     log_model_info,
@@ -32,6 +31,7 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.entrypoints.smpo_fast_path import install_smpo_fast_path, resolve_smpo_attn_default
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
 from halo.runtime.collectives import barrier
 from halo.trainers.preference.smpo import SMPOTrainer
@@ -63,16 +63,15 @@ def main():
         # The VLM collator refuses an over-length prompt instead of cutting one.
         reject_non_default_args("SMPO VLM mode", smpo_config, "truncation_mode")
 
-    # Padded preference takes the shared padded-workload request (dropped under live sinks and under CP).
+    # Padded preference takes the shared padded-workload request (dropped under live sinks and under CP);
+    # HALO_SMPO_FAST_PATH=1 opts text non-CP non-PP runs into varlen FlashAttention + chunked supervised head.
     policy = load_policy_model(
         context,
         smpo_config,
         model_config,
         args,
         vlm_run=is_vlm,
-        attn_default=default_padded_attn_implementation(
-            model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
-        ),
+        attn_default=resolve_smpo_attn_default(model_config, smpo_config, args, parallelism_config, is_vlm=is_vlm),
     )
     model = policy.model
     tokenizer = apply_max_length(smpo_config, args, model, policy.tokenizer)
@@ -112,6 +111,7 @@ def main():
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
         is_vlm=is_vlm,
     )
+    install_smpo_fast_path(trainer)
     run_trainer(
         trainer,
         context,

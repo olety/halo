@@ -2,11 +2,14 @@
 
 import os
 
-from halo.env import env_positive_int
+from halo.env import env_flag, env_positive_int
 from halo.log import configure_root_logging
 
 # Tokenizer parallelism deadlocks against dataset multiprocessing; setdefault so a user export wins.
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+# Opt-in Nemotron EP overlap needs multiple CUDA hardware work queues before cuInit; the image bakes =1.
+if env_flag("HALO_NEMOTRON_EP_OVERLAP", False) and os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS") == "1":
+    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
 configure_root_logging()
 
 import torch  # noqa: E402  after the logging setup above
