@@ -148,6 +148,11 @@ def gptoss_async_precompile_enabled() -> bool:
     return env_flag("HALO_GPTOSS_ASYNC_PRECOMPILE")
 
 
+def gptoss_lean_build_enabled() -> bool:
+    """Whether to reduce host header parsing and parallelize the GptOss binding build."""
+    return env_flag("HALO_GPTOSS_LEAN_BUILD")
+
+
 PARALLEL_PYCACHE_ENV = "HALO_PARALLEL_PYCACHE"
 SMPO_PROMPT_ONCE_ENV = "HALO_SMPO_PROMPT_ONCE"
 

@@ -4,6 +4,7 @@ behind ``HALO_GPTOSS_ASYNC_PRECOMPILE``."""
 from __future__ import annotations
 
 import importlib.util
+import re
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,16 +22,18 @@ from halo.entrypoints.gpt_oss_precompile import (
     start_gptoss_triton_precompile,
     wait_gptoss_async_precompile,
 )
-from halo.env import gptoss_async_precompile_enabled
+from halo.env import gptoss_async_precompile_enabled, gptoss_lean_build_enabled
 from halo.kernels.gpt_oss_block import get_gptoss_cuda_sources
 from halo.kernels.gpt_oss_cuda_build import (
     _BUILD_SCHEMA_VERSION,
     _KERNEL_TU_GROUPS,
     _SHARED_HOST_INLINE_HELPERS,
+    _can_split_bindings,
     _compute_build_tag,
     _extract_global_kernels,
     _extract_inline_function,
     _rewrite_cuda_launches,
+    _split_bindings,
     generate_gptoss_multi_tu_sources,
 )
 
@@ -40,6 +43,47 @@ def test_async_precompile_flag_defaults_off(monkeypatch):
     assert gptoss_async_precompile_enabled() is False
     monkeypatch.setenv("HALO_GPTOSS_ASYNC_PRECOMPILE", "1")
     assert gptoss_async_precompile_enabled() is True
+
+
+def test_lean_build_is_opt_in_and_isolates_only_host_headers(monkeypatch):
+    monkeypatch.delenv("HALO_GPTOSS_LEAN_BUILD", raising=False)
+    assert not gptoss_lean_build_enabled()
+    sources = get_gptoss_cuda_sources()
+    default = generate_gptoss_multi_tu_sources(sources)
+    monkeypatch.setenv("HALO_GPTOSS_LEAN_BUILD", "1")
+    assert gptoss_lean_build_enabled()
+    lean = generate_gptoss_multi_tu_sources(sources, lean=True)
+    assert lean.keys() == default.keys()
+    assert {name for name in lean if lean[name] != default[name]} == {"gptoss_host_api.h"}
+    assert "<ATen/ATen.h>" in default["gptoss_host_api.h"]
+    assert "<ATen/ATen.h>" not in lean["gptoss_host_api.h"]
+    assert _compute_build_tag(sources, "sm90", lean=True) != _compute_build_tag(sources, "sm90")
+
+
+def test_split_bindings_keep_one_module_and_all_registrations_in_order():
+    sources = get_gptoss_cuda_sources()
+    files = generate_gptoss_multi_tu_sources(sources, lean=True)
+    original = files["bindings.cpp"]
+    _split_bindings(files)
+    parts = [files[name] for name in ("bindings.cpp", "bindings_attn.cpp", "bindings_moe.cpp")]
+    joined = "".join(parts)
+    assert joined.count("PYBIND11_MODULE(") == 1
+    registrations = re.compile(r"m\.def\(.*?;", re.DOTALL)
+    assert registrations.findall(joined) == registrations.findall(original)
+    assert _compute_build_tag(sources, "sm90", lean=True, split=True) != _compute_build_tag(sources, "sm90", lean=True)
+
+
+def test_split_bindings_respects_cpu_quota_and_max_jobs(monkeypatch):
+    cpus = 11
+    monkeypatch.setattr("halo.kernels.gpt_oss_cuda_build.available_cpu_count", lambda: cpus)
+    monkeypatch.delenv("MAX_JOBS", raising=False)
+    assert _can_split_bindings()
+    monkeypatch.setenv("MAX_JOBS", "10")
+    assert not _can_split_bindings()
+    monkeypatch.setenv("MAX_JOBS", "11")
+    assert _can_split_bindings()
+    cpus = 10
+    assert not _can_split_bindings()
 
 
 def test_multi_tu_source_generation_covers_all_kernels_without_pytorch_headers_in_cu():

@@ -24,7 +24,7 @@ from typing import Any
 
 import torch
 
-from halo.env import data_path
+from halo.env import data_path, gptoss_lean_build_enabled
 from halo.hardware import available_cpu_count
 
 logger = logging.getLogger(__name__)
@@ -517,7 +517,7 @@ def _extract_inline_function(src: str, fn_name: str) -> str:
     return src[match.start() : brace_close + 1]
 
 
-def generate_gptoss_multi_tu_sources(sources: Mapping[str, str]) -> dict[str, str]:
+def generate_gptoss_multi_tu_sources(sources: Mapping[str, str], *, lean: bool = False) -> dict[str, str]:
     """Deterministically partition the GptOss CUDA/C++ sources into 4 pure-CUDA ``.cu`` files, 5 ``.cpp``
     files, and 3 internal headers with zero duplicated kernel or helper logic."""
     common_src = sources["common"]
@@ -782,10 +782,28 @@ def generate_gptoss_multi_tu_sources(sources: Mapping[str, str]) -> dict[str, st
             "tg_grouped_mm",
         )
     ] + [_extract_cpp_signature_decl(host_moe_std_code, fn) for fn in cross_tu_moe_helpers]
+    # Avoid parsing the whole generated ATen API in each host compiler. Tensor methods come from
+    # Tensor.h (bindings API below); only the free functions used in the host code need op headers.
+    aten = "#include <ATen/ATen.h>"
+    if lean:
+        ops = (
+            "_assert_async",
+            "_softmax",
+            "addmm",
+            "empty",
+            "empty_like",
+            "linalg_vector_norm",
+            "mm",
+            "sum",
+            "topk",
+            "zeros",
+            "zeros_like",
+        )
+        aten = "\n".join(f"#include <ATen/ops/{op}.h>" for op in ops)
     host_api_h = "\n".join(
         [
             "#pragma once",
-            "#include <ATen/ATen.h>",
+            aten,
             "#include <ATen/Context.h>",
             "#include <ATen/ops/_grouped_mm.h>",
             "#include <ATen/cuda/CUDAContext.h>",
@@ -871,6 +889,32 @@ def generate_gptoss_multi_tu_sources(sources: Mapping[str, str]) -> dict[str, st
     return files
 
 
+def _can_split_bindings() -> bool:
+    # Four device, four host and three binding objects. Don't pay for two more header parses
+    # if they would force a second compiler wave.
+    jobs = os.environ.get("MAX_JOBS", "")
+    return available_cpu_count() >= 11 and (not jobs.isdigit() or int(jobs) >= 11)
+
+
+def _split_bindings(files: dict[str, str]) -> None:
+    """Parallelize pybind template instantiation, keeping one module and the same registration order."""
+    source = files["bindings.cpp"]
+    start = source.index("PYBIND11_MODULE(")
+    attn = source.index('    m.def("attn_pre_fa_fwd"')
+    moe = source.index('    m.def("router_topk_fwd"')
+    end = source.rindex("}")
+    headers = source[:start]
+    declarations = []
+    calls = []
+    for name, body in (("attn", source[attn:moe]), ("moe", source[moe:end])):
+        fn = f"bind_gptoss_{name}"
+        signature = f"void {fn}(py::module_& m)"
+        files[f"bindings_{name}.cpp"] = f"{headers}{signature} {{\n{body}}}\n"
+        declarations.append(signature + ";\n")
+        calls.append(f"    {fn}(m);\n")
+    files["bindings.cpp"] = headers + "".join(declarations) + source[start:attn] + "".join(calls) + source[end:]
+
+
 def _writable_jit_dir(tag: str) -> str:
     candidates = [data_path("jit", tag), os.path.join(tempfile.gettempdir(), "halo_jit", tag)]
     for path in candidates:
@@ -895,8 +939,12 @@ def _resolve_arch_tag(arch_tag: str | None) -> str:
     return "cpu"
 
 
-def _compute_build_tag(sources: Mapping[str, str], arch_tag: str) -> str:
+def _compute_build_tag(sources: Mapping[str, str], arch_tag: str, *, lean: bool = False, split: bool = False) -> str:
     h = hashlib.sha256()
+    if lean:
+        h.update(b"per-op-headers")
+    if split:
+        h.update(b"split-bindings")
     h.update(_BUILD_SCHEMA_VERSION.encode("utf-8"))
     h.update(_BUILDER_SOURCE_SHA.encode("utf-8"))
     h.update(sources["full_src"].encode("utf-8"))
@@ -930,7 +978,9 @@ def _write_if_changed(path: str, content: str) -> None:
 def _build_or_load_parallel(sources: Mapping[str, str], arch_tag: str) -> tuple[Any, float, bool]:
     """Compile (once, flock-guarded, parallel multi-TU via ninja) or fast-load the cached ``.so``."""
     t0 = time.perf_counter()
-    tag = _compute_build_tag(sources, arch_tag)
+    lean = gptoss_lean_build_enabled()
+    split = lean and _can_split_bindings()
+    tag = _compute_build_tag(sources, arch_tag, lean=lean, split=split)
     ext_name = f"_halo_{tag}"
     build_dir = _writable_jit_dir(tag)
     so_path = os.path.join(build_dir, f"{ext_name}.so")
@@ -944,7 +994,9 @@ def _build_or_load_parallel(sources: Mapping[str, str], arch_tag: str) -> tuple[
                 if mod is not None:
                     return mod, time.perf_counter() - t0, True
 
-            tu_files = generate_gptoss_multi_tu_sources(sources)
+            tu_files = generate_gptoss_multi_tu_sources(sources, lean=lean)
+            if split:
+                _split_bindings(tu_files)
             compile_sources: list[str] = []
             for fname, content in sorted(tu_files.items()):
                 fpath = os.path.join(build_dir, fname)
@@ -952,6 +1004,9 @@ def _build_or_load_parallel(sources: Mapping[str, str], arch_tag: str) -> tuple[
                 if fname.endswith((".cu", ".cpp")):
                     compile_sources.append(fpath)
 
+            if lean:
+                # Queue the slow host objects first so a lone C++ compile need not drain the build.
+                compile_sources.sort(key=lambda path: path.endswith(".cu"))
             cpp_ext = importlib.import_module("torch.utils.cpp_extension")
             prev_max_jobs = os.environ.get("MAX_JOBS")
             prev_arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST")
