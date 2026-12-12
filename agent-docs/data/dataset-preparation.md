@@ -77,50 +77,16 @@ Over-length rows are dropped in `chat` and `--is_vlm` mode. `--mode text` instea
 truncates each document to `--max_length` (reserving the last slot for the appended EOS), unless
 `--pack_sequences` is set.
 
-`--mode text` maps batches of documents and leaves out an empty document in the same pass, so no filter pass follows
-it. Each document gets the ids of `tokenizer(text, add_special_tokens=False, truncation=False)` on it alone
-(`encode_texts`, `halo/model_loading/tokenizer_backend.py`): a stock fast tokenizer encodes each run of documents of
-at most 2^20 characters in one `encode_batch_fast` call of its Rust backend, in place of one transformers call per
-document, and gives the call's warning for a document over `model_max_length`. At `--num_proc 1` that call runs on the
-tokenizers library's thread pool unless `TOKENIZERS_PARALLELISM=false`. The batch map writes `int32` ids and an
-`int8` mask, the types datasets infers for these names. Where the batch map cannot vouch for the per-row map's output,
-the source keeps the per-row map and its filter, logged at INFO with the reason: a tokenizer that is not stock fast (a
-class or instance that overrides a step of the call or how it pickles, a type with a registered reducer, a slow or
-custom tokenizer, the gigatoken proxy), a vocabulary holding ids past `int32`, a source with a column named
-`input_ids` or `attention_mask` (the per-row writer tries that column's type for the output column of the same name),
-and a formatted or indexed source.
-
-A byte-level BPE tokenizer whose pre-tokenizer is one of three Split regexes (Qwen2's, for the Qwen2 and Qwen3
-families; o200k's, for gpt-oss and the other o200k tokenizers; Tekken's, for Mistral's) followed by a ByteLevel step
-without its own regex, with NFC or no normalizer and a plain BPE (no dropout, no byte fallback, no subword prefix or
-suffix; ignored merges allowed), encodes in a C encoder (`halo/model_loading/byte_level_bpe.py`) with the same ids.
-`byte_level_bpe.c` starts building with the host's `cc` on its own thread as soon as `load_tokenizer` has read the head
-of the model's `tokenizer.json` and found that shape, into a temporary directory removed as soon as the library loads.
-The encoder lexes each document whole, non-ASCII text included, against Unicode class tables. For a tokenizer with the
-NFC normalizer, a document the C side cannot prove NFC is encoded in C again: as it is where Python's `unicodedata`
-finds it NFC and it holds no unassigned code point, otherwise after the tokenizer's own normalizer. A document goes
-whole to `encode_texts` when it holds an added token the C side does not match itself (one with other flags, any added
-token while `split_special_tokens` is on, or one in a document NFC may change), bytes that are not UTF-8 (which raise
-there, as the Rust path raises), or a pre-token past the encoder's length bound. Where the source allows it, the load
-rank bakes the whole text column in one call over its Arrow buffers on the map's worker count of threads and writes one
-cache file per thread, which every rank then reads; otherwise the batch map calls the encoder per batch. The call takes
-a column of any total size, since each row range of the encode is a chunk of its own with int32 offsets and only one
-text's ids meet that bound, and a range is cut by its bytes and EOS ids so its own ids stay well below it; the batch
-map takes over where the call's id buffers (4 bytes per text byte and EOS id) and row records (64 bytes a row) would
-pass half the memory available, the cgroup's limit included. A local Parquet input is read into memory while its file and its
-decoded columns stay within a quarter of that memory (a dictionary page can decode to far more than it takes on disk;
-the decode stops at that bound and the input loads through `datasets`), and a row group whose strings pass 2 GiB
-decodes into several chunks. Another tokenizer keeps the Rust backend
-alone and logs the reason at INFO; a host where `byte_level_bpe.c` does not build logs it as a warning.
-
-Gemma 4's tokenizer (SentencePiece-style BPE: every space replaced by `▁`, the text kept whole, byte fallback, merges
-applied) encodes the same way, in one call or per batch, through a second C encoder
-(`halo/model_loading/gemma_spm_bpe.py`) with the same ids. `gemma_spm_bpe.c` starts building with the host's `cc` on its
-own thread as soon as `load_tokenizer` has read the head of the model's `tokenizer.json`, so the build overlaps the
-tokenizer's load. Plain added tokens are matched in C before the space replacement, as the Rust backend matches them. A
-row goes whole to `encode_texts` when it holds an added token with other flags (or any added token while
-`split_special_tokens` is on), bytes that are not UTF-8, or a stretch longer than the encoder's limit between two points
-no merge crosses. Where `gemma_spm_bpe.c` does not build, the Rust backend encodes alone and a warning names the reason.
+For plain `--mode text` sources with stock fast BPE tokenizers (Qwen2, o200k, Tekken, or Gemma 4 SentencePiece BPE),
+`tokenize_dataset` encodes the column in one threaded native C call (`halo/model_loading/byte_level_bpe.py`,
+`halo/model_loading/gemma_spm_bpe.py`) directly over the Arrow string buffers, emitting bit-exact `int32` `input_ids`
+and `int8` `attention_mask` while delegating fallback rows (unsupported added tokens, invalid UTF-8, or oversized
+pieces) to `encode_texts` (`halo/model_loading/tokenizer_backend.py`). Local Parquet inputs are read in memory through
+the parallel C string decoder (`halo/data/sources/parquet_strings.c`) within a quarter of available memory, packed
+splits use the forked memfd pack pool (`halo/data/pipeline/bake_pack_pool.py`), and unsharded artifacts hard-link their
+cache files (`halo/data/pipeline/linked_save.py`). Ineligible inputs, slow/custom tokenizers, or disabled module
+switches (`HALO_*` in [Configuration Reference](../reference/configuration-reference.md#environment-variables)) fall
+back cleanly to Halo's per-row map, filter, and `coordinated_pack`.
 
 If dropping empties a split the script raises and names the usual cause: a wrong
 `--conversation_field`, or an `--assistant_message_template` that does not match the rendered

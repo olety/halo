@@ -5,17 +5,14 @@ pages where the platform allows, plain memory where it does not."""
 
 import concurrent.futures
 import ctypes
-import mmap
 import shutil
 import subprocess
-import types
 from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
 import pytest
 
-from halo import env
 from halo.model_loading import native_build
 from halo.model_loading.native_build import column_rows, id_buffer, row_ranges, row_texts, start_c_library_compile
 
@@ -183,68 +180,15 @@ def test_a_columns_rows_point_into_its_own_chunks_not_a_joined_copy(kind):
         row_texts(column_rows(invalid)[0])
 
 
-class _RefusedAdvice(mmap.mmap):
-    def madvise(self, *args):
-        raise OSError(22, "Invalid argument")
-
-
-def _platform(**overrides) -> types.SimpleNamespace:
-    names = ("mmap", "MAP_PRIVATE", "MAP_ANONYMOUS", "MADV_HUGEPAGE")
-    return types.SimpleNamespace(**{name: getattr(mmap, name) for name in names if hasattr(mmap, name)} | overrides)
-
-
-def test_an_id_buffer_from_2_mib_starts_on_a_huge_page_and_holds_what_is_written(monkeypatch):
-    monkeypatch.setenv(env.ENCODER_HUGE_PAGES, "1")
+def test_an_id_buffer_from_2_mib_uses_arrows_pool_and_smaller_uses_numpy():
     count = (2 << 20) // 4
-    buffer = id_buffer(count)
-    assert buffer.dtype == np.int32 and buffer.shape == (count,) and buffer.flags.writeable
-    if hasattr(mmap, "MADV_HUGEPAGE"):
-        assert buffer.ctypes.data % (2 << 20) == 0 and not buffer.flags.owndata
-    buffer[:] = np.arange(count, dtype=np.int32)
-    assert int(buffer[-1]) == count - 1 and int(buffer.sum(dtype=np.int64)) == count * (count - 1) // 2
-    assert id_buffer(count - 1).flags.owndata, "under 2 MiB, numpy's"
-
-
-def test_an_id_buffer_takes_plain_memory_unless_asked_for_huge_pages_or_where_the_advice_is_refused_or_missing(
-    monkeypatch,
-):
-    count = 3 << 20
-    monkeypatch.delenv(env.ENCODER_HUGE_PAGES, raising=False)
-    monkeypatch.delenv(env.PARQUET_DIRECT_DECODE, raising=False)
-    assert id_buffer(count).flags.owndata, "off unless set true"
-    monkeypatch.setenv(env.PARQUET_DIRECT_DECODE, "1")
     pooled = id_buffer(count)
     assert pooled.dtype == np.int32 and pooled.shape == (count,) and pooled.flags.writeable
     owner = pooled.base.obj if isinstance(pooled.base, memoryview) else pooled.base
-    assert isinstance(owner, pa.Buffer), "from 2 MiB up under PARQUET_DIRECT_DECODE=1, Arrow's buffer pool"
-    pooled[0], pooled[-1] = 11, 29
-    assert int(pooled[0]) == 11 and int(pooled[-1]) == 29
-    monkeypatch.setenv(env.PARQUET_DIRECT_DECODE, "0")
-    assert id_buffer(count).flags.owndata, "numpy's when PARQUET_DIRECT_DECODE is off"
-    monkeypatch.delenv(env.PARQUET_DIRECT_DECODE, raising=False)
-    monkeypatch.setenv(env.ENCODER_HUGE_PAGES, "1")
-    monkeypatch.setattr(native_build, "mmap", _platform(mmap=_RefusedAdvice, MADV_HUGEPAGE=14))
-    refused = id_buffer(count)
-    assert refused.shape == (count,) and not refused.flags.owndata
-    refused[-1] = 7
-    assert int(refused[-1]) == 7
-    monkeypatch.setattr(native_build, "mmap", types.SimpleNamespace())
-    assert id_buffer(count).flags.owndata
-    monkeypatch.undo()
-    monkeypatch.setenv(env.ENCODER_HUGE_PAGES, "0")
-    monkeypatch.delenv(env.PARQUET_DIRECT_DECODE, raising=False)
-    assert id_buffer(count).flags.owndata
-
-
-def _refused_mapping(*_args, **_kwargs):
-    raise OSError(12, "Cannot allocate memory")
-
-
-def test_an_id_buffer_takes_plain_memory_where_the_mapping_is_refused(monkeypatch):
-    monkeypatch.setenv(env.ENCODER_HUGE_PAGES, "1")
-    monkeypatch.setattr(native_build, "mmap", _platform(mmap=_refused_mapping))
-    buffer = id_buffer(3 << 20)
-    assert buffer.flags.owndata and buffer.shape == (3 << 20,)
+    assert isinstance(owner, pa.Buffer), "from 2 MiB up, Arrow's buffer pool"
+    pooled[:] = np.arange(count, dtype=np.int32)
+    assert int(pooled[-1]) == count - 1 and int(pooled.sum(dtype=np.int64)) == count * (count - 1) // 2
+    assert id_buffer(count - 1).flags.owndata, "under 2 MiB, numpy's"
 
 
 if __name__ == "__main__":

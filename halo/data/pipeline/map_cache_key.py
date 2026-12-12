@@ -17,7 +17,6 @@ from transformers import ProcessorMixin
 
 from halo.log import warn_once
 from halo.model_loading.lazy_tokenizer import is_unmaterialized_lazy_tokenizer
-from halo.model_loading.tokenizer_backend import backend_content_signature
 
 logger = logging.getLogger(__name__)
 
@@ -29,10 +28,6 @@ _FIRST_PARTY_PREFIXES = (__name__.partition(".")[0] + ".", "scripts.")
 
 # In every cache name, since no third-party source is hashed: a transformers/TRL bump re-keys every map.
 _RENDER_LIBRARY_VERSIONS = f"tf{importlib.metadata.version('transformers')}-trl{importlib.metadata.version('trl')}"
-
-# Keywords that choose how a callable computes its rows, never which rows, left out of every key: a rank whose host
-# cannot build the C encoder names its cache as a rank that can.
-_BACKEND_KEYWORDS = frozenset({"byte_level_bpe_encoder"})
 
 # Anything else takes the one-time skip warning.
 _SCALAR_TYPES = (str, int, float, bool, type(None))
@@ -83,14 +78,16 @@ def _template_sig(chat_template: Any) -> str | None:
 def _tokenizer_content_sig(val: Any) -> str | None:
     """Content hash of what a tokenizer does to text: its fast backend's state minus the per-call keys, else its
     vocab. ``None`` when neither is readable, warned once per type when reading raised: the ``name_or_path``
-    fallback then misses the cache on every resume leg and reuses it across a same-path content change. A lazy
-    tokenizer not yet loaded keys on its ``tokenizer.json`` instead, so the key never loads it."""
+    fallback then misses the cache on every resume leg and reuses it across a same-path content change."""
     try:
         if is_unmaterialized_lazy_tokenizer(val):
             return val.halo_lazy_content_signature()
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
-            return backend_content_signature(val, backend.to_str())
+            state = json.loads(backend.to_str())
+            state.pop("padding", None)
+            state.pop("truncation", None)
+            return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
         get_vocab = getattr(val, "get_vocab", None)
         if callable(get_vocab):
             return hashlib.md5(json.dumps(sorted(get_vocab().items())).encode()).hexdigest()[:16]
@@ -180,12 +177,11 @@ def _scalar_collection_repr(val: Any) -> str | None:
 
 
 def kwargs_fingerprint(kwargs: dict) -> str:
-    """Tokenizers by identity, scalars and JSON-able collections by content, anything else by type name; a backend
-    keyword not at all."""
+    """Tokenizers by identity, scalars and JSON-able collections by content, anything else by type name."""
     if not kwargs:
         return ""
     parts = []
-    for key in sorted(kwargs.keys() - _BACKEND_KEYWORDS):
+    for key in sorted(kwargs):
         val = kwargs[key]
         try:
             tok_sig = _tokenizer_identity(val)
@@ -341,13 +337,14 @@ def map_cache_file_name(
     return f"cache-{hashlib.md5(cache_key.encode()).hexdigest()}.arrow"
 
 
-def transform_cache_name(operation_name: str, dataset: Dataset, cache_key_extras: dict | str, run_token: str) -> str:
+def transform_cache_name(operation_name: str, dataset: Dataset, cache_key_extras: dict, run_token: str) -> str:
     """Keyed like :func:`map_cache_file_name`. An input without the toolkit's stamp keys on ``run_token`` too: its file
-    paths name neither content nor an in-memory selection, so no later run may trust a match. ``cache_key_extras`` is
-    the extras, or their :func:`kwargs_fingerprint` taken before: the same name either way."""
+    paths name neither content nor an in-memory selection, so no later run may trust a match."""
     scope = "" if getattr(dataset, CACHE_KEY_ATTR, None) else f"_run{run_token}"
-    extras = cache_key_extras if isinstance(cache_key_extras, str) else kwargs_fingerprint(cache_key_extras)
-    key = f"{operation_name}_{dataset_identity_key(dataset)}_{extras}_{_RENDER_LIBRARY_VERSIONS}{scope}"
+    key = (
+        f"{operation_name}_{dataset_identity_key(dataset)}_{kwargs_fingerprint(cache_key_extras)}"
+        f"_{_RENDER_LIBRARY_VERSIONS}{scope}"
+    )
     return f"transform-{hashlib.md5(key.encode()).hexdigest()}"
 
 

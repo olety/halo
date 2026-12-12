@@ -5,11 +5,9 @@ import concurrent.futures
 import contextlib
 import functools
 import inspect
-import io
 import json
 import logging
 import os
-import pickle
 import shutil
 import types
 import uuid
@@ -36,7 +34,7 @@ from halo.data.pipeline.map_cache_key import (
 )
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
 from halo.data.sources.dataset_cache import publish_cached_download
-from halo.env import SCRATCH_TRANSFORM_IN_MEMORY, UNKEYED_SCRATCH_TRANSFORMS, env_int, fast_path_on
+from halo.env import env_int
 from halo.hardware import available_cpu_count, available_memory_bytes
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
@@ -47,8 +45,6 @@ logger = logging.getLogger(__name__)
 
 # Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
 _scratch_cache_dir: str | None = None
-# The running multi-worker maps that lend their callables to the workers this process forks, by cache name.
-_lending_maps: dict[str, "_PickledOnceCallable"] = {}
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
@@ -170,34 +166,9 @@ def reject_self_capturing_fn(func: Callable, num_proc: int | None, operation: st
         )
 
 
-def _pickle_map_callable(fn: Callable) -> bytes:
-    """``fn`` as the bytes every task of a lending map carries: the C pickler's, under the pool pickler's protocol and
-    reducers (``ForkingPickler.register``), where it can pickle ``fn``; else the pool pickler's own, dill, which also
-    pickles a closure or lambda by value. The pool's unpickler reads both."""
-    pool_pickler = ForkingPickler(io.BytesIO())
-    buffer = io.BytesIO()
-    pickler = pickle.Pickler(buffer, protocol=pool_pickler.proto)
-    pickler.dispatch_table = pool_pickler.dispatch_table
-    try:
-        pickler.dump(fn)
-    except (pickle.PicklingError, AttributeError, TypeError) as exc:
-        target = fn.func if isinstance(fn, functools.partial) else fn
-        name = getattr(target, "__qualname__", type(target).__name__)
-        logger.info(f"Pickling the map callable {name} with dill, which is slower: the C pickler refused it ({exc}).")
-        return bytes(ForkingPickler.dumps(fn))
-    return buffer.getvalue()
-
-
 def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
     """The bare callable a :class:`_PickledOnceCallable` pickled; ``cache_key`` only enters the fingerprint."""
     return ForkingPickler.loads(payload)
-
-
-def _load_lent_map_callable(payload: bytes, cache_key: str) -> Callable:
-    """The callable of the map lending under ``cache_key``, whose task this is, in a worker forked while it lends;
-    else ``payload``'s."""
-    lender = _lending_maps.get(cache_key)
-    return lender._fn if lender is not None else ForkingPickler.loads(payload)
 
 
 class _PickledOnceCallable:
@@ -205,11 +176,9 @@ class _PickledOnceCallable:
     about a second each for a captured tokenizer. ``cache_key`` rides along so the fingerprint ``datasets`` takes of
     the bytes, which hold no helper's source, changes with the cache name."""
 
-    def __init__(self, fn: Callable, fn_kwargs: dict | None, cache_key: str, lendable: bool = False):
+    def __init__(self, fn: Callable, fn_kwargs: dict | None, cache_key: str):
         self._fn = functools.partial(fn, **fn_kwargs) if fn_kwargs else fn
         self._cache_key = cache_key
-        self._lendable = lendable
-        self._lending = False
         self._payload: bytes | None = None
 
     def __call__(self, *args, **kwargs):
@@ -217,27 +186,8 @@ class _PickledOnceCallable:
 
     def __reduce__(self):
         if self._payload is None:
-            # dill and the C pickler rebuild some callables differently (an ndarray subclass's attributes, a class
-            # defined in __main__): only a callable whose state survives a fork, which a lending map holds, takes the
-            # faster C pickler; any other keeps the bytes of the pickler the pool's task queue uses.
-            self._payload = _pickle_map_callable(self._fn) if self._lendable else bytes(ForkingPickler.dumps(self._fn))
-        load = _load_lent_map_callable if self._lending else _load_map_callable
-        return load, (self._payload, self._cache_key)
-
-    @contextlib.contextmanager
-    def lent_to_forked_workers(self):
-        """For its block, a worker forked from this process takes this callable instead of unpickling it, unless a
-        map running alongside lends under the same cache name: this map's workers then unpickle theirs."""
-        # One atomic call claims the name, so of two maps only the claimant sends tasks that take a loan and clears it.
-        if _lending_maps.setdefault(self._cache_key, self) is not self:
-            yield
-            return
-        self._lending = True
-        try:
-            yield
-        finally:
-            self._lending = False
-            del _lending_maps[self._cache_key]
+            self._payload = bytes(ForkingPickler.dumps(self._fn))
+        return _load_map_callable, (self._payload, self._cache_key)
 
 
 def _remove_columns_by_split(
@@ -284,7 +234,6 @@ def _cached_map_or_filter(
     num_proc: int,
     op_kwargs: dict,
     cache_key_extras: dict | None = None,
-    lend_to_forked_workers: bool = False,
 ) -> Dataset | DatasetDict:
     """Shared body of the map and filter seams, so they cannot drift on which kwargs they refuse, which callables they
     reject or what enters the cache name."""
@@ -301,11 +250,8 @@ def _cached_map_or_filter(
     cache_file_name = map_cache_file_name(operation, fn, dataset, desc, op_kwargs, cache_key_extras=cache_key_extras)
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.
-    lending = contextlib.nullcontext()
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
-        fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name, lend_to_forked_workers)
-        if lend_to_forked_workers:
-            lending = fn.lent_to_forked_workers()
+        fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
 
     run_operation = getattr(dataset, operation)
     if operation == "map" and isinstance(dataset, DatasetDict):
@@ -314,14 +260,13 @@ def _cached_map_or_filter(
             run_operation = functools.partial(_map_with_columns_by_split, dataset)
             op_kwargs = {**op_kwargs, "remove_columns": by_split}
 
-    with lending:
-        return coordinated_dataset_operation(
-            lambda **kwargs: run_operation(fn, desc=desc, **op_kwargs, **kwargs),
-            dataset=dataset,
-            operation_name=operation_name,
-            num_proc=num_proc,
-            cache_file_name=cache_file_name,
-        )
+    return coordinated_dataset_operation(
+        lambda **kwargs: run_operation(fn, desc=desc, **op_kwargs, **kwargs),
+        dataset=dataset,
+        operation_name=operation_name,
+        num_proc=num_proc,
+        cache_file_name=cache_file_name,
+    )
 
 
 def coordinated_map(
@@ -330,18 +275,11 @@ def coordinated_map(
     desc: str | None = None,
     num_proc: int = DATASET_NUM_PROC,
     cache_key_extras: dict | None = None,
-    *,
-    lend_to_forked_workers: bool = False,
     **map_kwargs,
 ) -> Dataset | DatasetDict:
     """COLLECTIVE: a deterministically-cached ``dataset.map``; ``cache_key_extras`` keys the output-affecting tunables
-    the function's source and closure do not show. ``lend_to_forked_workers`` hands a forked worker the callable
-    itself, not an unpickled copy, and pickles it with the C pickler, for a callable whose state survives a fork, keeps
-    no state from one batch to the next, and whose cache name fixes its output: while another map lends under the same
-    name, this map's workers unpickle theirs."""
-    return _cached_map_or_filter(
-        "map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras, lend_to_forked_workers
-    )
+    the function's source and closure do not show."""
+    return _cached_map_or_filter("map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras)
 
 
 def coordinated_filter(
@@ -428,10 +366,8 @@ def coordinated_dataset_operation(
 
 
 def transform_takes_key() -> bool:
-    """Whether a coordinated transform here is named by a content key: everywhere but a single-process
-    :func:`scratch_dataset_maps` block, whose rows no later run and no other rank reads (``HALO_UNKEYED_SCRATCH_TRANSFORMS``
-    off keys those too)."""
-    return _scratch_cache_dir is None or is_multi_rank_run() or not fast_path_on(UNKEYED_SCRATCH_TRANSFORMS)
+    """Whether a coordinated transform takes a content key: everywhere except a single-process scratch scope."""
+    return _scratch_cache_dir is None or is_multi_rank_run()
 
 
 @contextlib.contextmanager
@@ -459,41 +395,7 @@ def scratch_dataset_maps(staging_dir: str):
             logger.warning(f"Could not remove the dataset-preparation staging directory {staging_dir}: {exc}")
 
 
-def save_to_disk_on_threads(dataset: Dataset, path: str, num_shards: int) -> None:
-    """Write ``dataset`` into ``path`` as ``dataset.save_to_disk(path, num_shards=num_shards)`` writes it, the same
-    files byte for byte, with each shard on its own thread: pyarrow releases the GIL while it copies and writes, and
-    no process is spawned. A shard is a slice of the dataset's table, cut where ``Dataset.shard(contiguous=True)``
-    cuts it; a dataset with an indices mapping is saved by ``save_to_disk`` itself."""
-    if dataset._indices is not None:
-        dataset.save_to_disk(path, num_shards=num_shards)
-        return
-    table, features = dataset.data.table, dataset.features
-    rows, longer = divmod(len(dataset), num_shards)
-    starts = [index * rows + min(index, longer) for index in range(num_shards + 1)]
-    names = [f"data-{index:05d}-of-{num_shards:05d}.arrow" for index in range(num_shards)]
-    state_keys = ("_fingerprint", "_format_columns", "_format_kwargs", "_format_type", "_output_all_columns")
-    state = {key: vars(dataset)[key] for key in state_keys}
-    state["_split"] = None if dataset.split is None else str(dataset.split)
-    state["_data_files"] = [{"filename": name} for name in names]
-    # datasets' own asdict, which leaves out the fields at their defaults.
-    info = asdict(dataset.info)
-    os.makedirs(path, exist_ok=True)
-    with concurrent.futures.ThreadPoolExecutor(num_shards, thread_name_prefix="shard-writer") as pool:
-        writes = [
-            pool.submit(_write_shard, table.slice(start, end - start), features, os.path.join(path, name))
-            for start, end, name in zip(starts[:-1], starts[1:], names, strict=True)
-        ]
-        for write in writes:
-            write.result()
-    with open(os.path.join(path, datasets.config.DATASET_STATE_JSON_FILENAME), "w", encoding="utf-8") as handle:
-        json.dump(state, handle, indent=2, sort_keys=True)
-    with open(os.path.join(path, datasets.config.DATASET_INFO_FILENAME), "w", encoding="utf-8") as handle:
-        # Only the first level sorted, as datasets writes it: a deeper sort would reorder nested features' fields.
-        json.dump({key: info[key] for key in sorted(info)}, handle, indent=2)
-
-
 def _write_shard(part: pa.Table, features: datasets.Features, path: str) -> None:
-    """One shard file, written in datasets' own batches by datasets' own writer."""
     writer = ArrowWriter(features=features, path=path, embed_local_files=True)
     batch = datasets.config.DEFAULT_MAX_BATCH_SIZE
     try:
@@ -504,39 +406,60 @@ def _write_shard(part: pa.Table, features: datasets.Features, path: str) -> None
         writer.close()
 
 
+def save_to_disk_on_threads(dataset: Dataset, path: str, num_shards: int) -> None:
+    """Write ``dataset`` into ``path`` in ``num_shards`` parallel Arrow shard files on threads."""
+    if dataset._indices is not None:
+        dataset.save_to_disk(path, num_shards=num_shards)
+        return
+    table, features = dataset.data.table, dataset.features
+    rows, longer = divmod(len(dataset), num_shards)
+    starts = [i * rows + min(i, longer) for i in range(num_shards + 1)]
+    names = [f"data-{i:05d}-of-{num_shards:05d}.arrow" for i in range(num_shards)]
+    state_keys = ("_fingerprint", "_format_columns", "_format_kwargs", "_format_type", "_output_all_columns")
+    state = {k: vars(dataset)[k] for k in state_keys}
+    state["_split"] = None if dataset.split is None else str(dataset.split)
+    state["_data_files"] = [{"filename": name} for name in names]
+    info = asdict(dataset.info)
+    os.makedirs(path, exist_ok=True)
+    with concurrent.futures.ThreadPoolExecutor(num_shards, thread_name_prefix="shard-writer") as pool:
+        writes = [
+            pool.submit(_write_shard, table.slice(a, b - a), features, os.path.join(path, name))
+            for a, b, name in zip(starts[:-1], starts[1:], names, strict=True)
+        ]
+        for write in writes:
+            write.result()
+    with open(os.path.join(path, datasets.config.DATASET_STATE_JSON_FILENAME), "w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=2, sort_keys=True)
+    with open(os.path.join(path, datasets.config.DATASET_INFO_FILENAME), "w", encoding="utf-8") as handle:
+        json.dump({k: info[k] for k in sorted(info)}, handle, indent=2)
+
+
 def coordinated_dataset_transform(
     dataset: Dataset,
     transform: Callable[[], Dataset],
     operation_name: str,
-    cache_key_extras: dict | str | Callable[[], dict | str],
+    cache_key_extras: dict | Callable[[], dict],
     *,
     write_shards: int = 1,
     hold_in_memory: bool = False,
 ) -> Dataset:
-    """COLLECTIVE: run a transform that cannot take a cache file (TRL's ``_prepare_dataset``, whose maps key random
-    fingerprints) once per filesystem scope, publishing it for other ranks and later runs. ``transform`` runs on the
-    load rank alone, so it issues no collective. Above 1, ``write_shards`` writes the result as that many files (at
-    most one per row) on as many threads. ``cache_key_extras``: the extras, or their fingerprint taken before
-    (:func:`transform_cache_name`), or a callable returning either, called only where the transform takes a key
-    (:func:`transform_takes_key`); elsewhere it is named afresh. Where it takes none and ``hold_in_memory`` (a caller
-    that needs no files), a result held in memory that :func:`memory_holds` is returned as it is, unwritten
-    (``HALO_SCRATCH_TRANSFORM_IN_MEMORY``); otherwise that result is written as any other."""
+    """COLLECTIVE: run a transform once per filesystem scope, publishing it for other ranks and later runs. Inside a
+    single-process scratch scope, returns ``transform()`` directly in memory when ``hold_in_memory`` and it fits."""
     run_token = broadcast_from_rank0(uuid.uuid4().hex)
     if transform_takes_key():
         extras = cache_key_extras() if callable(cache_key_extras) else cache_key_extras
         name = transform_cache_name(operation_name, dataset, extras, run_token)
     else:
         name = f"transform-{run_token}"
-        if hold_in_memory and fast_path_on(SCRATCH_TRANSFORM_IN_MEMORY):
+        if hold_in_memory:
             made = transform()
             if memory_holds(made):
                 stamp_cache_key(made, name)
                 return made
-            transform = functools.partial(_made, made)
+            transform = lambda: made  # noqa: E731
     target = os.path.join(ensure_cache_dir(), name)
 
     def prepare_into(tmp_path: str) -> None:
-        # Named like the publish's own temp dirs, so its stale-publish reaper collects one a crash left.
         with scratch_dataset_maps(f"{target}.tmp-{uuid.uuid4().hex}"):
             transformed = transform()
             num_shards = min(write_shards, len(transformed))
@@ -561,22 +484,15 @@ def coordinated_dataset_transform(
     return result
 
 
-# The share of the memory still available that rows held in memory, unwritten, may take: the rest stays for the work
-# after them.
 _HELD_MEMORY_SHARE = 4
 
 
 def memory_holds(dataset: Dataset) -> bool:
-    """Whether ``dataset``'s rows may stay in memory, unwritten: held in memory (no cache file, no indices mapping) and
-    at most a quarter of the memory still available."""
+    """Whether ``dataset`` is in memory (no cache files or indices) and fits within a quarter of available RAM."""
     if dataset.cache_files or dataset._indices is not None:
         return False
     available = available_memory_bytes()
     return available is not None and dataset.data.nbytes <= available // _HELD_MEMORY_SHARE
-
-
-def _made(dataset: Dataset) -> Dataset:
-    return dataset
 
 
 def coordinated_map_and_filter(

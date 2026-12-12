@@ -17,7 +17,6 @@ from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, Sha
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
 from halo.data.vlm_detection import carried_image_columns
-from halo.env import ARTIFACT_HARDLINKS, fast_path_on
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 
 logger = logging.getLogger(__name__)
@@ -133,9 +132,6 @@ def _tokenize_splits(
     for split, split_data in splits.items():
         if split_data is None:
             continue
-        # Packed on a pack pool with its memory file, the tokenized rows stay in memory, unwritten, and reach its workers
-        # through the file (encoded straight into it with HALO_PACK_POOL_MEMORY_FILE); otherwise they stay in cache
-        # files: an unpacked artifact is made from them and the pack reads them by path.
         held = config.pack_sequences and pack_pool_holds_rows()
         allocate = find_pack_pool_allocator() if held else None
         tokenize = (
@@ -193,7 +189,7 @@ def _write_artifact(
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
-        save_dataset_dict(DatasetDict(splits), output_dir, link=fast_path_on(ARTIFACT_HARDLINKS))
+        save_dataset_dict(DatasetDict(splits), output_dir)
 
     write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
     logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")

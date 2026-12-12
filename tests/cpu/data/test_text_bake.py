@@ -3,7 +3,6 @@
 (``build_text_row_processor``, ``is_valid_example``). Rows, order and column types match at one and several map
 workers, and through packing across its 1,000-row batches."""
 
-import contextlib
 import functools
 import logging
 import pickle
@@ -12,7 +11,6 @@ import pytest
 from datasets import Dataset, Features, LargeList, List, Value
 from transformers import PreTrainedTokenizerFast
 
-import halo.data.pipeline.coordinated_map as coordination
 from halo.data.pipeline import text_rows
 from halo.data.pipeline.coordinated_map import coordinated_pack
 from halo.data.pipeline.rejected_rows import is_valid_example
@@ -118,44 +116,6 @@ def test_the_text_bake_writes_the_per_row_rows(
         assert baked == coordinated_pack(reference, seq_length=max_length, num_proc=num_proc).with_format("arrow")[:]
 
 
-def test_a_batch_splits_into_runs_within_the_character_budget_and_a_longer_text_alone():
-    chunks = list(text_rows._character_bounded_chunks(["ab", "cd", "e", "fghijk", "l", "mn"], 5))
-    assert chunks == [["ab", "cd", "e"], ["fghijk"], ["l", "mn"]]
-    assert list(text_rows._character_bounded_chunks([], 5)) == []
-
-
-def test_the_text_map_encodes_each_run_within_the_budget_in_one_call_and_no_text_in_none(monkeypatch):
-    calls = []
-
-    def recording_encode(tokenizer, texts):
-        calls.append(list(texts))
-        return encode_texts(tokenizer, texts)
-
-    monkeypatch.setattr(text_rows, "encode_texts", recording_encode)
-    monkeypatch.setattr(text_rows, "_ENCODE_CHARACTER_BUDGET", 5)
-    process = text_rows.build_text_batch_processor(_word_level_tokenizer(), max_length=8)
-    rows = process({"text": ["w1 w2", "w3", "", None, "w4 w5 w6"]})
-    assert calls == [["w1 w2"], ["w3"], ["w4 w5 w6"]]
-    assert rows.column("input_ids").to_pylist() == [[3, 4, 1], [5, 1], [6, 7, 8, 1]]
-    process({"text": ["", None]})
-    assert len(calls) == 3
-
-
-@pytest.mark.parametrize("num_proc", [1, 3])
-def test_a_bake_encoding_in_chunks_writes_the_per_row_rows_and_reports_the_rest(caplog, monkeypatch, num_proc):
-    """Every kit batch is over the character budget; here every batch is, and some texts alone are."""
-    caplog.set_level(logging.INFO, logger="halo.data.pipeline.rejected_rows")
-    monkeypatch.setattr(text_rows, "_ENCODE_CHARACTER_BUDGET", 16)
-    tokenizer = _word_level_tokenizer()
-    texts = _texts()
-    assert max(len(text) for text in texts if text) > 16
-    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=4, num_proc=num_proc)
-    tokenized = tokenize_dataset(Dataset.from_dict({"text": texts}), tokenizer, config)
-    expected = _per_row_rows(tokenizer, texts, 4, True, False)
-    assert list(tokenized["input_ids"]) == expected
-    assert f"Filtered out {len(texts) - len(expected)}/{len(texts)} examples" in caplog.text
-
-
 # A source column named like an output column, per case: its name, values and type.
 _SHADOWING_COLUMNS = {
     "int64-lists": ("input_ids", [[5], [6], [7]], List(Value("int64"))),
@@ -237,19 +197,6 @@ def test_a_source_or_tokenizer_the_batch_map_does_not_take_gets_the_per_row_rows
     assert "Tokenizing train per row: " in caplog.text
 
 
-def test_a_stock_fast_tokenizer_with_ids_past_int32_keeps_the_per_row_map(caplog, monkeypatch):
-    """The batch map's int32 column would refuse such an id, which the per-row writer widens to int64. transformers
-    takes gigabytes to wrap a vocabulary reaching 2**31, so this tokenizer only reports one."""
-    caplog.set_level(logging.INFO, logger="halo.data.preprocessed.tokenization")
-    tokenizer = _word_level_tokenizer()
-    vocabulary = {**tokenizer.get_vocab(), "w-wide": 2**31}
-    monkeypatch.setattr(tokenizer, "get_vocab", lambda: vocabulary)
-    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=8, num_proc=1)
-    tokenized = tokenize_dataset(Dataset.from_dict({"text": ["w1 w2", "", "w3"]}), tokenizer, config)
-    assert "Tokenizing train per row: its vocabulary holds ids past int32" in caplog.text
-    assert list(tokenized["input_ids"]) == [[3, 4, 1], [5, 1]]
-
-
 def test_a_bake_through_a_tokenizer_that_is_not_stock_fast_says_it_maps_per_row(caplog):
     caplog.set_level(logging.INFO, logger="halo.data.preprocessed.tokenization")
     config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=8)
@@ -257,7 +204,7 @@ def test_a_bake_through_a_tokenizer_that_is_not_stock_fast_says_it_maps_per_row(
     assert "per row: _ScalarTokenizer is not a stock fast tokenizer" in caplog.text
     caplog.clear()
     tokenize_dataset(Dataset.from_dict({"text": ["w1 w2"]}), _word_level_tokenizer(), config)
-    assert "per row" not in caplog.text
+    assert "per row: no C encoder" in caplog.text
 
 
 class _RebuiltOnUnpickle(PreTrainedTokenizerFast):
@@ -287,27 +234,6 @@ def test_workers_of_a_tokenizer_rebuilt_on_unpickling_encode_with_the_rebuilt_on
 
     assert list(tokenized["input_ids"]) == _per_row_rows(unpickled, texts, 8, True, False)
     assert "per row: _RebuiltOnUnpickle is not a stock fast tokenizer" in caplog.text
-
-
-@pytest.mark.parametrize(
-    ("build_tokenizer", "lends"), [(_word_level_tokenizer, True), (_ScalarTokenizer, False)], ids=["batch", "per-row"]
-)
-def test_a_multi_worker_text_bake_lends_its_callable_to_its_workers_only_from_the_batch_map(
-    monkeypatch, build_tokenizer, lends
-):
-    lent = []
-    lent_to_forked_workers = coordination._PickledOnceCallable.lent_to_forked_workers
-
-    @contextlib.contextmanager
-    def recording(self):
-        lent.append(self._cache_key)
-        with lent_to_forked_workers(self):
-            yield
-
-    monkeypatch.setattr(coordination._PickledOnceCallable, "lent_to_forked_workers", recording)
-    config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=8, num_proc=2)
-    tokenize_dataset(Dataset.from_dict({"text": _texts()}), build_tokenizer(), config)
-    assert len(lent) == lends
 
 
 @pytest.mark.parametrize("num_proc", [1, 2])

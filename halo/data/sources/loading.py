@@ -39,7 +39,7 @@ from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
-from halo.env import PARQUET_IN_MEMORY, fast_path_on
+from halo.env import PARQUET_IN_MEMORY, env_flag
 from halo.hardware import available_cpu_count, available_memory_bytes
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
@@ -125,46 +125,33 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
 
 
 def load_parquet_in_memory(path: str, *, columns: Sequence[str] | None = None) -> DatasetDict | None:
-    """COLLECTIVE: a local parquet file whose columns all hold strings, numbers or booleans, and whose uncompressed
-    size fits :data:`_IN_MEMORY_PARQUET_SHARE` of the memory available, read into memory as its ``train`` split, where
-    every rank can read it so and its decoded columns stay within that share; else None. Fingerprinted and cache-stamped by rank 0's real path, size and times, so
-    every rank and run keys it alike. A multi-process map reads it through :func:`file_backed`, written to a file.
-    When ``columns`` names a strict subset of the schema and no guard-sensitive column is present, only those columns
-    are decoded. Its string columns are decoded on every CPU the process may use (:func:`available_cpu_count`), as the
-    native steps before a bake are: nothing else runs then."""
+    """COLLECTIVE: read a local plain-column Parquet file into memory when it fits ``_IN_MEMORY_PARQUET_SHARE``."""
     source_type, _bucket, key = parse_dataset_source(path)
     local, budget, selected = "", None, None
-    on = fast_path_on(PARQUET_IN_MEMORY)
+    on = env_flag(PARQUET_IN_MEMORY, default=True)
     if on and source_type == "local" and data_file_builder(key) == "parquet" and os.path.isfile(key):
         metadata, stat = pq.read_metadata(key), os.stat(key)
         arrow_schema = metadata.schema.to_arrow_schema()
         names = arrow_schema.names
         if (
             columns is not None
-            and len(columns) < len(names)
+            and len(names) == metadata.num_columns
+            and len(set(columns)) == len(columns) < len(names)
             and all(name in names for name in columns)
             and not (set(names) & _PRUNE_BLOCKED_COLUMNS)
         ):
             selected = tuple(columns)
-        indices = (
-            [arrow_schema.get_field_index(name) for name in selected]
-            if selected is not None
-            else range(metadata.num_columns)
-        )
+        indices = [arrow_schema.get_field_index(name) for name in selected] if selected is not None else range(metadata.num_columns)
         uncompressed = (
-            sum(
-                metadata.row_group(group).column(index).total_uncompressed_size
-                for group in range(metadata.num_row_groups)
-                for index in indices
-            )
+            sum(metadata.row_group(g).column(i).total_uncompressed_size for g in range(metadata.num_row_groups) for i in indices)
             if selected is not None
-            else sum(metadata.row_group(group).total_byte_size for group in range(metadata.num_row_groups))
+            else sum(metadata.row_group(g).total_byte_size for g in range(metadata.num_row_groups))
         )
-        types = [arrow_schema.field(index).type for index in indices]
         available = available_memory_bytes()
         budget = None if available is None else int(_IN_MEMORY_PARQUET_SHARE * available)
-        fits = budget is None or uncompressed <= budget
-        if fits and all(any(plain(t) for plain in _PLAIN_TYPES) for t in types):
+        if (budget is None or uncompressed <= budget) and all(
+            any(plain(arrow_schema.field(i).type) for plain in _PLAIN_TYPES) for i in indices
+        ):
             identity = f"{os.path.realpath(key)}|{stat.st_size}|{stat.st_mtime_ns}|{stat.st_ctime_ns}"
             if selected is not None:
                 identity += f"|cols={','.join(selected)}"

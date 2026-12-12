@@ -161,94 +161,17 @@ def env_pinned(name: str, value: str) -> Iterator[None]:
             os.environ[name] = previous
 
 
-# The data preparation's fast paths, one switch per method, so each can be timed alone. Each is on unless its variable
-# reads false (`0`, `false`, `no`, `off`); off, the path it replaced runs, as for an input the fast path's own gate
-# refuses, and the rows come out the same: a switch changes the time, never the output.
+# Data-preparation fast-path switches, one per kept module, default on (``0`` falls back to stock Halo).
 PARQUET_IN_MEMORY = "HALO_PARQUET_IN_MEMORY"
 PARQUET_C_DECODER = "HALO_PARQUET_C_DECODER"
 GC_PAUSE = "HALO_GC_PAUSE"
-GC_FREEZE = "HALO_GC_FREEZE"
 LAZY_TOKENIZER = "HALO_LAZY_TOKENIZER"
-ENCODER_EARLY_COMPILE = "HALO_ENCODER_EARLY_COMPILE"
-ENCODER_PREBUILD = "HALO_ENCODER_PREBUILD"
+BPE_MODEL_JSON = "HALO_BPE_MODEL_JSON"
 BYTE_LEVEL_BPE = "HALO_BYTE_LEVEL_BPE"
 GEMMA_SPM_BPE = "HALO_GEMMA_SPM_BPE"
-GEMMA_PIECE_CACHE = "HALO_GEMMA_PIECE_CACHE"
-GEMMA_PAIR_BARRIERS = "HALO_GEMMA_PAIR_BARRIERS"
-BYTE_LEVEL_BPE_WORD_CACHE = "HALO_BYTE_LEVEL_BPE_WORD_CACHE"
-BYTE_LEVEL_BPE_NFC_CHECK = "HALO_BYTE_LEVEL_BPE_NFC_CHECK"
-NATIVE_COMPILE_UNITS = "HALO_NATIVE_COMPILE_UNITS"
-BPE_MODEL_JSON = "HALO_BPE_MODEL_JSON"
-TOKENIZER_SIGNER_PROCESS = "HALO_TOKENIZER_SIGNER_PROCESS"
-TEXT_BATCH_MAP = "HALO_TEXT_BATCH_MAP"
 TEXT_BAKE_ONE_CALL = "HALO_TEXT_BAKE_ONE_CALL"
-BAKE_WRITE_SHARDS = "HALO_BAKE_WRITE_SHARDS"
-EARLY_CACHE_KEY = "HALO_EARLY_CACHE_KEY"
-UNKEYED_SCRATCH_TRANSFORMS = "HALO_UNKEYED_SCRATCH_TRANSFORMS"
-SCRATCH_TRANSFORM_IN_MEMORY = "HALO_SCRATCH_TRANSFORM_IN_MEMORY"
 ARTIFACT_HARDLINKS = "HALO_ARTIFACT_HARDLINKS"
 PACK_POOL = "HALO_PACK_POOL"
-PACK_POOL_LATE_FORK = "HALO_PACK_POOL_LATE_FORK"
-PACK_POOL_EARLY_WORKERS = "HALO_PACK_POOL_EARLY_WORKERS"
-PACK_POOL_HELD_ROWS = "HALO_PACK_POOL_HELD_ROWS"
-PACK_POOL_STOP_EARLY = "HALO_PACK_POOL_STOP_EARLY"
-PACK_POOL_GC_FREEZE = "HALO_PACK_POOL_GC_FREEZE"
-FAST_PATH_SWITCHES = (
-    PARQUET_IN_MEMORY,
-    PARQUET_C_DECODER,
-    GC_PAUSE,
-    GC_FREEZE,
-    LAZY_TOKENIZER,
-    ENCODER_EARLY_COMPILE,
-    ENCODER_PREBUILD,
-    BYTE_LEVEL_BPE,
-    GEMMA_SPM_BPE,
-    GEMMA_PIECE_CACHE,
-    GEMMA_PAIR_BARRIERS,
-    BYTE_LEVEL_BPE_WORD_CACHE,
-    BYTE_LEVEL_BPE_NFC_CHECK,
-    NATIVE_COMPILE_UNITS,
-    BPE_MODEL_JSON,
-    TOKENIZER_SIGNER_PROCESS,
-    TEXT_BATCH_MAP,
-    TEXT_BAKE_ONE_CALL,
-    BAKE_WRITE_SHARDS,
-    EARLY_CACHE_KEY,
-    UNKEYED_SCRATCH_TRANSFORMS,
-    SCRATCH_TRANSFORM_IN_MEMORY,
-    ARTIFACT_HARDLINKS,
-    PACK_POOL,
-    PACK_POOL_LATE_FORK,
-    PACK_POOL_EARLY_WORKERS,
-    PACK_POOL_HELD_ROWS,
-    PACK_POOL_STOP_EARLY,
-    PACK_POOL_GC_FREEZE,
-)
-_switched_off: set[str] = set()
-
-
-def fast_path_on(switch: str) -> bool:
-    """Whether the data-preparation fast path ``switch`` (one of :data:`FAST_PATH_SWITCHES`) runs: its variable unset or
-    true. The first time a switch reads off, it is logged at INFO."""
-    if switch not in FAST_PATH_SWITCHES:
-        raise ValueError(f"{switch} is not a fast-path switch: {', '.join(FAST_PATH_SWITCHES)}")
-    on = env_flag(switch, default=True)
-    if not on and switch not in _switched_off:
-        _switched_off.add(switch)
-        logger.info(f"{switch} is off: its fast path gives way to the path it replaced.")
-    return on
-
-
-# Off unless set true, and not a fast-path switch: the C encoders' id buffers as huge-page mappings
-# (``native_build.id_buffer``). On or off, the rows come out the same.
-ENCODER_HUGE_PAGES = "HALO_ENCODER_HUGE_PAGES"
-# Off unless set true, and not a fast-path switch: 5-unit parallel header-minimal ``parquet_strings_direct.c``,
-# raw-text column pruning, L2-windowed direct Snappy streaming into Arrow buffers, and Arrow buffer pool for
-# 2 MiB+ encoder id buffers (``native_build.id_buffer``). Off, the exact 1571861c path runs.
-PARQUET_DIRECT_DECODE = "HALO_PARQUET_DIRECT_DECODE"
-# Not a fast-path switch: the bake's tokenized rows encoded straight into the memory file the pack pool's workers map
-# (``bake_pack_pool``); unset, where a fresh page of one fills fast on the host. On or off, the rows come out the same.
-PACK_POOL_MEMORY_FILE = "HALO_PACK_POOL_MEMORY_FILE"
 
 
 # Toolkit scratch only (HF caches follow HF_HOME); ``or`` stops an exported-empty value resolving against the cwd.

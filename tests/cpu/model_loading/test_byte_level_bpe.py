@@ -6,16 +6,13 @@ a Gemma tokenizer handed to the Gemma encoder, and the warning that keeps the Ru
 import itertools
 import json
 import logging
-import mmap
 import os
 import pickle
 import random
 import shutil
-import signal
 import string
 import subprocess
 import threading
-import time
 import unicodedata
 from pathlib import Path
 
@@ -26,13 +23,10 @@ from datasets import Dataset
 from tokenizers import Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors, trainers
 from transformers import PreTrainedTokenizerFast
 
-from halo import env
-from halo.data.pipeline import text_rows
-from halo.data.pipeline.map_cache_key import map_cache_file_name, stamp_cache_key, transform_cache_name
 from halo.data.preprocessed import tokenization
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
-from halo.model_loading import byte_level_bpe, gemma_spm_bpe, native_build, tokenizer_backend
+from halo.model_loading import byte_level_bpe, gemma_spm_bpe, native_build
 from halo.model_loading.bpe_model_json import bpe_model_from_spec, parse_bpe_model
 from halo.model_loading.byte_level_bpe import resolve_byte_level_bpe_encoder
 from halo.model_loading.gemma_spm_bpe import GemmaSpmEncoder
@@ -292,15 +286,6 @@ def test_truncation_and_padding_set_on_the_backend_leave_the_ids_alike(tokenizer
     assert _rows(resolve_byte_level_bpe_encoder(configured), texts) == encode_texts(tokenizer, texts)
 
 
-def test_the_batch_writes_its_declared_id_type_through_the_encoder(tokenizer, encoder):
-    batch = {"text": _fuzz(200, seed=5)}
-    value_types = {"input_ids": "int64", "attention_mask": "int8"}
-    args = {"tokenizer": tokenizer, "text_field": "text", "eos": [tokenizer.eos_token_id], "cap": 8}
-    rust = text_rows._tokenize_text_batch(batch, **args, value_types=value_types)
-    native = text_rows._tokenize_text_batch(batch, **args, value_types=value_types, byte_level_bpe_encoder=encoder)
-    assert native == rust
-
-
 def test_an_encoder_refuses_a_tokenizer_whose_added_tokens_changed(tokenizer):
     changed = load_cached_tokenizer(QWEN3_0_6B)
     encoder = resolve_byte_level_bpe_encoder(changed)
@@ -308,14 +293,6 @@ def test_an_encoder_refuses_a_tokenizer_whose_added_tokens_changed(tokenizer):
     assert encode_texts(changed, ["say hello"]) != encode_texts(tokenizer, ["say hello"])
     with pytest.raises(RuntimeError, match="added tokens changed after its C encoder was built"):
         _rows(encoder, ["say hello"])
-
-
-def test_the_map_cache_name_is_the_same_with_and_without_the_encoder(tokenizer, encoder):
-    native = text_rows.build_text_batch_processor(tokenizer, max_length=16, byte_level_bpe_encoder=encoder)
-    rust = text_rows.build_text_batch_processor(tokenizer, max_length=16)
-    assert native.keywords["byte_level_bpe_encoder"] is not None and rust.keywords["byte_level_bpe_encoder"] is None
-    source = Dataset.from_dict({"text": ["a"]})
-    assert map_cache_file_name("map", native, source, None, {}) == map_cache_file_name("map", rust, source, None, {})
 
 
 def _prebuild(tokenizer):
@@ -342,52 +319,6 @@ def test_a_prebuilt_encoder_serves_only_its_own_unchanged_tokenizer(caplog):
     assert "its normalizer NFKC is neither NFC nor absent" in caplog.text
 
 
-def test_the_cache_name_signed_on_the_prebuild_thread_is_the_one_computed_without_it(monkeypatch):
-    signed, plain = load_cached_tokenizer(QWEN3_0_6B), load_cached_tokenizer(QWEN3_0_6B)
-    source = Dataset.from_dict({"text": ["a"]})
-    stamp_cache_key(source, "stamp")
-
-    def name(tokenizer):
-        return transform_cache_name("tokenizing train", source, {"tokenizer": tokenizer, "max_length": 16}, "run")
-
-    expected = name(plain)
-    _prebuild(signed)
-    byte_level_bpe.join_byte_level_bpe_prebuilds()
-    computed = []
-    content_signature = tokenizer_backend._content_signature
-
-    def counted(text):
-        computed.append(text)
-        return content_signature(text)
-
-    monkeypatch.setattr(tokenizer_backend, "_content_signature", counted)
-    assert name(signed) == expected and computed == []
-    for tokenizer in (signed, plain):
-        tokenizer.add_tokens(["hello"], special_tokens=True)
-    assert name(signed) == name(plain) != expected and len(computed) == 2
-
-
-def test_a_cache_name_asked_while_the_prebuild_signs_waits_for_its_signature(monkeypatch):
-    signed, plain = load_cached_tokenizer(QWEN3_0_6B), load_cached_tokenizer(QWEN3_0_6B)
-    source = Dataset.from_dict({"text": ["a"]})
-    stamp_cache_key(source, "stamp")
-
-    def name(tokenizer):
-        return transform_cache_name("tokenizing train", source, {"tokenizer": tokenizer, "max_length": 16}, "run")
-
-    expected = name(plain)
-    slow, computed = tokenizer_backend._parsed_content_signature, []
-    monkeypatch.setattr(tokenizer_backend, "_parsed_content_signature", lambda state: time.sleep(0.5) or slow(state))
-    content_signature = tokenizer_backend._content_signature
-    monkeypatch.setattr(
-        tokenizer_backend, "_content_signature", lambda text: computed.append(text) or content_signature(text)
-    )
-    _prebuild(signed)
-    assert resolve_byte_level_bpe_encoder(signed) is not None, "the encoder is taken before the signing ends"
-    assert name(signed) == expected and computed == [], "the cache name read the prebuild's signature"
-    byte_level_bpe.join_byte_level_bpe_prebuilds()
-
-
 def test_a_bake_through_the_c_encoder_reads_its_largest_id_not_the_vocabulary(monkeypatch):
     tokenizer = load_cached_tokenizer(QWEN3_0_6B)
     largest = max(tokenizer.get_vocab().values())
@@ -406,42 +337,6 @@ def test_an_added_token_id_past_int32_keeps_the_rust_backend():
     spec = json.loads(load_cached_tokenizer(QWEN3_0_6B).backend_tokenizer.to_str())
     spec["added_tokens"][0]["id"] = 2**31
     assert byte_level_bpe._unsupported_reason(spec) == "an added token's id is outside int32"
-
-
-class _UnhashableFastTokenizer(PreTrainedTokenizerFast):
-    """A fast tokenizer that cannot be a dictionary key, as a class defining ``__eq__`` alone."""
-
-    __hash__ = None
-
-
-def test_a_tokenizer_that_cannot_be_a_weak_key_gets_its_signature_computed(tokenizer):
-    unhashable = _UnhashableFastTokenizer(tokenizer_object=tokenizer.backend_tokenizer)
-    serialized = unhashable.backend_tokenizer.to_str()
-    with pytest.raises(TypeError):
-        tokenizer_backend.sign_backend_ahead(unhashable, serialized)
-    expected = tokenizer_backend._content_signature(serialized)
-    assert tokenizer_backend.backend_content_signature(unhashable, serialized) == expected
-    assert tokenizer_backend.backend_content_signature(1, serialized) == expected  # no weak reference to an int
-    source = Dataset.from_dict({"text": ["a"]})
-    stamp_cache_key(source, "stamp")
-    assert transform_cache_name("tokenizing train", source, {"tokenizer": unhashable}, "run")
-
-
-def test_a_child_forked_while_a_thread_holds_the_signature_lock_reads_signatures(tokenizer):
-    serialized = tokenizer.backend_tokenizer.to_str()
-    tokenizer_backend.sign_backend_ahead(tokenizer, serialized)
-    with tokenizer_backend._signed_ahead_lock:
-        child = os.fork()
-        if child == 0:
-            code = 1
-            try:
-                signal.alarm(20)  # a child stuck on the copied lock dies here instead of hanging the run
-                signature = tokenizer_backend.backend_content_signature(tokenizer, serialized)
-                code = 0 if signature == tokenizer_backend._content_signature(serialized) else 2
-            finally:
-                os._exit(code)
-    _, status = os.waitpid(child, 0)
-    assert os.waitstatus_to_exitcode(status) == 0, "the forked child could not read the signatures"
 
 
 def test_a_bake_that_takes_no_encoder_joins_the_prebuild_before_it_maps(tokenizer):
@@ -539,9 +434,7 @@ def test_the_text_bake_writes_the_rust_backend_rows_in_one_call_on_each_thread_c
     assert threads == [num_proc]
 
 
-def test_a_text_past_the_one_call_bound_bakes_through_the_map_with_the_encoder_and_a_warning(
-    tokenizer, encoder, monkeypatch, caplog
-):
+def test_a_text_past_the_one_call_bound_bakes_per_row_with_the_same_rows(tokenizer, encoder, monkeypatch, caplog):
     source = Dataset.from_dict({"text": _fuzz(1500, seed=17)})
     config = PreprocessingConfig(model_name_or_path="test/model", mode="text", max_length=16, num_proc=1)
     baked = tokenize_dataset(source, tokenizer, config).with_format("arrow")[:]
@@ -550,15 +443,11 @@ def test_a_text_past_the_one_call_bound_bakes_through_the_map_with_the_encoder_a
     monkeypatch.setattr(tokenization, "_ONE_CALL_BOUND", 3 * longest + 2)
     assert tokenization._one_call_reason(source, config, tokenizer) is None
     monkeypatch.setattr(tokenization, "_ONE_CALL_BOUND", 3 * longest + 1)
-    threads, encoded = _bakes_in_one_call(monkeypatch), []
-    encode = byte_level_bpe.ByteLevelBpeEncoder.encode_column
-    monkeypatch.setattr(
-        byte_level_bpe.ByteLevelBpeEncoder, "encode_column", lambda *a: encoded.append(a[-1]) or encode(*a)
-    )
-    with caplog.at_level(logging.WARNING, logger=tokenization.__name__):
+    threads = _bakes_in_one_call(monkeypatch)
+    with caplog.at_level(logging.INFO, logger=tokenization.__name__):
         assert tokenize_dataset(source, tokenizer, config).with_format("arrow")[:] == baked
-    assert threads == [] and encoded and set(encoded) == {1}
-    assert "through the batch map, not in one call: a text and its EOS id may reach 2**31 ids." in caplog.text
+    assert threads == []
+    assert "Tokenizing train per row: a text and its EOS id may reach 2**31 ids." in caplog.text
 
 
 def test_texts_past_2_31_bytes_together_bake_in_one_call_while_memory_holds_their_ids(tokenizer, monkeypatch):
@@ -594,11 +483,11 @@ def test_a_bake_on_a_box_too_small_for_its_ids_takes_the_map_and_writes_the_same
     assert bakes == [2]
     monkeypatch.setenv("HF_DATASETS_CACHE", str(Path(os.environ["HF_DATASETS_CACHE"]) / "small"))
     monkeypatch.setattr(tokenization, "available_memory_bytes", lambda: 2 * reserved - 1)
-    with caplog.at_level(logging.WARNING, logger=tokenization.__name__):
+    with caplog.at_level(logging.INFO, logger=tokenization.__name__):
         assert tokenize_dataset(source, tokenizer, config).with_format("arrow")[:] == baked
     assert bakes == [2], "the second bake took the map"
     assert (
-        f"not in one call: its id buffers and row records would reserve {reserved} bytes, more than 50%" in caplog.text
+        f"per row: its id buffers and row records would reserve {reserved} bytes, more than 50%" in caplog.text
     )
 
 
@@ -614,9 +503,11 @@ def test_the_memory_rule_counts_each_rows_records_besides_its_ids(tokenizer, mon
 
 def test_a_range_of_one_byte_rows_keeps_its_ids_and_eos_within_the_range_bound(tokenizer, encoder, monkeypatch):
     # 64 bytes stands in for 2**30: a range of one-byte rows cut by bytes alone holds twice its bound in ids.
-    monkeypatch.setattr(byte_level_bpe, "_RANGE_BYTES", 64)
+    monkeypatch.setattr(native_build, "_RANGE_BYTES", 64)
     rows, _chunks = native_build.column_rows(pa.array(["a"] * 1000))
-    bounds, _outputs, _buffers = encoder._encode_rows(rows, [tokenizer.eos_token_id], None, 1, text_is_nfc=False)
+    bounds, _outputs, _buffers = native_build.run_chunk_encode(
+        encoder._library.bpe_encode_chunks, encoder._model, rows, [tokenizer.eos_token_id], None, 1, False, with_reasons=True
+    )
     capacities = [int(rows[first:last, 1].sum()) + last - first for first, last in itertools.pairwise(bounds)]
     assert bounds[-1] == 1000 and max(capacities) <= 64 + 2, capacities
 
@@ -627,10 +518,10 @@ def test_a_bake_past_many_row_range_bounds_writes_the_rust_backend_rows_a_chunk_
 ):
     texts = [*_fuzz(2000, seed=23), "", None, "x" * 300]
     column = pa.chunked_array([pa.array(texts[:700], pa.string()), pa.array(texts[700:], pa.string())])
-    monkeypatch.setattr(byte_level_bpe, "_RANGE_BYTES", 256)
+    monkeypatch.setattr(native_build, "_RANGE_BYTES", 256)
     eos = [tokenizer.eos_token_id]
     pieces = encoder.encode_column(column, eos, None, threads)
-    assert len(pieces) > 10 * threads * byte_level_bpe._RANGES_PER_THREAD, "a chunk per range of at most 256 bytes"
+    assert len(pieces) > 10 * threads * native_build._RANGES_PER_THREAD, "a chunk per range of at most 256 bytes"
     expected = [ids + eos for ids in encode_texts(tokenizer, [text for text in texts if text])]
     assert _rows(encoder, column, eos, threads=threads) == expected
     source = Dataset(pa.table({"text": column}))
@@ -661,7 +552,9 @@ def test_a_column_of_slices_chunks_nulls_and_empty_strings_encodes_its_other_str
 def test_the_token_table_takes_only_tokens_whose_own_bpe_gives_them(tokenizer):
     spec = json.loads(tokenizer.backend_tokenizer.to_str())
     tables = byte_level_bpe._encoder_tables(spec)
-    library = byte_level_bpe._bound(byte_level_bpe.start_byte_level_bpe_compile("qwen2").result())
+    library = native_build.bind_library(
+        byte_level_bpe.start_byte_level_bpe_compile("qwen2").result(), byte_level_bpe._SIGNATURES
+    )
     the, hello, world = tokenizer.convert_tokens_to_ids(["the", "hello", "Ġworld"])
     # Of the three entries only "hello" -> hello is the token its own bytes' BPE gives; the other two name wrong ids.
     tables["tokens"] = np.frombuffer(b"thehello world", np.uint8)
@@ -674,7 +567,7 @@ def test_the_token_table_takes_only_tokens_whose_own_bpe_gives_them(tokenizer):
 
 @pytest.mark.parametrize("reader", ["dicts", "c"])
 def test_the_token_table_holds_only_entries_of_byte_characters_as_their_bytes(reader):
-    space, newline = byte_level_bpe._byte_characters()[32], byte_level_bpe._byte_characters()[10]
+    space, newline = byte_level_bpe._BYTE_CHARACTERS[32], byte_level_bpe._BYTE_CHARACTERS[10]
     vocab = {"a": 0, f"{space}the": 1, "日本": 2, "": 3, f"x{newline}": 4, "ab\ud800": 5, "\u0100\u0101": 6}
     spec = {"model": {"vocab": vocab, "merges": []}}
     model = bpe_model_from_spec(spec) if reader == "dicts" else parse_bpe_model(json.dumps(spec), 2)
@@ -833,7 +726,9 @@ def test_a_tokenizer_the_encoder_does_not_serve_starts_no_compile(tmp_path, monk
 def test_a_library_built_for_one_family_refuses_the_other_familys_tables():
     tekken = _trained_tokenizer(byte_level_bpe.TEKKEN_SPLIT_PATTERN)
     tables = byte_level_bpe._encoder_tables(json.loads(tekken.backend_tokenizer.to_str()))
-    qwen2_only = byte_level_bpe._bound(byte_level_bpe.start_byte_level_bpe_compile("qwen2").result())
+    qwen2_only = native_build.bind_library(
+        byte_level_bpe.start_byte_level_bpe_compile("qwen2").result(), byte_level_bpe._SIGNATURES
+    )
     with pytest.raises(RuntimeError, match="a pattern this build left out"):
         byte_level_bpe.ByteLevelBpeEncoder(tekken, tables, qwen2_only, "")
 
@@ -932,30 +827,22 @@ def test_a_compile_group_names_each_of_its_units_once_in_its_mask(monkeypatch):
     monkeypatch.setattr(byte_level_bpe, "_FAMILY_UNITS", {"qwen2": ((1, 1), (2, 9))})
     monkeypatch.setattr(byte_level_bpe, "start_c_library_compile", lambda *args: compiles.append(args[3]))
     byte_level_bpe.start_byte_level_bpe_compile("qwen2")
-    assert [flag for flag, _ in compiles[0]] == ["-DBPE_UNITS=2", "-DBPE_UNITS=516"]
+    assert [flag for (flag,) in compiles[0]] == ["-DBPE_UNITS=2", "-DBPE_UNITS=516"]
 
 
-def _on_mapped_memory(ids: np.ndarray) -> bool:
-    while isinstance(ids.base, np.ndarray):
-        ids = ids.base
-    # np.frombuffer keeps a memoryview of the mapping as its base.
-    owner = ids.base.obj if isinstance(ids.base, memoryview) else ids.base
-    return isinstance(owner, mmap.mmap)
-
-
-def test_huge_page_id_buffers_are_off_unless_set_and_hold_the_ids_plain_buffers_hold(tokenizer, monkeypatch):
+def test_large_id_buffers_use_arrows_pool_and_hold_identical_ids(tokenizer):
     encoder = resolve_byte_level_bpe_encoder(tokenizer)
-    # About 7 MB of text on one thread: four row ranges, each with an id buffer past 2 MiB.
     texts = [f"w{n % 13} said: it's {n} times naïve — “yes” 中文 {'x' * (n % 40)}" for n in range(300)]
     column = pa.array(texts * 400, pa.large_string())
-    monkeypatch.delenv(env.ENCODER_HUGE_PAGES, raising=False)
-    plain = encoder.encode_column(column, [tokenizer.eos_token_id], None, 1)
-    assert not any(_on_mapped_memory(ids) for ids, _ in plain)
-    monkeypatch.setenv(env.ENCODER_HUGE_PAGES, "1")
-    huge = encoder.encode_column(column, [tokenizer.eos_token_id], None, 1)
-    assert any(_on_mapped_memory(ids) for ids, _ in huge) == hasattr(mmap, "MADV_HUGEPAGE") and len(huge) == len(plain)
-    for (ids, offsets), (plain_ids, plain_offsets) in zip(huge, plain, strict=True):
-        assert np.array_equal(ids, plain_ids) and np.array_equal(offsets, plain_offsets)
+    pieces = encoder.encode_column(column, [tokenizer.eos_token_id], None, 1)
+    assert pieces
+    owners = []
+    for ids, _ in pieces:
+        base = ids
+        while isinstance(base.base, np.ndarray):
+            base = base.base
+        owners.append(base.base.obj if isinstance(base.base, memoryview) else base.base)
+    assert any(isinstance(owner, pa.Buffer) for owner in owners)
 
 
 if __name__ == "__main__":

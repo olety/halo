@@ -120,11 +120,11 @@ def _bake_on_rank(rank: int, out: str) -> None:
 
 
 def test_rank_zero_bakes_the_in_memory_rows_and_the_other_rank_reads_the_same_cache(tmp_path):
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
     _write_source(tmp_path)
     env = {"ACCELERATE_USE_CPU": "1", "HF_DATASETS_CACHE": str(tmp_path / "shared")}
     run_gloo_ranks(_bake_on_rank, 2, str(tmp_path), env=env)
     first, second = (json.loads((tmp_path / f"rank-{rank}.json").read_text()) for rank in range(2))
-    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
     expected = [ids[:15] + [tokenizer.eos_token_id] for ids in encode_texts(tokenizer, [t for t in _TEXTS if t])]
     assert first["rows"] == expected and (first["baked"], second["baked"]) == (1, 0)
     assert {key: first[key] for key in ("rows", "source", "stamp", "files")} == {

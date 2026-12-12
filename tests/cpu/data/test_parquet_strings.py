@@ -128,9 +128,7 @@ def test_a_codec_the_decoder_does_not_read_is_pyarrows(tmp_path, monkeypatch):
 def test_without_the_decoder_every_column_is_pyarrows(tmp_path, monkeypatch):
     path = str(tmp_path / "plain.parquet")
     pq.write_table(_table(500, seed=2, nulls=False), path)
-    built = parquet_strings.concurrent.futures.Future()
-    built.set_result(None)
-    monkeypatch.setattr(parquet_strings, "_build", built)
+    monkeypatch.setenv(env.PARQUET_C_DECODER, "0")
     assert read_parquet_table(path, 2).equals(pq.read_table(path, memory_map=True), check_metadata=True)
 
 
@@ -162,7 +160,6 @@ def test_column_subset_decodes_only_requested_columns(tmp_path, monkeypatch):
     pq.write_table(_table(1200, seed=11, nulls=True), path, compression="snappy", data_page_size=2048)
     expected = pq.read_table(path, columns=["text"], memory_map=True)
     calls = _read_columns(monkeypatch)
-    monkeypatch.setenv(env.PARQUET_DIRECT_DECODE, "1")
     table = read_parquet_table(path, 4, columns=["text"])
     assert table.equals(expected, check_metadata=True)
     assert calls == [], "only the requested string column is decoded, without pyarrow"
@@ -209,13 +206,8 @@ def test_direct_decode_streams_multi_window_pages_and_overlapping_snappy_copies(
     )
     expected = pq.read_table(path, memory_map=True)
     calls = _read_columns(monkeypatch)
-    monkeypatch.setenv(env.PARQUET_DIRECT_DECODE, "1")
     direct = read_parquet_table(path, 4)
     assert direct.equals(expected, check_metadata=True)
-    assert calls == []
-    monkeypatch.delenv(env.PARQUET_DIRECT_DECODE, raising=False)
-    legacy = read_parquet_table(path, 4)
-    assert legacy.equals(expected, check_metadata=True)
     assert calls == []
 
 
