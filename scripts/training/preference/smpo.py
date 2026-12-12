@@ -71,7 +71,9 @@ def main():
             has_seq_idx_hint: bool | None = (
                 True if smpo_config.padding_free else (None if smpo_fast_path_enabled() else False)
             )
-            precompile_extra = {"max_grad_norm": smpo_config.max_grad_norm} if nemotron_cold_step1_opt_enabled() else {}
+            precompile_extra = (
+                {"max_grad_norm": smpo_config.max_grad_norm} if nemotron_cold_step1_opt_enabled() else {}
+            )
             start_nemotron_async_precompile_from_config(
                 checkpoint_config,
                 dtype=resolve_training_dtype(smpo_config),
