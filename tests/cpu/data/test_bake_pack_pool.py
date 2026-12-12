@@ -136,7 +136,9 @@ def test_in_a_fresh_process_the_pool_forks_only_beside_the_main_thread(tmp_path,
     if helper:
         assert report["scope_forks"] == [] and not report["pooled"], report
     else:
-        assert report["alive"] == ["MainThread"] and report["scope_forks"] == [["MainThread"]] and report["pooled"], report
+        assert report["alive"] == ["MainThread"] and report["scope_forks"] == [["MainThread"]] and report["pooled"], (
+            report
+        )
     assert report["equal"], report
 
 

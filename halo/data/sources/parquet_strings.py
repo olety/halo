@@ -18,7 +18,13 @@ logger = logging.getLogger(__name__)
 _SOURCE = Path(__file__).with_suffix(".c")
 _CODECS, _NARROW_BYTES = {"UNCOMPRESSED": 0, "SNAPPY": 1}, (1 << 31) - 1
 _NARROW_TYPES, _WIDE_TYPES = (pa.string(), pa.binary()), (pa.large_string(), pa.large_binary())
-_UNITS = (("-O0", "-DPQ_UNITS=2"), ("-O0", "-DPQ_UNITS=4"), ("-O1", "-DPQ_UNITS=8"), ("-O1", "-DPQ_UNITS=16"), ("-O1", "-DPQ_UNITS=32"))
+_UNITS = (
+    ("-O0", "-DPQ_UNITS=2"),
+    ("-O0", "-DPQ_UNITS=4"),
+    ("-O1", "-DPQ_UNITS=8"),
+    ("-O1", "-DPQ_UNITS=16"),
+    ("-O1", "-DPQ_UNITS=32"),
+)
 _SIGNATURES = {"pq_scan": "p:pqqiiipp", "pq_fill": "i:ppippi", "pq_free": "v:p"}
 
 
@@ -69,11 +75,21 @@ def read_parquet_table(
     with pa.memory_map(path) as source:
         whole = source.read_buffer()
         for idx in targets:
-            if (col := _decode_column(library, whole, metadata, idx, schema.field(idx).type, threads, take)) is not None:
+            if (
+                col := _decode_column(library, whole, metadata, idx, schema.field(idx).type, threads, take)
+            ) is not None:
                 decoded[idx] = col
     undecoded = [i for i in selected if i not in decoded]
-    take(sum(metadata.row_group(g).column(i).total_uncompressed_size for i in undecoded for g in range(metadata.num_row_groups)))
-    others = pq.read_table(path, columns=[schema.field(i).name for i in undecoded], memory_map=True) if undecoded else None
+    take(
+        sum(
+            metadata.row_group(g).column(i).total_uncompressed_size
+            for i in undecoded
+            for g in range(metadata.num_row_groups)
+        )
+    )
+    others = (
+        pq.read_table(path, columns=[schema.field(i).name for i in undecoded], memory_map=True) if undecoded else None
+    )
     arrays = [decoded[i] if i in decoded else others.column(schema.field(i).name) for i in selected]
     return pa.Table.from_arrays(arrays, schema=out_schema)
 
@@ -128,7 +144,9 @@ def _decode_column(
             ctypes.byref(code),
         )
         if not handle:
-            logger.info(f"Reading parquet column {leaf.name!r} with pyarrow: the decoder refused it (code {code.value}).")
+            logger.info(
+                f"Reading parquet column {leaf.name!r} with pyarrow: the decoder refused it (code {code.value})."
+            )
             return None
         try:
             rows, nulls, size = (int(v) for v in totals)
@@ -156,7 +174,11 @@ def _narrow_chunks(
     kind: pa.DataType, rows: int, validity: pa.Buffer | None, offsets: pa.Buffer, data: pa.Buffer
 ) -> list[pa.Array] | None:
     starts = np.frombuffer(offsets, np.int64)[: rows + 1]
-    valid = None if validity is None else np.unpackbits(np.frombuffer(validity, np.uint8), count=rows, bitorder="little").astype(bool)
+    valid = (
+        None
+        if validity is None
+        else np.unpackbits(np.frombuffer(validity, np.uint8), count=rows, bitorder="little").astype(bool)
+    )
     arrays, first = [], 0
     while first < rows:
         if (last := int(np.searchsorted(starts, starts[first] + _NARROW_BYTES, side="right")) - 1) == first:

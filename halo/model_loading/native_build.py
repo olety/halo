@@ -136,7 +136,8 @@ def link_shared_library(compiler: str, objects: Sequence[str], target: str) -> c
     if (
         linker is not None
         and archive is not None
-        and subprocess.run([linker, *_LINK_FLAGS, "-o", target, *objects, archive], capture_output=True).returncode == 0
+        and subprocess.run([linker, *_LINK_FLAGS, "-o", target, *objects, archive], capture_output=True).returncode
+        == 0
     ):
         with contextlib.suppress(OSError):
             return ctypes.CDLL(target)
@@ -270,8 +271,12 @@ def run_chunk_encode(
         buffers.append((ids, offsets, fb, rs))
     eos_ids = np.array(eos or [0], np.int32)
     bounded = 0 if cap is None else min(max(cap, -(2**62)), 2**62)
-    opts = EncodeOptions(eos_ids.ctypes.data, len(eos), bounded, cap is not None, int(bool(split_special)), int(text_is_nfc))
-    status = encode_fn(model, threads, rows.ctypes.data, ctypes.addressof(opts), ctypes.addressof(outputs), len(outputs))
+    opts = EncodeOptions(
+        eos_ids.ctypes.data, len(eos), bounded, cap is not None, int(bool(split_special)), int(text_is_nfc)
+    )
+    status = encode_fn(
+        model, threads, rows.ctypes.data, ctypes.addressof(opts), ctypes.addressof(outputs), len(outputs)
+    )
     if status == _STATUS_NO_MEMORY:
         raise MemoryError("the C encoder could not allocate its workers")
     if status < 0 or any(out.status < 0 for out in outputs):

@@ -73,8 +73,14 @@ def gemma_spm_unsupported_reason(spec: dict, model: ParsedBpeModel | None = None
             bool(s.get("continuing_subword_prefix") or s.get("end_of_word_suffix")),
             "its BPE sets a continuing-subword prefix or an end-of-word suffix",
         ),
-        (spec.get("normalizer") != _NORMALIZER, f"its normalizer is {spec.get('normalizer')!r}, not Replace(' ' -> '▁')"),
-        (not _leaves_text_whole(spec.get("pre_tokenizer")), f"its pre-tokenizer {spec.get('pre_tokenizer')!r} splits the normalized text"),
+        (
+            spec.get("normalizer") != _NORMALIZER,
+            f"its normalizer is {spec.get('normalizer')!r}, not Replace(' ' -> '▁')",
+        ),
+        (
+            not _leaves_text_whole(spec.get("pre_tokenizer")),
+            f"its pre-tokenizer {spec.get('pre_tokenizer')!r} splits the normalized text",
+        ),
         (s.get("byte_fallback") is not True, "its BPE has no byte fallback"),
         (s.get("ignore_merges", False) is not False, "its BPE ignores merges for whole-word vocabulary hits"),
     )
@@ -91,13 +97,20 @@ def gemma_spm_unsupported_reason(spec: dict, model: ParsedBpeModel | None = None
         ),
         (model.merges is None, "a merge names a token outside the vocabulary"),
         (
-            model.ids.max() > COMPACT_ID_MAX or (model.merges is not None and model.merges.shape[1] > COMPACT_RANK_MAX),
+            model.ids.max() > COMPACT_ID_MAX
+            or (model.merges is not None and model.merges.shape[1] > COMPACT_RANK_MAX),
             "its vocabulary or merges exceed the compact C merge table",
         ),
         (model.find("▁") is None, "its vocabulary lacks '▁'"),
-        (any(model.find(name) is None for name in _BYTE_FALLBACK_NAMES), "its vocabulary lacks one of the 256 byte tokens <0x00>..<0xFF>"),
+        (
+            any(model.find(name) is None for name in _BYTE_FALLBACK_NAMES),
+            "its vocabulary lacks one of the 256 byte tokens <0x00>..<0xFF>",
+        ),
         (any(t.get("normalized") for t in added), "it has an added token matched after normalization"),
-        (adds_ids_without_specials(spec.get("post_processor")), "its post-processor adds ids even without special tokens"),
+        (
+            adds_ids_without_specials(spec.get("post_processor")),
+            "its post-processor adds ids even without special tokens",
+        ),
     )
     return next((msg for bad, msg in post if bad), None)
 

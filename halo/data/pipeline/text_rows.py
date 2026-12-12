@@ -198,8 +198,12 @@ def build_text_row_features(value_types: dict[str, str]) -> Features:
 def _text_rows_table(pieces: list[tuple[np.ndarray, np.ndarray]], value_types: dict[str, str]) -> pa.Table:
     schema = build_text_row_features(value_types).arrow_schema
     id_type = schema.field("input_ids").type
-    chunks = [pa.ListArray.from_arrays(pa.array(at, pa.int32()), pa.array(ids, id_type.value_type)) for ids, at in pieces]
-    ones = pa.array(np.ones(max((len(chunk.values) for chunk in chunks), default=0), np.dtype(value_types["attention_mask"])))
+    chunks = [
+        pa.ListArray.from_arrays(pa.array(at, pa.int32()), pa.array(ids, id_type.value_type)) for ids, at in pieces
+    ]
+    ones = pa.array(
+        np.ones(max((len(chunk.values) for chunk in chunks), default=0), np.dtype(value_types["attention_mask"]))
+    )
     masks = [pa.ListArray.from_arrays(chunk.offsets, ones.slice(0, len(chunk.values))) for chunk in chunks]
     return pa.Table.from_arrays(
         [pa.chunked_array(chunks, id_type), pa.chunked_array(masks, schema.field(1).type)], schema=schema

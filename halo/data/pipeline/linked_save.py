@@ -49,9 +49,13 @@ def save_to_disk_by_link(dataset: Dataset, path: str) -> bool:
     state = {k: dataset.__dict__[k] for k in _STATE_KEYS}
     state["_split"] = str(dataset.split) if dataset.split is not None else None
     state["_data_files"] = [{"filename": name} for name in names]
-    Path(path, config.DATASET_STATE_JSON_FILENAME).write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+    Path(path, config.DATASET_STATE_JSON_FILENAME).write_text(
+        json.dumps(state, indent=2, sort_keys=True), encoding="utf-8"
+    )
     info = asdict(dataset._info)
-    Path(path, config.DATASET_INFO_FILENAME).write_text(json.dumps({k: info[k] for k in sorted(info)}, indent=2), encoding="utf-8")
+    Path(path, config.DATASET_INFO_FILENAME).write_text(
+        json.dumps({k: info[k] for k in sorted(info)}, indent=2), encoding="utf-8"
+    )
     return True
 
 

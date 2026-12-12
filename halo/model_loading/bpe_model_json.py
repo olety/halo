@@ -113,8 +113,12 @@ def _read(library: ctypes.CDLL, data: bytes, threads: int) -> ParsedBpeModel | N
     reading, count = _Reading(library, out), out.n_entries
     name_offsets = reading.array(out.name_offsets, np.int64, count + 1)
     cp_offsets = reading.array(out.code_point_offsets, np.int64, count + 1)
-    (a, ae, af), (b, be, bf) = sorted([(out.vocab_start, out.vocab_end, b"{}"), (out.merges_start, out.merges_end, b"[]")])
-    merges = None if out.first_missing_merge >= 0 else reading.array(out.merges, np.int64, 3 * out.n_merges).reshape(3, -1)
+    (a, ae, af), (b, be, bf) = sorted(
+        [(out.vocab_start, out.vocab_end, b"{}"), (out.merges_start, out.merges_end, b"[]")]
+    )
+    merges = (
+        None if out.first_missing_merge >= 0 else reading.array(out.merges, np.int64, 3 * out.n_merges).reshape(3, -1)
+    )
     return ParsedBpeModel(
         spec=json.loads(data[:a] + af + data[ae:b] + bf + data[be:]),
         names=reading.array(out.names, np.uint8, int(name_offsets[-1])),

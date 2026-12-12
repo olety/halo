@@ -141,9 +141,17 @@ def load_parquet_in_memory(path: str, *, columns: Sequence[str] | None = None) -
             and not (set(names) & _PRUNE_BLOCKED_COLUMNS)
         ):
             selected = tuple(columns)
-        indices = [arrow_schema.get_field_index(name) for name in selected] if selected is not None else range(metadata.num_columns)
+        indices = (
+            [arrow_schema.get_field_index(name) for name in selected]
+            if selected is not None
+            else range(metadata.num_columns)
+        )
         uncompressed = (
-            sum(metadata.row_group(g).column(i).total_uncompressed_size for g in range(metadata.num_row_groups) for i in indices)
+            sum(
+                metadata.row_group(g).column(i).total_uncompressed_size
+                for g in range(metadata.num_row_groups)
+                for i in indices
+            )
             if selected is not None
             else sum(metadata.row_group(g).total_byte_size for g in range(metadata.num_row_groups))
         )

@@ -90,7 +90,9 @@ _SIGNATURES = {
 }
 _prebuilds: list["_Prebuild"] = []
 _PRINTABLE = (*range(33, 127), *range(161, 173), *range(174, 256))
-_BYTE_CHARACTERS = [chr(b) if b in _PRINTABLE else chr(256 + sum(x not in _PRINTABLE for x in range(b))) for b in range(256)]
+_BYTE_CHARACTERS = [
+    chr(b) if b in _PRINTABLE else chr(256 + sum(x not in _PRINTABLE for x in range(b))) for b in range(256)
+]
 _BYTE_OF_CP = np.full(max(map(ord, _BYTE_CHARACTERS)) + 1, -1, np.int16)
 _BYTE_OF_CP[[ord(c) for c in _BYTE_CHARACTERS]] = np.arange(256)
 
@@ -111,7 +113,10 @@ def _gate(spec: dict, model: ParsedBpeModel) -> str | None:
             spec.get("normalizer") not in (None, {"type": "NFC"}),
             f"its normalizer {(spec.get('normalizer') or {}).get('type')} is neither NFC nor absent",
         ),
-        (_split_pattern(spec) is None, "its pre-tokenizer is not a regex Split the C encoder lexes, then a ByteLevel without its own regex"),
+        (
+            _split_pattern(spec) is None,
+            "its pre-tokenizer is not a regex Split the C encoder lexes, then a ByteLevel without its own regex",
+        ),
         (
             any(s.get(k) != v for k, v in BPE_SETTINGS.items())
             or bool(s.get("continuing_subword_prefix"))
@@ -131,10 +136,14 @@ def _gate(spec: dict, model: ParsedBpeModel) -> str | None:
         (not (0 <= model.ids.min() <= model.ids.max() <= _INT32_MAX), "its vocabulary holds ids outside int32"),
         (not all(0 <= a["id"] <= _INT32_MAX for a in added), "an added token's id is outside int32"),
         (
-            model.ids.max() > COMPACT_ID_MAX or (model.merges is not None and model.merges.shape[1] > COMPACT_RANK_MAX),
+            model.ids.max() > COMPACT_ID_MAX
+            or (model.merges is not None and model.merges.shape[1] > COMPACT_RANK_MAX),
             "its vocabulary or merges exceed the compact C merge table",
         ),
-        (adds_ids_without_specials(spec.get("post_processor")), "its post-processor changes a sequence's ids with special tokens off"),
+        (
+            adds_ids_without_specials(spec.get("post_processor")),
+            "its post-processor changes a sequence's ids with special tokens off",
+        ),
     )
     return next((msg for bad, msg in checks if bad), None)
 
@@ -151,7 +160,11 @@ def start_byte_level_bpe_compile_for(directory: str) -> None:
     if not env_flag(BYTE_LEVEL_BPE, default=True):
         return
     fields = peek_tokenizer_json_fields(Path(directory) / "tokenizer.json", ("normalizer", "pre_tokenizer"))
-    if fields is None or fields["normalizer"] not in (None, {"type": "NFC"}) or (pat := _split_pattern(fields)) is None:
+    if (
+        fields is None
+        or fields["normalizer"] not in (None, {"type": "NFC"})
+        or (pat := _split_pattern(fields)) is None
+    ):
         return
     start_byte_level_bpe_compile(_SPLIT_PATTERNS[pat][1])
     if env_flag(BPE_MODEL_JSON, default=True):
@@ -165,7 +178,11 @@ def _token_table(model: ParsedBpeModel) -> tuple[np.ndarray, np.ndarray, np.ndar
     clean, filled = np.ones(len(sizes), bool), sizes > 0
     clean[filled] = np.logical_and.reduceat(as_bytes >= 0, model.code_point_offsets[:-1][filled])
     keep = clean & (sizes > 1)
-    return as_bytes[np.repeat(keep, sizes)].astype(np.uint8), np.concatenate(([0], np.cumsum(sizes[keep]))), model.ids[keep].astype(np.int32)
+    return (
+        as_bytes[np.repeat(keep, sizes)].astype(np.uint8),
+        np.concatenate(([0], np.cumsum(sizes[keep]))),
+        model.ids[keep].astype(np.int32),
+    )
 
 
 def _encoder_tables(spec: dict, model: ParsedBpeModel | None = None) -> dict:
@@ -217,7 +234,9 @@ class ByteLevelBpeEncoder:
             int(tables["ignore_merges"]),
         )
         if not model:
-            raise RuntimeError("bpe_model_create_ex refused the encoder's tables: a pattern this build left out or no memory")
+            raise RuntimeError(
+                "bpe_model_create_ex refused the encoder's tables: a pattern this build left out or no memory"
+            )
         weakref.finalize(self, library.bpe_model_free, model).atexit = False
         tids = tables["token_ids"]
         built = library.bpe_model_build_vocab(
@@ -239,7 +258,9 @@ class ByteLevelBpeEncoder:
         self._tokenizer, self._library, self._model = tokenizer, library, model
         self._added_tokens, self.identity, self.largest_id = tables["added_tokens"], identity, tables["largest_id"]
         lazy = is_unmaterialized_lazy_tokenizer(tokenizer)
-        self._normalizer = (normalizers.NFC() if lazy else tokenizer.backend_tokenizer.normalizer) if tables["has_nfc"] else None
+        self._normalizer = (
+            (normalizers.NFC() if lazy else tokenizer.backend_tokenizer.normalizer) if tables["has_nfc"] else None
+        )
         self._added_contents = tuple(t[1] for t in self._added_tokens if t[1])
         self._added_first = frozenset(c[0] for c in self._added_contents)
 
@@ -259,14 +280,24 @@ class ByteLevelBpeEncoder:
             return []
         split_special = bool(getattr(self._tokenizer, "split_special_tokens", False))
         bounds, outputs, buffers = run_chunk_encode(
-            self._library.bpe_encode_chunks, self._model, rows, eos, cap, threads, split_special, allocate, with_reasons=True
+            self._library.bpe_encode_chunks,
+            self._model,
+            rows,
+            eos,
+            cap,
+            threads,
+            split_special,
+            allocate,
+            with_reasons=True,
         )
         longest = max(o.longest_uncut for o in outputs)
         fb_rows = np.concatenate([b[2][: o.n_fallback] for o, b in zip(outputs, buffers, strict=True)])
         reasons = np.concatenate([b[3][: o.n_fallback] for o, b in zip(outputs, buffers, strict=True)])
         spliced = {}
         if len(fb_rows):
-            encoded, longest_fb = self._encode_fallbacks(row_texts(rows[fb_rows]), reasons, eos, cap, threads, split_special)
+            encoded, longest_fb = self._encode_fallbacks(
+                row_texts(rows[fb_rows]), reasons, eos, cap, threads, split_special
+            )
             longest = max(longest, longest_fb)
             spliced = dict(zip(fb_rows.tolist(), encoded, strict=True))
         self._tokenizer._eventual_warn_about_too_long_sequence(range(longest), None, True)
@@ -288,7 +319,15 @@ class ByteLevelBpeEncoder:
             sizes = np.fromiter(map(len, normalized.values()), np.int64, len(normalized))
             rows = np.column_stack((data.ctypes.data + np.cumsum(sizes) - sizes, sizes))
             bounds, outputs, buffers = run_chunk_encode(
-                self._library.bpe_encode_chunks, self._model, rows, eos, cap, threads, split_special, text_is_nfc=True, with_reasons=True
+                self._library.bpe_encode_chunks,
+                self._model,
+                rows,
+                eos,
+                cap,
+                threads,
+                split_special,
+                text_is_nfc=True,
+                with_reasons=True,
             )
             left = {int(r) for o, b in zip(outputs, buffers, strict=True) for r in b[2][: o.n_fallback]}
             indexes = list(normalized)
@@ -298,7 +337,9 @@ class ByteLevelBpeEncoder:
                         encoded[idx] = ids[ro[pos - first] : ro[pos - first + 1]].copy()
             longest = max(o.longest_uncut for o in outputs)
         if rust := [i for i, kept in enumerate(encoded) if kept is None]:
-            rust_ids, rust_max = encode_rust_rows(encode_text_batches, self._tokenizer, [texts[i] for i in rust], eos, cap, threads)
+            rust_ids, rust_max = encode_rust_rows(
+                encode_text_batches, self._tokenizer, [texts[i] for i in rust], eos, cap, threads
+            )
             longest = max(longest, rust_max)
             for idx, ids in zip(rust, rust_ids, strict=True):
                 encoded[idx] = ids
@@ -309,7 +350,11 @@ class ByteLevelBpeEncoder:
 
 
 def _build_encoder_from(
-    tokenizer: PreTrainedTokenizer, serialized: str | None, model: ParsedBpeModel | None, *, identity: str | None = None
+    tokenizer: PreTrainedTokenizer,
+    serialized: str | None,
+    model: ParsedBpeModel | None,
+    *,
+    identity: str | None = None,
 ) -> tuple[ByteLevelBpeEncoder | GemmaSpmEncoder | None, str]:
     reason = _gate(model.spec, model) if model else f"{type(tokenizer).__name__} is not a stock fast tokenizer"
     if (
@@ -334,7 +379,9 @@ def _build_encoder_from(
         return None, build_error_reason("byte_level_bpe.c", exc)
 
 
-def _build_from_lazy(tokenizer: PreTrainedTokenizer, raw: bytes) -> tuple[ByteLevelBpeEncoder | GemmaSpmEncoder | None, str]:
+def _build_from_lazy(
+    tokenizer: PreTrainedTokenizer, raw: bytes
+) -> tuple[ByteLevelBpeEncoder | GemmaSpmEncoder | None, str]:
     try:
         if not (env_flag(BYTE_LEVEL_BPE, default=True) or env_flag(GEMMA_SPM_BPE, default=True)):
             return None, f"{BYTE_LEVEL_BPE} and {GEMMA_SPM_BPE} are off"

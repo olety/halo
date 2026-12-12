@@ -212,7 +212,11 @@ class _BakePackPool:
         server_end.close()
 
     def pack(self, documents: Dataset, seq_length: int, strategy: str, stem: str) -> list[tuple[str, int]] | None:
-        if self.rows is None or documents._indices is not None or (layout := self.rows.layout(documents.data.table)) is None:
+        if (
+            self.rows is None
+            or documents._indices is not None
+            or (layout := self.rows.layout(documents.data.table)) is None
+        ):
             return None
         payload = pickle.dumps((self.rows.files, documents.data.table.schema, layout, len(documents)))
         starts = list(range(0, len(documents), _PACK_BATCH_ROWS))

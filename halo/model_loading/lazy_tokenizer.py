@@ -33,7 +33,15 @@ from halo.model_loading.tokenizer_backend import is_stock_fast_tokenizer, is_sto
 logger = logging.getLogger(__name__)
 _ga, _sa = object.__getattribute__, object.__setattr__
 
-_SPECIAL_TOKENS_ATTRIBUTES = ("bos_token", "eos_token", "unk_token", "sep_token", "pad_token", "cls_token", "mask_token")
+_SPECIAL_TOKENS_ATTRIBUTES = (
+    "bos_token",
+    "eos_token",
+    "unk_token",
+    "sep_token",
+    "pad_token",
+    "cls_token",
+    "mask_token",
+)
 _VERY_LARGE_INTEGER, _INT32_MAX, _HEAD_SCAN_BYTES = int(1e30), int(np.iinfo(np.int32).max), 1 << 20
 
 QWEN2_SPLIT_PATTERN = (
@@ -79,12 +87,16 @@ _GEMMA_BPE_SETTINGS = {
 _MISTRAL_PATCH_TYPES = frozenset({"mistral", "mistral3", "voxtral", "ministral", "pixtral"})
 _ABSENT_ON_STOCK_FAST = frozenset({"tokenizer", "_switch_to_input_mode", "image_processor", "feature_extractor"})
 _BACKEND_NAMES = frozenset({"TokenizersBackend", "PythonBackend", "PreTrainedTokenizerFast"})
-_SERVED_ATTRS = frozenset(
-    "is_fast backend name_or_path vocab_size model_max_length padding_side truncation_side model_input_names "
-    "split_special_tokens verbose clean_up_tokenization_spaces deprecation_warnings pad_token_type_id "
-    "extra_special_tokens all_special_tokens all_special_ids added_tokens_decoder added_tokens_encoder "
-    "chat_template".split()
-) | set(_SPECIAL_TOKENS_ATTRIBUTES) | {f"{a}_id" for a in _SPECIAL_TOKENS_ATTRIBUTES}
+_SERVED_ATTRS = (
+    frozenset(
+        "is_fast backend name_or_path vocab_size model_max_length padding_side truncation_side model_input_names "
+        "split_special_tokens verbose clean_up_tokenization_spaces deprecation_warnings pad_token_type_id "
+        "extra_special_tokens all_special_tokens all_special_ids added_tokens_decoder added_tokens_encoder "
+        "chat_template".split()
+    )
+    | set(_SPECIAL_TOKENS_ATTRIBUTES)
+    | {f"{a}_id" for a in _SPECIAL_TOKENS_ATTRIBUTES}
+)
 _MODEL_OBJ_RE = re.compile(rb'"model"\s*:\s*\{')
 _VOCAB_OBJ_RE = re.compile(rb'"vocab"\s*:\s*\{')
 _MERGES_KEY_RE = re.compile(rb'"merges"\s*:\s*\[')
@@ -159,7 +171,9 @@ def extract_split_pattern(spec: dict) -> str | None:
 
 def _strip_tokenizer_json_header(raw: bytes) -> tuple[dict, bytes, bytes, int] | None:
     n, head = len(raw), min(len(raw), _HEAD_SCAN_BYTES)
-    if (m := _MODEL_OBJ_RE.search(raw, 0, head)) is None or (v := _VOCAB_OBJ_RE.search(raw, m.end() - 1, head)) is None:
+    if (m := _MODEL_OBJ_RE.search(raw, 0, head)) is None or (
+        v := _VOCAB_OBJ_RE.search(raw, m.end() - 1, head)
+    ) is None:
         return None
     v_start = v.end() - 1
     if (tail := _TAIL_MERGES_RE.search(raw, max(v_start, n - 64))) is None:
@@ -270,7 +284,10 @@ def _resolve_local_tokenizer_class(directory: Path, tokenizer_config: dict) -> t
 
     resolved: type | None = None
     if any(fnmatch.fnmatch(name_lo, pat) for pat in MODEL_IDS_TO_TOKENIZERS_BACKEND) or (
-        hub_cls and hub_cls.removesuffix("Fast") == "LlamaTokenizer" and reg_name != "MistralCommonBackend" and not bad_hub
+        hub_cls
+        and hub_cls.removesuffix("Fast") == "LlamaTokenizer"
+        and reg_name != "MistralCommonBackend"
+        and not bad_hub
     ):
         resolved = PreTrainedTokenizerFast
     elif hub_cls and reg_name and reg_name != hub_cls.removesuffix("Fast"):
@@ -324,17 +341,29 @@ def _class_special_defaults(target_cls: type) -> dict[str, Any]:
     return defaults
 
 
-def _check_special_ref(content: str, flags: dict[str, bool] | None, by_content: dict, is_qwen2: bool, label: str) -> dict:
+def _check_special_ref(
+    content: str, flags: dict[str, bool] | None, by_content: dict, is_qwen2: bool, label: str
+) -> dict:
     ref = by_content.get(content)
     _need(ref is not None and ref["special"] and not ref["normalized"], f"{label} {content!r} not reconciled")
-    _need(not (is_qwen2 and any(ref[f] for f in ("lstrip", "rstrip", "single_word"))), f"Qwen2 resets flags on {content!r}")
+    _need(
+        not (is_qwen2 and any(ref[f] for f in ("lstrip", "rstrip", "single_word"))),
+        f"Qwen2 resets flags on {content!r}",
+    )
     if flags is not None:
-        _need(all(flags[f] == ref[f] for f in ("lstrip", "rstrip", "single_word", "normalized")), f"{label} flags disagree")
+        _need(
+            all(flags[f] == ref[f] for f in ("lstrip", "rstrip", "single_word", "normalized")),
+            f"{label} flags disagree",
+        )
     return ref
 
 
 def _verify_and_build_state(
-    model_name_or_path: str | os.PathLike[str], directory: Path, tok_cfg: dict[str, Any], target_cls: type, raw_bytes: bytes
+    model_name_or_path: str | os.PathLike[str],
+    directory: Path,
+    tok_cfg: dict[str, Any],
+    target_cls: type,
+    raw_bytes: bytes,
 ) -> tuple[dict[str, Any] | None, str]:
     try:
         return _build_state_or_reject(model_name_or_path, directory, tok_cfg, target_cls, raw_bytes), ""
@@ -343,7 +372,11 @@ def _verify_and_build_state(
 
 
 def _build_state_or_reject(
-    model_name_or_path: str | os.PathLike[str], directory: Path, tok_cfg: dict[str, Any], target_cls: type, raw_bytes: bytes
+    model_name_or_path: str | os.PathLike[str],
+    directory: Path,
+    tok_cfg: dict[str, Any],
+    target_cls: type,
+    raw_bytes: bytes,
 ) -> dict[str, Any]:
     stripped = _strip_tokenizer_json_header(raw_bytes)
     _need(stripped is not None, "tokenizer.json layout not supported by fast header scanner")
@@ -354,18 +387,24 @@ def _build_state_or_reject(
     ms, defaults = spec.get("model") or {}, _class_special_defaults(target_cls)
     if is_gemma:
         _need(
-            all(spec.get(k) == v for k, v in _GEMMA_STEPS.items()) and all(ms.get(k) == v for k, v in _GEMMA_BPE_SETTINGS.items()),
+            all(spec.get(k) == v for k, v in _GEMMA_STEPS.items())
+            and all(ms.get(k) == v for k, v in _GEMMA_BPE_SETTINGS.items()),
             "tokenizer.json differs from GemmaTokenizer BPE",
         )
         unk = _parse_token_entry(tok_cfg.get("unk_token", defaults["unk_token"]))
         _need(unk is not None and ms.get("unk_token") == unk[0], "Gemma BPE unk_token disagrees with config")
     else:
         norm = spec.get("normalizer")
-        _need(not (is_qwen2 and (norm != {"type": "NFC"} or bool(tok_cfg.get("add_prefix_space", False)))), "Qwen2 norm/prefix")
+        _need(
+            not (is_qwen2 and (norm != {"type": "NFC"} or bool(tok_cfg.get("add_prefix_space", False)))),
+            "Qwen2 norm/prefix",
+        )
         _need(is_qwen2 or norm in (None, {"type": "NFC"}), f"normalizer {norm!r} is neither NFC nor absent")
         pat = extract_split_pattern(spec)
         _need(pat is not None and (not is_qwen2 or pat == QWEN2_SPLIT_PATTERN), "unsupported pre_tokenizer")
-        qwen_bad = is_qwen2 and (ms.get("unk_token") is not None or bool(ms.get("fuse_unk")) or bool(ms.get("ignore_merges")))
+        qwen_bad = is_qwen2 and (
+            ms.get("unk_token") is not None or bool(ms.get("fuse_unk")) or bool(ms.get("ignore_merges"))
+        )
         _need(
             all(ms.get(k) == v for k, v in BPE_SETTINGS.items())
             and not ms.get("continuing_subword_prefix")
@@ -420,14 +459,28 @@ def _build_state_or_reject(
     _need(in_vocab is not None, "ambiguous JSON escaping while verifying added tokens")
     outside_ids = [i for i in sorted_ids if by_id[i]["content"] not in in_vocab]
     if is_qwen2 or is_gemma:
-        _need(all(i < vocab_size for i in sorted_ids if by_id[i]["content"] in in_vocab), "in-vocab added id >= vocab_size")
-        _need(not outside_ids or outside_ids == list(range(vocab_size, vocab_size + len(outside_ids))), "non-contiguous added ids")
+        _need(
+            all(i < vocab_size for i in sorted_ids if by_id[i]["content"] in in_vocab),
+            "in-vocab added id >= vocab_size",
+        )
+        _need(
+            not outside_ids or outside_ids == list(range(vocab_size, vocab_size + len(outside_ids))),
+            "non-contiguous added ids",
+        )
 
     named_extra: dict[str, str] = {}
     for key, val in tok_cfg.items():
-        if key in ("add_bos_token", "add_eos_token") or key in _SPECIAL_TOKENS_ATTRIBUTES or not key.endswith("_token") or val is None:
+        if (
+            key in ("add_bos_token", "add_eos_token")
+            or key in _SPECIAL_TOKENS_ATTRIBUTES
+            or not key.endswith("_token")
+            or val is None
+        ):
             continue
-        _need(isinstance(val, str) and key not in _SERVED_ATTRS and not hasattr(LazyByteLevelBpeTokenizer, key), f"custom {key!r}")
+        _need(
+            isinstance(val, str) and key not in _SERVED_ATTRS and not hasattr(LazyByteLevelBpeTokenizer, key),
+            f"custom {key!r}",
+        )
         named_extra[key] = val
     raw_extra = None if (re_val := tok_cfg.get("extra_special_tokens")) == {} else re_val
     if isinstance(raw_extra, dict):
@@ -707,7 +760,11 @@ class LazyByteLevelBpeTokenizer:
         st = _ga(self, "_state")
         if not Path(st["model_name_or_path"]).is_dir():
             return (_identity_unpickle, (self._materialize(),))
-        args = (st["model_name_or_path"], _ga(self, "_deferred_pad_equals_eos"), dict(st["served"]["deprecation_warnings"]))
+        args = (
+            st["model_name_or_path"],
+            _ga(self, "_deferred_pad_equals_eos"),
+            dict(st["served"]["deprecation_warnings"]),
+        )
         return (_rebuild_lazy_tokenizer, args)
 
 

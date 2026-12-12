@@ -486,9 +486,7 @@ def test_a_bake_on_a_box_too_small_for_its_ids_takes_the_map_and_writes_the_same
     with caplog.at_level(logging.INFO, logger=tokenization.__name__):
         assert tokenize_dataset(source, tokenizer, config).with_format("arrow")[:] == baked
     assert bakes == [2], "the second bake took the map"
-    assert (
-        f"per row: its id buffers and row records would reserve {reserved} bytes, more than 50%" in caplog.text
-    )
+    assert f"per row: its id buffers and row records would reserve {reserved} bytes, more than 50%" in caplog.text
 
 
 def test_the_memory_rule_counts_each_rows_records_besides_its_ids(tokenizer, monkeypatch):
@@ -506,7 +504,14 @@ def test_a_range_of_one_byte_rows_keeps_its_ids_and_eos_within_the_range_bound(t
     monkeypatch.setattr(native_build, "_RANGE_BYTES", 64)
     rows, _chunks = native_build.column_rows(pa.array(["a"] * 1000))
     bounds, _outputs, _buffers = native_build.run_chunk_encode(
-        encoder._library.bpe_encode_chunks, encoder._model, rows, [tokenizer.eos_token_id], None, 1, False, with_reasons=True
+        encoder._library.bpe_encode_chunks,
+        encoder._model,
+        rows,
+        [tokenizer.eos_token_id],
+        None,
+        1,
+        False,
+        with_reasons=True,
     )
     capacities = [int(rows[first:last, 1].sum()) + last - first for first, last in itertools.pairwise(bounds)]
     assert bounds[-1] == 1000 and max(capacities) <= 64 + 2, capacities
