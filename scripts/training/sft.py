@@ -3,6 +3,7 @@
 
 import logging
 
+import torch
 from trl import SFTConfig
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
@@ -46,6 +47,10 @@ from halo.entrypoints.data_setup import (
     resolve_vlm_run,
     verify_token_sources_fit_model,
 )
+from halo.entrypoints.gpt_oss_precompile import (
+    start_gptoss_async_precompile_from_config,
+    wait_gptoss_async_precompile,
+)
 from halo.entrypoints.model_setup import (
     apply_max_length,
     apply_text_path_padding_side,
@@ -62,6 +67,7 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.env import gptoss_async_precompile_enabled
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
 from halo.model_loading.parallel.model_source import probe_checkpoint
@@ -75,9 +81,11 @@ from halo.models.attention.tree import (
     resolve_tree_full_form,
     resolve_tree_plan_options,
 )
+from halo.models.introspection.config_access import model_type_matches
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
 from halo.runtime.ranks import is_global_main_process
+from halo.trainers.construction.optimizer_selection import resolve_bf16_optimizer
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
     reject_unsupported_mtp_options,
@@ -367,6 +375,26 @@ def main():
         supports_init_from_scratch=True,
     )
     parallelism_config = context.parallelism_config
+    if (
+        gptoss_async_precompile_enabled()
+        and checkpoint_config is not None
+        and torch.cuda.is_available()
+        and not sft_config.use_cpu
+        and model_type_matches(checkpoint_config, "gpt_oss")
+    ):
+        start_gptoss_async_precompile_from_config(
+            checkpoint_config,
+            dtype=resolve_training_dtype(sft_config),
+            use_liger_kernel=bool(sft_config.use_liger_kernel),
+            use_adamw_bf16=resolve_bf16_optimizer(
+                dist_args.bf16_optimizer,
+                parallelism_config,
+                sft_config,
+                replicated_ddp=False,
+            ),
+            ep_size=parallelism_config.ep_size,
+            local_rank=context.local_rank,
+        )
     if args.tree_packing:
         # Tree rows are packed text rows, never pre-processed, so the planned backend is the one the load makes.
         args.tree_full_attention = resolve_tree_full_form(checkpoint_config, planned_attn, args.tree_full_attention)
@@ -520,6 +548,9 @@ def main():
         callbacks.append(MtpAcceptanceGate(args.mtp_min_acceptance_gain))
 
     disable_trl_dataset_prep(sft_config)
+
+    if gptoss_async_precompile_enabled():
+        wait_gptoss_async_precompile()
 
     barrier()
 

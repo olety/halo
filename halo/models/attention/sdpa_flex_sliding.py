@@ -3,14 +3,14 @@ matmul attention or, on packed rows past its budget, mem-efficient attention per
 
 from __future__ import annotations
 
+import importlib
 import logging
 
 import torch
-from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import env_flag
+from halo.env import env_flag, lazy_imports_enabled
 from halo.hardware import is_blackwell_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.log import warn_once
@@ -23,6 +23,11 @@ from halo.models.attention.selection import (
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
 )
+
+if lazy_imports_enabled():
+    from torch.nn.attention.flex_attention import BlockMask
+else:
+    from torch.nn.attention.flex_attention import BlockMask, flex_attention
 
 logger = logging.getLogger(__name__)
 
@@ -64,9 +69,32 @@ _DOCUMENTS_ATTR = "_flex_sliding_documents"
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
 
+
+class _LazyCompiledFlex:
+    """Defer ``torch.compile(flex_attention, dynamic=True)`` until first call under ``HALO_LAZY_IMPORTS=1`` so
+    runs whose fast path skips FlexAttention never materialize ``torch._dynamo`` at import time."""
+
+    def __init__(self) -> None:
+        self._fn = None
+
+    def _resolve(self):
+        fn = self._fn
+        if fn is None:
+            real_flex = importlib.import_module("torch.nn.attention.flex_attention").flex_attention
+            fn = torch.compile(real_flex, dynamic=True)
+            self._fn = fn
+        return fn
+
+    def __call__(self, *args, **kwargs):
+        return self._resolve()(*args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(self._resolve(), name)
+
+
 # Every call has one shape family per attention signature (one padded row, a block mask, autocast off, all
 # inputs requiring grad or none), so it compiles twice, a training and a forward-only graph, both at warm-up.
-_compiled_flex = torch.compile(flex_attention, dynamic=True)
+_compiled_flex = _LazyCompiledFlex() if lazy_imports_enabled() else torch.compile(flex_attention, dynamic=True)
 
 # The deterministic-algorithms mode the warm-up compiled under, ``None`` in a process that ran none.
 _warmed_deterministic: bool | None = None

@@ -123,6 +123,53 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def adamw_bf16_multi_tensor_enabled() -> bool:
+    """Whether AdamWBF16 runs its opt-in zero-spill multi-tensor launch path across CUDA architectures."""
+    return env_flag("HALO_ADAMW_BF16_MULTI_TENSOR")
+
+
+def adamw_bf16_fused_clip_enabled() -> bool:
+    """Whether multi-tensor AdamWBF16 also installs 1024-tensor fused L2 norm and register-fused EP grad division."""
+    return env_flag("HALO_ADAMW_BF16_FUSED_CLIP")
+
+
+def gptoss_ep_placement_enabled() -> bool:
+    """Whether online load- and similarity-balanced EP expert placement is enabled for GptOss (default off)."""
+    return env_flag("HALO_GPTOSS_EP_PLACEMENT")
+
+
+def gptoss_fixed_step_fast_enabled() -> bool:
+    """Whether fixed per-step sync, collective, and launch reductions for GptOss EP8 are enabled (default off)."""
+    return env_flag("HALO_GPTOSS_FIXED_STEP_FAST")
+
+
+def gptoss_async_precompile_enabled() -> bool:
+    """Whether parallel multi-TU CUDA build and background Triton precompilation are enabled for GptOss (default off)."""
+    return env_flag("HALO_GPTOSS_ASYNC_PRECOMPILE")
+
+
+PARALLEL_PYCACHE_ENV = "HALO_PARALLEL_PYCACHE"
+SMPO_PROMPT_ONCE_ENV = "HALO_SMPO_PROMPT_ONCE"
+
+
+def parallel_pycache_enabled() -> bool:
+    """Whether ``HALO_PARALLEL_PYCACHE`` compiles uncached Python imports in parallel worker processes at startup."""
+    return env_flag(PARALLEL_PYCACHE_ENV, False)
+
+
+LAZY_IMPORTS_ENV = "HALO_LAZY_IMPORTS"
+
+
+def lazy_imports_enabled() -> bool:
+    """Whether ``HALO_LAZY_IMPORTS`` enables demand-loaded imports and fast metadata discovery at startup."""
+    return env_flag(LAZY_IMPORTS_ENV, False)
+
+
+def smpo_prompt_once_enabled() -> bool:
+    """Whether SMPO runs each pair's shared prompt through the backbone once instead of twice (default off)."""
+    return env_flag(SMPO_PROMPT_ONCE_ENV, False)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

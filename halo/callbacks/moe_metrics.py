@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import Sequence
 from functools import partial
 
@@ -14,15 +15,19 @@ import torch.distributed as dist
 from transformers import TrainerCallback
 
 from halo.checkpoint.format import MOE_EXPERT_TOKEN_COUNTS_FILE
+from halo.env import gptoss_fixed_step_fast_enabled
 from halo.hardware import current_device
+from halo.kernels.gpt_oss_aux_loss import gptoss_fused_aux_loss_enabled
 from halo.kernels.histogram import accumulate_bincount
 from halo.log import warn_once
+from halo.models.families.gpt_oss import consume_fast_moe_counts, gptoss_fast_path_enabled
 from halo.models.gradient_checkpointing import counts_toward_expert_load
 from halo.models.introspection.config_access import (
     get_config_field,
     set_config_field_run_scoped,
 )
 from halo.models.introspection.loops import module_calls
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import resolve_expert_load_weights
 from halo.models.moe.router_logits import ROUTER_LOGITS_KEY, DeclaredRouter, declared_routers, router_logits_forced_off
 from halo.runtime.collectives import combine_across_ranks
@@ -77,6 +82,78 @@ def compute_moe_load_metrics(
         "moe/load_max_first": load_max_first,
         "moe/load_max_last": load_max_last,
         "moe/num_layers": float(counts.shape[0]),
+    }
+
+
+def compute_moe_load_metrics_from_host(
+    flat_counts: Sequence[float],
+    num_layers: int,
+    num_experts: int,
+    exclude_last_slot: bool = False,
+) -> dict[str, float]:
+    """Host-side equivalent of :func:`compute_moe_load_metrics` on already-reduced flat ``[num_layers * num_experts]``
+    totals, eliminating the 14 per-step GPU summary kernels and separate host sync."""
+    e_eff = num_experts - 1 if (exclude_last_slot and num_experts > 1) else num_experts
+    uniform = 1.0 / max(e_eff, 1)
+    inv_e = 1.0 / max(e_eff, 1)
+    max_sum = 0.0
+    min_sum = 0.0
+    cv_sum = 0.0
+    dead_sum = 0.0
+    first_max = 0.0
+    last_max = 0.0
+
+    for layer_idx in range(num_layers):
+        row_start = layer_idx * num_experts
+        row_total = 0.0
+        for e in range(e_eff):
+            row_total += flat_counts[row_start + e]
+        denom = row_total if row_total >= 1.0 else 1.0
+        inv_denom = 1.0 / denom
+
+        l_max = -1.0
+        l_min = float("inf")
+        frac_sum = 0.0
+        dead = 0
+        for e in range(e_eff):
+            c = flat_counts[row_start + e]
+            if c == 0.0:
+                dead += 1
+            f = c * inv_denom
+            if f > l_max:
+                l_max = f
+            if f < l_min:
+                l_min = f
+            frac_sum += f
+
+        mean_f = frac_sum * inv_e
+        var_sum = 0.0
+        for e in range(e_eff):
+            diff = flat_counts[row_start + e] * inv_denom - mean_f
+            var_sum += diff * diff
+        std_f = math.sqrt(var_sum * inv_e)
+        cv = std_f / (mean_f if mean_f >= 1e-9 else 1e-9)
+
+        layer_max_norm = l_max / uniform
+        layer_min_norm = l_min / uniform
+        max_sum += layer_max_norm
+        min_sum += layer_min_norm
+        cv_sum += cv
+        dead_sum += dead * inv_e
+        if layer_idx == 0:
+            first_max = layer_max_norm
+        if layer_idx == num_layers - 1:
+            last_max = layer_max_norm
+
+    inv_layers = 1.0 / max(num_layers, 1)
+    return {
+        "moe/load_max": max_sum * inv_layers,
+        "moe/load_min": min_sum * inv_layers,
+        "moe/load_cv": cv_sum * inv_layers,
+        "moe/dead_frac": dead_sum * inv_layers,
+        "moe/load_max_first": first_max,
+        "moe/load_max_last": last_max,
+        "moe/num_layers": float(num_layers),
     }
 
 
@@ -281,6 +358,9 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         self.enable_router_logits = bool(enable_router_logits)
 
         self._counters: list[torch.Tensor | None] = []
+        self._fast_step_counts: torch.Tensor | None = None
+        self._fast_step_counts_owned: bool = False
+        self._fast_run_counts: torch.Tensor | None = None
         self._hook_handles: list = []
         self._model_type: str | None = None
         self._warned_logits_only: set = set()
@@ -320,18 +400,31 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         self._model_type = getattr(cfg, "model_type", type(cfg).__name__)
         # A second train() on the same callback would stack another hook per router and double every count.
         self._remove_hooks()
+        self._fast_step_counts = None
+        self._fast_step_counts_owned = False
+        self._fast_run_counts = None
         routers = declared_routers(model)
-        if routers:
+        if (
+            routers
+            and self._model_type == "gpt_oss"
+            and (gptoss_fast_path_enabled() or gptoss_fused_aux_loss_enabled() or gptoss_fixed_step_fast_enabled())
+        ):
+            self._counters = []
+            self._record_layer_passes(model, [router.module for router in routers])
+            self._hook_handles = [model.register_forward_hook(self._fast_counts_hook)]
+            source = f"fast batched counts ({len(routers)} layers)"
+        elif routers:
             self._counters = [None] * len(routers)
             self._record_layer_passes(model, [router.module for router in routers])
             self._hook_handles = [
                 router.module.register_forward_hook(partial(self._router_hook, position, router))
                 for position, router in enumerate(routers)
             ]
+            source = f"{len(routers)} routers"
         else:
             self._hook_handles = [model.register_forward_hook(self._model_output_hook)]
+            source = "the model output's router_logits"
         if is_global_main_process():
-            source = f"{len(routers)} routers" if routers else "the model output's router_logits"
             logger.info(
                 f"MoEMetricsCallback wired on {type(model).__name__} via {source} "
                 f"(topk={self.topk}, exclude_last_slot={self.exclude_last_slot}, "
@@ -340,6 +433,33 @@ class MoEMetricsCallback(MoELoadMetricsBase):
 
     @torch.no_grad()
     def on_step_end(self, args, state, control, **kwargs):
+        if self._fast_step_counts is not None:
+            step_counts = self._fast_step_counts
+            if self._first_counted_step is None:
+                self._first_counted_step = int(state.global_step)
+            step_i64 = step_counts.detach().round().to(torch.int64)
+            if self._fast_run_counts is None:
+                self._fast_run_counts = step_i64
+            else:
+                self._fast_run_counts.add_(step_i64)
+            if state.global_step % self.log_every_n_steps != 0:
+                self._clear_fast_step_counts()
+                return
+            num_layers, max_e = rank_max([step_counts.shape[0], step_counts.shape[1]], group=self.reduce_group)
+            if step_counts.shape == (num_layers, max_e):
+                stacked = step_counts.clone()
+            else:
+                stacked = torch.zeros(num_layers, max_e, device=step_counts.device, dtype=torch.float32)
+                stacked[: step_counts.shape[0], : step_counts.shape[1]] = step_counts
+            if get_global_world_size() > 1:
+                dist.all_reduce(stacked, op=dist.ReduceOp.SUM, group=self.reduce_group)
+            self._pending = compute_moe_load_metrics(stacked, exclude_last_slot=self.exclude_last_slot)
+            if self._first_log and is_global_main_process():
+                logger.info(f"MoEMetricsCallback first metrics: L={num_layers}, {self._pending}")
+            self._first_log = False
+            self._clear_fast_step_counts()
+            return
+
         counters = self._counters
         self._count_step(state.global_step, counters)
         # The gate reads rank-uniform trainer state, so no rank can skip the collective below.
@@ -416,6 +536,81 @@ class MoEMetricsCallback(MoELoadMetricsBase):
             self._counters[position] = accumulate_bincount(
                 self._counters[position], indices, logits.shape[-1], weights=resolve_expert_load_weights(indices)
             )
+
+    @torch.no_grad()
+    def run_counts_record(self, global_step: int, token_replicas: int) -> dict | None:
+        if self._fast_run_counts is not None:
+            self._run_counts = [self._fast_run_counts[i] for i in range(self._fast_run_counts.shape[0])]
+        return super().run_counts_record(global_step, token_replicas)
+
+    def restore_run_counts(self, record: dict | None) -> None:
+        self._fast_run_counts = None
+        super().restore_run_counts(record)
+
+    def _clear_fast_step_counts(self) -> None:
+        if gptoss_fixed_step_fast_enabled():
+            self._fast_step_counts = None
+            self._fast_step_counts_owned = False
+        elif self._fast_step_counts is not None:
+            self._fast_step_counts.zero_()
+
+    def can_defer_fast_step_end(self, global_step: int, expected_shape: tuple[int, int]) -> bool:
+        """Whether this step's ``[L, E]`` counts can fold into the trainer's single end-of-step reduce + D2H copy."""
+        return (
+            self.reduce_group is None
+            and self._fast_step_counts is not None
+            and tuple(self._fast_step_counts.shape) == expected_shape
+            and (global_step % self.log_every_n_steps == 0)
+        )
+
+    @torch.no_grad()
+    def take_fast_step_counts_for_fused_reduce(self, global_step: int) -> torch.Tensor:
+        """Record this step's local running totals and hand over ``[L, E]`` counts for consolidated reduction."""
+        step_counts = self._fast_step_counts
+        assert step_counts is not None
+        if self._first_counted_step is None:
+            self._first_counted_step = int(global_step)
+        step_i64 = step_counts.detach().round().to(torch.int64)
+        if self._fast_run_counts is None:
+            self._fast_run_counts = step_i64
+        else:
+            self._fast_run_counts.add_(step_i64)
+        self._fast_step_counts = None
+        self._fast_step_counts_owned = False
+        return step_counts
+
+    def finish_fused_step_end(self, flat_counts: Sequence[float], shape: tuple[int, int]) -> None:
+        """Compute ``moe/*`` metrics on host from consolidated reduced counts and mark the step logged."""
+        num_layers, num_experts = shape
+        self._pending = compute_moe_load_metrics_from_host(
+            flat_counts, num_layers, num_experts, exclude_last_slot=self.exclude_last_slot
+        )
+        if self._first_log and is_global_main_process():
+            logger.info(f"MoEMetricsCallback first metrics: L={num_layers}, {self._pending}")
+        self._first_log = False
+
+    def _fast_counts_hook(self, module, inputs, output):
+        """Consume the batched ``[L, E]`` router counts produced by the GptOss fast path; fall back if absent."""
+        if not module.training or not counts_toward_expert_load():
+            return
+        base = base_transformers_model(module)
+        raw_counts = consume_fast_moe_counts(base, output)
+        if raw_counts is None:
+            self._model_output_hook(module, inputs, output)
+            return
+        with torch.no_grad():
+            if self._fast_step_counts is None or self._fast_step_counts.shape != raw_counts.shape:
+                if gptoss_fixed_step_fast_enabled():
+                    self._fast_step_counts = raw_counts.detach()
+                    self._fast_step_counts_owned = False
+                else:
+                    self._fast_step_counts = raw_counts.detach().clone()
+                    self._fast_step_counts_owned = True
+            else:
+                if not self._fast_step_counts_owned:
+                    self._fast_step_counts = self._fast_step_counts.clone()
+                    self._fast_step_counts_owned = True
+                self._fast_step_counts.add_(raw_counts.detach())
 
     def _model_output_hook(self, module, inputs, output):
         """Fallback: per-layer logits off the model output, for a modeling declaring no router."""

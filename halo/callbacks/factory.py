@@ -8,10 +8,12 @@ from transformers import TrainerCallback
 
 from halo.callbacks.balancing import BalancingBiasCallback
 from halo.callbacks.efficiency import EfficiencyCallback
+from halo.callbacks.gpt_oss_ep_placement import GptOssEPPlacementCallback
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.callbacks.parameter_stats import ParameterStatsCallback
 from halo.callbacks.torch_profiler import TorchProfilerCallback
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import gptoss_ep_placement_enabled
 from halo.models.moe.balancing import BIAS_UPDATE_MODES, BalancingMode
 from halo.models.moe.config_fields import resolve_moe_routing
 
@@ -88,6 +90,9 @@ def build_run_callbacks(
                 log_every_n_steps=_metric_log_period(training_config),
             )
         )
+
+    if gptoss_ep_placement_enabled() and routing.routes_between_experts:
+        callbacks.append(GptOssEPPlacementCallback())
 
     if args.enable_torch_profiler:
         callbacks.append(
