@@ -1,5 +1,5 @@
-"""CPU unit tests for the Qwen3 LoRA I-196 stack composition: switch-off invariance to 025fea67, co-installation of
-I-185 host collapse with I-160 v2 and I-012 fused chunked head loss, token-threshold delegation to v2, and zero
+"""CPU unit tests for the Qwen3 LoRA stack composition: switch-off invariance to baseline, co-installation of
+host collapse with v2 and fused chunked head loss, token-threshold delegation to v2, and zero
 strong-reference retention when v2 releases BF16 base weights into cached FP8 storage."""
 
 from __future__ import annotations

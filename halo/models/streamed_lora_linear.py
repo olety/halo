@@ -17,7 +17,7 @@ from halo.kernels.frozen_fp8_linear import blockwise_fp8_refusal, frozen_fp8_lin
 from halo.kernels.lora_up_accumulate import LoRATerm, lora_up_accumulate_refusal
 
 # Tokens per forward under which a LoRA linear keeps PEFT's own forward: a step that small waits on the host, and the
-# stream's autograd function and op take more host time per call than PEFT's three launches (I-148 on an H200).
+# stream's autograd function and op take more host time per call than PEFT's three launches (measured on an H200).
 MIN_TOKENS_SWITCH = "HALO_LORA_UP_STREAM_MIN_TOKENS"
 MIN_TOKENS_DEFAULT = 8192
 # On (0: bf16): each installed linear's frozen base runs its forward and input-gradient GEMMs in 128x128 block-scaled
