@@ -10,7 +10,9 @@ import shutil
 import types
 import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any
+from weakref import WeakSet
 
 import datasets
 import numpy as np
@@ -30,11 +32,11 @@ from halo.data.pipeline.map_cache_key import (
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
-from halo.hardware import available_cpu_count
+from halo.hardware import available_cpu_count, available_host_ram_bytes
 from halo.runtime.collectives import broadcast_from_rank0
-from halo.runtime.consensus import store_join_recorded_failure
+from halo.runtime.consensus import rank_consensus, store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
+from halo.runtime.ranks import get_global_rank, get_global_world_size, get_local_world_size, is_local_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +194,41 @@ def _map_with_columns_by_split(
     )
 
 
+# Only the script's two raw splits and their descendants, not other maps in trainer construction.
+_private_splits: ContextVar[WeakSet[Dataset] | None] = ContextVar("private_splits", default=None)
+
+
+def _small_preference_splits(ds: DatasetDict) -> bool:
+    if _scratch_cache_dir is not None or _private_splits.get() is not None or set(ds) != {"train", "test"}:
+        return False
+    for split in ds.values():
+        if type(split) is not Dataset or not len(split) or split.format["type"] is not None:
+            return False
+        if not {"chosen", "rejected"}.issubset(split.column_names) or "prompt_input_ids" in split.column_names:
+            return False
+    # Leave room for expanded templates, token lists, writer batches and the other local ranks.
+    size = sum(split.data.nbytes for split in ds.values())
+    return size <= 32 * 1024**2 and 32 * size * get_local_world_size() <= (available_host_ram_bytes() or 0)
+
+
+@contextlib.contextmanager
+def private_preference_maps(ds: DatasetDict, *, requested: bool, presharded: bool, data_parallel_size: int):
+    """COLLECTIVE: deterministic text preparation for one consumer per shard. Even a repeated eval split
+    is computed locally. Vote before diverging in cache-directory and failure collectives."""
+    world = get_global_world_size()
+    eligible = requested and (world == 1 or (presharded and data_parallel_size == world))
+    if not rank_consensus(eligible and _small_preference_splits(ds)).all_ok:
+        if requested:
+            logger.info("Private preference maps unavailable; using coordinated cache on all ranks")
+        yield
+        return
+    token = _private_splits.set(WeakSet(ds.values()))
+    try:
+        yield
+    finally:
+        _private_splits.reset(token)
+
+
 def _cached_map_or_filter(
     operation: str,
     dataset: Dataset | DatasetDict,
@@ -213,6 +250,22 @@ def _cached_map_or_filter(
             f"op's own num_proc parameter."
         )
     reject_self_capturing_fn(fn, num_proc, operation_name)
+    private = _private_splits.get()
+    if private is not None and _scratch_cache_dir is None and isinstance(dataset, Dataset) and dataset in private:
+
+        def run_private():
+            result = getattr(dataset, operation)(
+                fn, desc=desc, num_proc=None, keep_in_memory=True, load_from_cache_file=False, **op_kwargs
+            )
+            # A filter may copy the source stamp. Use the transformed HF identity, never a published cache name.
+            stamp_cache_key(result, f"private:{result._fingerprint}")
+            private.add(result)
+            return result
+
+        result, failure = _run_or_record(run_private, f"[{operation_name}] Private (rank {get_global_rank()})")
+        _reject_operation_failure(failure, operation_name)
+        return result
+
     cache_file_name = map_cache_file_name(operation, fn, dataset, desc, op_kwargs, cache_key_extras=cache_key_extras)
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.

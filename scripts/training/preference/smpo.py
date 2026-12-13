@@ -5,6 +5,8 @@ checkpoint, the data path the run, so a multimodal checkpoint on text-only pairs
 A VLM run passes raw rows through: the trainer templates them and auto-selects ``DataCollatorForVLMSMPO``. It supports
 none of CP, PP or padding_free."""
 
+from contextlib import nullcontext
+
 import torch
 
 from halo.config_validation import reject_non_default_args, reject_unsupported_args
@@ -12,6 +14,7 @@ from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.preference import SMPOConfig, SMPOScriptArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.data.conversation import template_column_kwargs
+from halo.data.pipeline.coordinated_map import private_preference_maps
 from halo.entrypoints.data_setup import (
     apply_vision_options,
     load_script_datasets,
@@ -38,7 +41,7 @@ from halo.entrypoints.script import (
     with_distributed_teardown,
 )
 from halo.entrypoints.smpo_fast_path import install_smpo_fast_path, resolve_smpo_attn_default
-from halo.env import gptoss_async_precompile_enabled
+from halo.env import env_flag, gptoss_async_precompile_enabled
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
@@ -131,34 +134,43 @@ def main():
     if precompile_active:
         wait_gptoss_async_precompile()
 
-    # On the VLM arm the rows reach the trainer untemplated, the empty-reply pairs dropped: the trainer
-    # normalizes and chat-templates them itself, through the processor it holds as processing_class.
-    train_dataset, eval_dataset, generate_callback = prepare_script_preference_data(
-        args,
-        smpo_config,
-        ds,
-        tokenizer,
-        is_vlm_data=is_vlm,
-        generation_max_prompt_length=smpo_config.max_prompt_length,
-    )
+    preparation = nullcontext()
+    if not is_vlm and model_type_matches(model.config, "gpt_oss"):
+        preparation = private_preference_maps(
+            ds,
+            requested=env_flag("HALO_SMPO_PRIVATE_MAPS") and context.resume_checkpoint is None,
+            presharded=dataset_presharded,
+            data_parallel_size=parallelism_config.data_parallel_size,
+        )
+    with preparation:
+        # On the VLM arm the rows reach the trainer untemplated, the empty-reply pairs dropped: the trainer
+        # normalizes and chat-templates them itself, through the processor it holds as processing_class.
+        train_dataset, eval_dataset, generate_callback = prepare_script_preference_data(
+            args,
+            smpo_config,
+            ds,
+            tokenizer,
+            is_vlm_data=is_vlm,
+            generation_max_prompt_length=smpo_config.max_prompt_length,
+        )
 
-    callbacks = configure_balancing_and_build_callbacks(
-        args, smpo_config, model, context, generate_callback=generate_callback
-    )
+        callbacks = configure_balancing_and_build_callbacks(
+            args, smpo_config, model, context, generate_callback=generate_callback
+        )
 
-    barrier()
+        barrier()
 
-    trainer = SMPOTrainer(
-        model=model,
-        args=smpo_config,
-        train_dataset=train_dataset,
-        eval_dataset=eval_dataset,
-        processing_class=processing_class,
-        peft_config=peft_config,
-        callbacks=callbacks,
-        **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
-        is_vlm=is_vlm,
-    )
+        trainer = SMPOTrainer(
+            model=model,
+            args=smpo_config,
+            train_dataset=train_dataset,
+            eval_dataset=eval_dataset,
+            processing_class=processing_class,
+            peft_config=peft_config,
+            callbacks=callbacks,
+            **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
+            is_vlm=is_vlm,
+        )
     install_smpo_fast_path(trainer)
     run_trainer(
         trainer,

@@ -81,6 +81,9 @@ the default.
 - **Dataset map and packing workers:** `HALO_DATASET_NUM_PROC` overrides the default (three
   quarters of the CPUs the process may use, at most 64; all but two in
   `prepare_dataset.py`), for example on a memory-tight host.
+- **Small GPT-OSS text SMPO shards:** `HALO_SMPO_PRIVATE_MAPS=1` prepares train, test and
+  generation rows in the calling process. No intermediate map cache is written or reused.
+  Default `0` keeps the shared disk cache and worker settings.
 - **A fused kernel fails on your GPU:** turn off the one that fails
   ([Turning off a fused kernel](../agent-docs/reference/troubleshooting.md#turning-off-a-fused-kernel) ↗).
   - `HALO_FUSED_GLU=0`: the GLU kernels.
