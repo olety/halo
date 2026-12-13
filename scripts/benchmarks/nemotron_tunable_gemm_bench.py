@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Parity & interleaved A/B benchmark for ``HALO_NEMOTRON_TUNABLE_GEMM`` (I-284) on Nemotron-H Lightning head.
+"""Parity & interleaved A/B benchmark for ``HALO_NEMOTRON_TUNABLE_GEMM`` on Nemotron-H Lightning head.
 
 Compares ``HALO_NEMOTRON_TUNABLE_GEMM=0`` vs ``1`` with ``HALO_NEMOTRON_FAST_PATH=1``,
 ``HALO_NEMOTRON_COMPACT_MOE=1``, and ``HALO_NEMOTRON_FAST_ATTENTION=1`` active on both sides under

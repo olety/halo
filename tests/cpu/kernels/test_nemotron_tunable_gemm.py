@@ -1,4 +1,4 @@
-"""CPU tests for ``HALO_NEMOTRON_TUNABLE_GEMM`` (I-284): default-off identity, Nemotron 3*2^k bucketing,
+"""CPU tests for ``HALO_NEMOTRON_TUNABLE_GEMM``: default-off identity, Nemotron 3*2^k bucketing,
 CPU exact fallbacks for 2D/addmm/QKV/grouped/int32-sort, and zero-copy packed FA3 grad recovery."""
 
 import pytest

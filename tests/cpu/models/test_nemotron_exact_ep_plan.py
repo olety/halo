@@ -198,7 +198,7 @@ class _MockLightning52LBackbone(nn.Module):
 
 
 def _i295_physical_hbm_gib(tokens: int, k_attn: int, k_moe: int, k_mamba: int, *, skew: float) -> float:
-    """I-295 physical 8x H200 HBM model (static + activations + backward transient + DeepEP arena + NCCL)."""
+    """Physical 8x H200 HBM model (static + activations + backward transient + DeepEP arena + NCCL)."""
     h, k, m_moe, m_sh = 2688, 6, 1856, 3712
     e_uniq = 8.0 * (1.0 - math.comb(112, 6) / math.comb(128, 6))
     rr = e_uniq * min(skew, 1.15)
@@ -231,7 +231,7 @@ def test_exact_ep_plan_off_by_default_preserves_base_formula(monkeypatch):
     model = _MockLightning52LBackbone(ep_size=8)
     moe_layer = next(layer for layer in model.layers if layer.block_type == "moe")
 
-    # Default estimate_compact_layer_bytes stays byte-identical to e27641a3.
+    # Default estimate_compact_layer_bytes stays byte-identical to baseline.
     tokens = 49152
     base_bytes = estimate_compact_layer_bytes(moe_layer.mixer, tokens, 2688)
     expected_base = int(tokens * 6 * 1.25) * 1856 * 2 + tokens * 3712 * 2 + 3 * tokens * 2688 * 2
@@ -241,7 +241,7 @@ def test_exact_ep_plan_off_by_default_preserves_base_formula(monkeypatch):
     exact_bytes = estimate_compact_layer_bytes(moe_layer.mixer, tokens, 2688, exact_ep_accounting=True)
     assert exact_bytes > base_bytes + int(1.5 * _GIB)
 
-    # Off on CPU returns None just like e27641a3.
+    # Off on CPU returns None just like baseline.
     assert nemotron_fast.build_ep_single_pass_plan(model, tokens, 2688, torch.device("cpu")) is None
 
 
@@ -288,7 +288,7 @@ def test_exact_ep_plan_fits_139_8_gib_across_all_11_points_and_grpo_under_skew(m
     model = _MockLightning52LBackbone(ep_size=8)
     dev = torch.device("cpu")
 
-    # Sanity check: the old e27641a3 over-aggressive plan (keeping 23/23 MoE + 6A at 49,152) exceeds 139.8 GiB!
+    # Sanity check: the older over-aggressive plan (keeping 23/23 MoE + 6A at 49,152) exceeds 139.8 GiB!
     assert _i295_physical_hbm_gib(49152, 6, 23, 0, skew=1.20) > _H200_USABLE_GIB
 
     for label, tokens in _ALL_POINTS:
@@ -309,7 +309,7 @@ def test_exact_ep_plan_fits_139_8_gib_across_all_11_points_and_grpo_under_skew(m
         assert k_attn == 6, f"{label}: k_attn={k_attn}"
         assert plan.planned_bytes <= plan.budget_bytes
 
-        # Physical HBM under I-295 model stays strictly below 139.8 GiB at s_mem = 1.00, 1.20, AND 1.35!
+        # Physical HBM under the HBM model stays strictly below 139.8 GiB at s_mem = 1.00, 1.20, AND 1.35!
         for skew in (1.00, 1.20, 1.35):
             phys_gib = _i295_physical_hbm_gib(tokens, k_attn, k_moe, k_mamba, skew=skew)
             assert phys_gib <= _H200_USABLE_GIB - 10.0, (
