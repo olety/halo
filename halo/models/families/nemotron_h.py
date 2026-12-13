@@ -18,7 +18,7 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 from transformers.utils.deprecation import deprecate_kwarg
 
-from halo.env import env_flag, env_float, nemotron_async_precompile_enabled
+from halo.env import env_flag, env_float, nemotron_async_precompile_enabled, nemotron_logit_headroom_enabled
 from halo.kernels.gated_rms_norm import gated_rms_norm, warm_gated_rms_norm, warm_rms_norm
 from halo.kernels.mamba2_scan.chunk_scan import mamba2_chunk_scan, warm_mamba2_chunk_scan
 from halo.kernels.mamba2_scan.forward import resolve_kernel_config_gpu
@@ -39,6 +39,7 @@ from halo.models.nemotron_h_compact_moe import (
     is_nemotron_compact_moe_enabled,
     is_nemotron_compact_single_pass_enabled,
 )
+from halo.models.nemotron_logit_headroom import has_headroom_for_mixer, install_nemotron_logit_headroom
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -485,6 +486,18 @@ def _run_once_per_step(forward: Callable) -> Callable:
             return (replayed, *graph.rest) if graph.rest else replayed
         if torch.is_grad_enabled() or not env_flag("HALO_NEMOTRON_SINGLE_PASS", True):
             return forward(self, hidden_states, *args, **kwargs)
+        if nemotron_logit_headroom_enabled():
+            if not has_headroom_for_mixer(self, hidden_states, include_estimate=True):
+                return forward(self, hidden_states, *args, **kwargs)
+            with torch.enable_grad():
+                graph_input = hidden_states.detach().requires_grad_()
+                output = forward(self, graph_input, *args, **kwargs)
+            mixed, rest = (output[0], output[1:]) if isinstance(output, tuple) else (output, ())
+            rest = tuple(member.detach() if isinstance(member, torch.Tensor) else member for member in rest)
+            if has_headroom_for_mixer(self, mixed, include_estimate=False):
+                slot["graph"] = _FirstPassGraph(graph_input, mixed, rest)
+            mixed = mixed.detach()
+            return (mixed, *rest) if isinstance(output, tuple) else mixed
         with torch.enable_grad():
             graph_input = hidden_states.detach().requires_grad_()
             output = forward(self, graph_input, *args, **kwargs)
@@ -666,6 +679,8 @@ def apply_nemotron_h_patches() -> None:
         apply_nemotron_fast_attention_patches()
         if nemotron_fast_path_enabled():
             install_nemotron_fast_path()
+        if nemotron_logit_headroom_enabled():
+            install_nemotron_logit_headroom()
         return
     patch = "apply_nemotron_h_patches"
     verify_upstream_parameters(
@@ -717,6 +732,8 @@ def apply_nemotron_h_patches() -> None:
     apply_nemotron_fast_attention_patches()
     if nemotron_fast_path_enabled():
         install_nemotron_fast_path()
+    if nemotron_logit_headroom_enabled():
+        install_nemotron_logit_headroom()
     register_kernel_warmup(warm_mamba_scan_kernels)
     register_kernel_warmup(warm_gated_norm_kernels)
     register_kernel_warmup(warm_block_norm_kernels)

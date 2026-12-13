@@ -18,7 +18,14 @@ import torch.nn.functional as F
 import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 from transformers.modeling_outputs import MoeModelOutputWithPast
 
-from halo.env import env_flag, env_float, env_str, nemotron_async_precompile_enabled, nemotron_cold_step1_opt_enabled
+from halo.env import (
+    env_flag,
+    env_float,
+    env_str,
+    nemotron_async_precompile_enabled,
+    nemotron_cold_step1_opt_enabled,
+    nemotron_logit_headroom_enabled,
+)
 from halo.kernels.blockwise_fp8_sm90 import (
     BlockwiseFP8Mode,
     fp8_linear,
@@ -117,6 +124,11 @@ from halo.models.nemotron_h_compact_moe import (
     resolve_nemotron_fp8_saved_moe_mode,
     resolve_selection_bias,
     supports_single_pass_retention,
+)
+from halo.models.nemotron_logit_headroom import (
+    USABLE_HBM_FRACTION,
+    backbone_headroom_scope,
+    resolve_active_logits_reserve_bytes,
 )
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -623,6 +635,12 @@ def _build_exact_ep_single_pass_plan(
     fraction = _single_pass_budget_fraction()
     eff_fraction = _EXACT_EP_BUDGET_FRACTION if fraction is None else fraction
     budget_bytes = max(0, int(total_mem * eff_fraction) - non_torch_bytes - workspace_bytes)
+    logits_reserve = resolve_active_logits_reserve_bytes(tokens)
+    if logits_reserve > 0:
+        physical_cap = max(
+            0, int(total_mem * USABLE_HBM_FRACTION) - non_torch_bytes - workspace_bytes - logits_reserve
+        )
+        budget_bytes = min(budget_bytes, physical_cap)
 
     single_pass_on = _single_pass_enabled()
     attn_keep: dict[int, bool] = {}
@@ -906,6 +924,12 @@ def build_compact_single_pass_plan(
     fraction = _single_pass_budget_fraction()
     eff_fraction = _COMPACT_SINGLE_PASS_FRACTION if fraction is None else fraction
     budget_bytes = max(0, int(total_mem * eff_fraction) - non_torch_bytes - workspace_bytes)
+    logits_reserve = resolve_active_logits_reserve_bytes(tokens)
+    if logits_reserve > 0:
+        physical_cap = max(
+            0, int(total_mem * USABLE_HBM_FRACTION) - non_torch_bytes - workspace_bytes - logits_reserve
+        )
+        budget_bytes = min(budget_bytes, physical_cap)
 
     single_pass_on = _single_pass_enabled()
     layer_infos: list[tuple[int, nn.Module, _BlockPlan, bool]] = []
@@ -1855,6 +1879,7 @@ def _cached_compact_single_pass_plan(
         nemotron_ep_overlap_enabled(),
         resolve_nemotron_fp8_saved_moe_mode(),
         mamba2_scan_pipelined_enabled(),
+        resolve_active_logits_reserve_bytes(tokens),
         tuple(sorted(_peak_ep_tokens.items())),
     )
     cached = _compact_plan_cache.get(model)
@@ -1896,6 +1921,18 @@ def _fast_model_forward(
         or not _all_attended_mask(attention_mask, halo_all_attended if isinstance(halo_all_attended, bool) else None)
     ):
         _stats["backbone_fallback"] += 1
+        if nemotron_logit_headroom_enabled():
+            with backbone_headroom_scope(self, input_ids=input_ids, inputs_embeds=inputs_embeds):
+                return original(
+                    self,
+                    input_ids=input_ids,
+                    inputs_embeds=inputs_embeds,
+                    position_ids=position_ids,
+                    cache=cache,
+                    use_cache=use_cache,
+                    attention_mask=attention_mask,
+                    **kwargs,
+                )
         return original(
             self,
             input_ids=input_ids,

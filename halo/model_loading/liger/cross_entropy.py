@@ -30,6 +30,7 @@ from halo.models.head_transform import HeadTransform, resolve_head_transform, re
 from halo.models.introspection.config_access import get_config_field, model_type_matches
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.nemotron_block_graph import nemotron_sync_graph_opt_enabled
+from halo.models.nemotron_logit_headroom import causal_lm_headroom_scope, should_keep_bf16_logits
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
@@ -403,16 +404,38 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             if sync_opt and halo_all_attended is not None and can_consume_flag
             else {}
         )
-        outputs = self.model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            **{cache_name: cache},
-            **model_extra,
-            **kwargs,
-        )
+        if is_nemotron:
+            with causal_lm_headroom_scope(
+                self,
+                input_ids=input_ids,
+                inputs_embeds=inputs_embeds,
+                skip_logits=skip_logits,
+                logits_to_keep=logits_to_keep,
+                labels=labels,
+                shift_labels=shift_labels,
+                fp32_logits=fp32_logits,
+            ):
+                outputs = self.model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    inputs_embeds=inputs_embeds,
+                    use_cache=use_cache,
+                    **{cache_name: cache},
+                    **model_extra,
+                    **kwargs,
+                )
+        else:
+            outputs = self.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **{cache_name: cache},
+                **model_extra,
+                **kwargs,
+            )
 
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
@@ -423,7 +446,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             )
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)
-            if fp32_logits:
+            if fp32_logits and not (is_nemotron and should_keep_bf16_logits(self, logits, labels, shift_labels)):
                 logits = logits.float()
             if labels is not None or shift_labels is not None:
                 loss = self.loss_function(
@@ -442,6 +465,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             router_logits=getattr(outputs, "router_logits", None),
         )
 
+    lce_forward._halo_lce_forward = True
     return lce_forward
 
 

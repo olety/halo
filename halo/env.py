@@ -137,6 +137,7 @@ def ep_step_fast_enabled() -> bool:
 
 NEMOTRON_ASYNC_PRECOMPILE_ENV = "HALO_NEMOTRON_ASYNC_PRECOMPILE"
 NEMOTRON_COLD_STEP1_OPT_ENV = "HALO_NEMOTRON_COLD_STEP1_OPT"
+NEMOTRON_LOGIT_HEADROOM_ENV = "HALO_NEMOTRON_LOGIT_HEADROOM"
 
 
 def nemotron_async_precompile_enabled() -> bool:
@@ -149,6 +150,12 @@ def nemotron_cold_step1_opt_enabled() -> bool:
     """Whether Nemotron-H runs opt-in cold Step-1 specialization dedup, async Triton spec packing,
     minimal-header CPython-API multi-TU CUDA builds, and fast cold Step-1 autotuning (default off)."""
     return env_flag(NEMOTRON_COLD_STEP1_OPT_ENV)
+
+
+def nemotron_logit_headroom_enabled() -> bool:
+    """Whether Nemotron-H defers whole-plane fp32 logit casting during raw-logit training and reserves physical
+    headroom for downstream spilled layers and materialized logits in single-pass retention (default off)."""
+    return env_flag(NEMOTRON_LOGIT_HEADROOM_ENV)
 
 
 def watchdog_bounded_seconds() -> float:
