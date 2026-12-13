@@ -14,14 +14,20 @@ from typing import Any
 import torch
 import torch.distributed as dist
 import triton
+from liger_kernel.ops import fused_linear_cross_entropy as _liger_flce
 from liger_kernel.ops.cross_entropy import element_mul_kernel, liger_cross_entropy_kernel
-from liger_kernel.ops.fused_linear_cross_entropy import MAX_FUSED_SIZE
 
+from halo.entrypoints.nemotron_launch_fast import (
+    early_precompile_signature,
+    has_early_precompile_helper,
+    wait_early_precompile_helper,
+)
 from halo.env import (
     adamw_bf16_multi_tensor_enabled,
     nemotron_async_precompile_enabled,
     nemotron_cold_step1_opt_enabled,
     nemotron_fast_path_enabled,
+    nemotron_launch_fast_enabled,
     validate_removed_nemotron_switches,
 )
 from halo.kernels.mamba2_scan.forward import resolve_kernel_config_gpu
@@ -261,7 +267,8 @@ def build_liger_ce_compile_specs(
 
     vocab = int(vocab_size)
     hidden = int(hidden_size)
-    block_v = min(MAX_FUSED_SIZE, triton.next_power_of_2(max(1, vocab)))
+    max_fused_size = int(_liger_flce.MAX_FUSED_SIZE)
+    block_v = min(max_fused_size, triton.next_power_of_2(max(1, vocab)))
 
     if cold_step1_opt and average_tokens_across_devices is True:
         reductions: tuple[str, ...] = ("sum",)
@@ -307,7 +314,7 @@ def build_liger_ce_compile_specs(
                     BLOCK_SIZE=block_v,
                     num_warps=32,
                 )
-    block_h = min(MAX_FUSED_SIZE, triton.next_power_of_2(max(1, hidden)))
+    block_h = min(max_fused_size, triton.next_power_of_2(max(1, hidden)))
     emit(
         f"liger_elem_mul_h{hidden}",
         element_mul_kernel,
@@ -414,8 +421,9 @@ def start_nemotron_async_precompile_from_config(
         cold_step1_opt=cold_opt,
     )
     use_multi_tensor = adamw_bf16_multi_tensor_enabled()
+    launch_fast = nemotron_launch_fast_enabled()
 
-    def _build_and_submit_triton() -> int:
+    def _build_all_specs() -> list[TritonCompileSpec]:
         all_specs = list(build_nemotron_triton_compile_specs(cfg))
         if use_adamw_bf16:
             all_specs.extend(
@@ -439,12 +447,43 @@ def start_nemotron_async_precompile_from_config(
                     cold_step1_opt=cold_opt,
                 )
             )
-        all_specs = _deduplicate_triton_specs(all_specs)
+        return _deduplicate_triton_specs(all_specs)
+
+    def _build_and_submit_triton() -> int:
+        if launch_fast and has_early_precompile_helper():
+            # Warm in-process Triton backend hash (`ptxas --version`), JITFunction AST hashes, and lazy
+            # `adamw_bf16_multi_tensor` while model loading and the early precompile helper run in parallel;
+            # without this, Step 1 pays ~0.7s synchronously even when all cubins hit disk cache.
+            all_specs = _build_all_specs()
+            early_status = wait_early_precompile_helper()
+            expected_sig = early_precompile_signature(
+                sm=sm,
+                gpu_key=gpu_key,
+                dtype_name=str(dtype),
+                hidden_size=cfg.hidden_size,
+                vocab_size=cfg.vocab_size,
+                num_experts=cfg.num_experts,
+                top_k=cfg.top_k,
+                ep_size=ep_size,
+                has_seq_idx=has_seq_idx,
+                max_length=max_length,
+                fast_path=cfg.fast_path,
+                cold_step1_opt=cold_opt,
+                use_multi_tensor=use_multi_tensor,
+                use_adamw_bf16=use_adamw_bf16,
+                use_liger_kernel=use_liger_kernel,
+                max_grad_norm=max_grad_norm if cold_opt else None,
+                average_tokens_across_devices=average_tokens_across_devices if cold_opt else None,
+            )
+            if early_status == f"ok:{expected_sig}":
+                return 0
+            return submit_nemotron_triton_specs(all_specs, shard_rank=shard_rank, shard_world=shard_world)
+        all_specs = _build_all_specs()
         return submit_nemotron_triton_specs(all_specs, shard_rank=shard_rank, shard_world=shard_world)
 
-    if cold_opt:
-        # Overlap Triton ASTSource binder/cache-key construction (~2s first-run main-thread cost) with dataset/model
-        # load on one daemon coordinator thread joined in wait().
+    if cold_opt or (launch_fast and has_early_precompile_helper()):
+        # Overlap Triton ASTSource binder/cache-key construction (~2s first-run main-thread cost) or early helper
+        # completion wait with dataset/model load on one daemon coordinator thread joined in wait().
         _join_spec_coordinator()
 
         def _coord_run() -> None:

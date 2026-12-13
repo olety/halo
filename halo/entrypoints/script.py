@@ -29,8 +29,9 @@ from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.entrypoints.data_setup import carry_image_refusal_above_adapters, reject_pp_media_placeholder_rows
 from halo.entrypoints.ep_step_fast import install_ep_step_fast
+from halo.entrypoints.nemotron_launch_fast import join_early_cuda_init
 from halo.entrypoints.run_setup import configure_training_run, install_log_tee, prepare_distributed_resume
-from halo.env import adamw_bf16_multi_tensor_enabled, ep_step_fast_enabled, nccl_timeout
+from halo.env import adamw_bf16_multi_tensor_enabled, ep_step_fast_enabled, nccl_timeout, nemotron_launch_fast_enabled
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
@@ -93,6 +94,8 @@ def parse_script_args(*dataclass_types: type) -> Any:
     TrainingArguments touches ``self.device``, which makes accelerate initialize the default group without
     ``device_id``, costing a ``new_group`` per mesh dim and leaving every barrier to infer its device."""
     configure_training_logging()
+    if nemotron_launch_fast_enabled():
+        join_early_cuda_init()
     init_distributed()
     # Before the first Hub read: a follower reads only the cache its scope's main rank fills.
     verify_input_filesystem_sharing(

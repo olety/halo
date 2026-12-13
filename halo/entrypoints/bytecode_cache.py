@@ -231,6 +231,44 @@ _WAVE0_TRIGGER_PACKAGES = frozenset({"transformers", "huggingface_hub"})
 _WAVE1_TRIGGER_PACKAGES = frozenset(
     {"halo", "trl", "peft", "datasets", "accelerate", "wandb", "clearml", "fla", "liger_kernel"}
 )
+_LAZY_SKIP_PACKAGES = frozenset(
+    {
+        "clearml",
+        "wandb",
+        "rich",
+        "fla",
+        "scipy",
+        "bitsandbytes",
+        "networkx",
+        "flashoptim",
+        "gram_newton_schulz",
+        "boto3",
+        "botocore",
+        "aiobotocore",
+        "s3fs",
+        "s3transfer",
+        "jmespath",
+        "jsonschema",
+        "jsonschema_specifications",
+        "referencing",
+        "rfc3987_syntax",
+        "cryptography",
+        "rsa",
+        "oauthlib",
+        "jwt",
+        "aioitertools",
+        "awscrt",
+        "furl",
+        "orderedmultidict",
+        "pathlib2",
+        "pygments",
+        "colorama",
+        "wcwidth",
+        "blinker",
+        "deprecated",
+    }
+)
+_LAUNCH_FAST_EXTRA_SKIP_PACKAGES = frozenset({"liger_kernel"})
 
 _WANDB_SKIP_SUBDIRS = frozenset({"old", "plot", "sweeps", "cli", "integration", "testing", "vendor", "automations"})
 _WANDB_PROTO_SKIP = frozenset({"v3"})
@@ -529,6 +567,27 @@ def _is_sft_invocation(argv: Sequence[str]) -> bool:
     return any("sft" in arg.lower() for arg in argv)
 
 
+def _is_non_peft_invocation(argv: Sequence[str]) -> bool:
+    """Whether ``argv`` names a YAML setting ``use_peft: false`` without a CLI override turning PEFT on."""
+    for arg in argv[1:]:
+        low = arg.lower()
+        if "use_peft" in low and any(tok in low for tok in ("=true", "=1", "=yes", "=on")):
+            return False
+    for arg in argv[1:]:
+        if arg.endswith((".yaml", ".yml")) and os.path.isfile(arg):
+            try:
+                with open(arg, encoding="utf-8", errors="ignore") as fh:
+                    text = fh.read(8192).lower()
+            except OSError:
+                continue
+            for line in text.splitlines():
+                stripped = line.split("#", 1)[0].strip()
+                if stripped.startswith("use_peft:"):
+                    val = stripped.split(":", 1)[1].strip()
+                    return val in ("false", "0", "no", "off")
+    return False
+
+
 def _append_subdir_tasks(
     tasks: list[tuple[str, str]],
     pkg_name: str,
@@ -560,10 +619,12 @@ def _expand_tasks(
     tf_model_dirs: frozenset[str],
     *,
     is_sft: bool = False,
+    lazy_imports: bool = False,
+    launch_fast: bool = False,
 ) -> list[tuple[str, str]]:
     """Expand heavy top-level packages into pruned subtrees for balanced worker sharding."""
     tasks: list[tuple[str, str]] = []
-    effective_tf_dirs = tf_model_dirs | _ALWAYS_TF_MODELS
+    effective_tf_dirs = tf_model_dirs if (lazy_imports and launch_fast) else (tf_model_dirs | _ALWAYS_TF_MODELS)
     for name, path in roots:
         if os.path.isfile(path):
             tasks.append((name, path))
@@ -889,6 +950,9 @@ def activate_parallel_pycache(
     max_workers: int | None = None,
     sync: bool = False,
     launcher_parent: bool = False,
+    lazy_imports: bool = False,
+    launch_fast: bool = False,
+    cmdline: Sequence[str] | None = None,
 ) -> bool:
     """Start launch-scoped parallel compilation of uncached Python modules.
 
@@ -899,6 +963,8 @@ def activate_parallel_pycache(
     """
     state = _state()
     if state.active:
+        return False
+    if os.environ.get("_HALO_SKIP_NESTED_PYCACHE") == "1" and extra_roots is None:
         return False
     if os.name != "posix" or not hasattr(os, "fork"):
         return False
@@ -928,9 +994,25 @@ def activate_parallel_pycache(
     torch_uncached = "torch" in uncached_names
     if extra_roots is None and not torch_uncached and not launcher_parent:
         roots = [(n, p) for n, p in roots if n not in _TORCH_PREIMPORT_PACKAGES]
+    effective_argv: Sequence[str] = cmdline if cmdline else sys.argv
+    if extra_roots is None and lazy_imports and launch_fast:
+        lazy_skip = (
+            _LAZY_SKIP_PACKAGES
+            | _LAUNCH_FAST_EXTRA_SKIP_PACKAGES
+            | (frozenset({"peft"}) if _is_non_peft_invocation(effective_argv) else frozenset())
+        )
+        roots = [(n, p) for n, p in roots if n not in lazy_skip]
+        if not roots:
+            return False
 
-    tf_model_dirs = _detect_tf_model_dirs(sys.argv)
-    all_tasks = _expand_tasks(roots, tf_model_dirs, is_sft=_is_sft_invocation(sys.argv))
+    tf_model_dirs = _detect_tf_model_dirs(effective_argv)
+    all_tasks = _expand_tasks(
+        roots,
+        tf_model_dirs,
+        is_sft=_is_sft_invocation(effective_argv),
+        lazy_imports=lazy_imports,
+        launch_fast=launch_fast,
+    )
     if not all_tasks:
         return False
 

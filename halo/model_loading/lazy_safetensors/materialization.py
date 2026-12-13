@@ -6,8 +6,10 @@ from __future__ import annotations
 import gc
 import logging
 import os
+import threading
 from collections import defaultdict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -17,6 +19,7 @@ import torch.nn as nn
 from safetensors import safe_open
 from transformers import PreTrainedModel
 
+from halo.env import nemotron_launch_fast_enabled
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.checkpoint_coverage import verify_checkpoint_coverage
 from halo.model_loading.dtype import reject_fp8_tensor
@@ -125,6 +128,29 @@ def assign_tensor_to_model(model: nn.Module, key: str, tensor: torch.Tensor, *, 
         setattr(owner, attr, tensor)
 
 
+_PARALLEL_LOAD_MIN_PLANS = 16
+_PARALLEL_LOAD_MAX_WORKERS = 6
+
+
+def _advise_willneed(paths: list[str]) -> None:
+    """Best-effort ``posix_fadvise(POSIX_FADV_WILLNEED)`` across shard files to start OS page-cache read-ahead."""
+    fadvise = getattr(os, "posix_fadvise", None)
+    willneed = getattr(os, "POSIX_FADV_WILLNEED", None)
+    if fadvise is None or willneed is None:
+        return
+    for path in paths:
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            fadvise(fd, 0, 0, willneed)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
 class SafetensorsWeightLoader:
     """Materializes weight plans from a checkpoint whose index is ``weight_map``. Plan-named shards open before any
     read, so a missing one fails first; a shard reached only through a fan-in sibling opens on first use."""
@@ -134,6 +160,110 @@ class SafetensorsWeightLoader:
         self._weight_map = weight_map
         self._device = device
         self._handles: dict = {}
+
+    def _load_parallel(
+        self,
+        model: nn.Module,
+        live: list[WeightPlan],
+        *,
+        dtype: torch.dtype | None,
+        keep_fp32: frozenset[str],
+        pinned: frozenset[str],
+    ) -> int:
+        shard_files = sorted({plan.shard_file for plan in live})
+        shard_paths = [os.path.join(self._model_path, sf) for sf in shard_files]
+        _advise_willneed(shard_paths)
+        # Open every planned shard up front (matching serial behavior so a missing shard fails before any read).
+        for shard_file in shard_files:
+            self._handle(shard_file)
+        self._handles.clear()
+
+        tls = threading.local()
+
+        def _cpu_handle(shard_file: str):
+            handles = getattr(tls, "handles", None)
+            if handles is None:
+                handles = tls.handles = {}
+            handle = handles.get(shard_file)
+            if handle is None:
+                handle = handles[shard_file] = safe_open(
+                    os.path.join(self._model_path, shard_file), framework="pt", device="cpu"
+                )
+            return handle
+
+        def _read_cpu(disk_key: str, plan: WeightPlan) -> torch.Tensor:
+            shard_file = self._weight_map.get(disk_key)
+            if shard_file is None:
+                raise RuntimeError(
+                    f"Lazy load: planned checkpoint key {disk_key!r} (for model tensor {plan.model_key!r}) "
+                    f"is absent from the safetensors index at {self._model_path}."
+                )
+            s = _cpu_handle(shard_file).get_slice(disk_key)
+            if plan.action != WeightAction.EXPERT_SHARD:
+                return s[...]
+            shape = s.get_shape()
+            if plan.shard_total and shape[plan.shard_dim] != plan.shard_total:
+                raise RuntimeError(
+                    f"Lazy load: checkpoint key {disk_key!r} holds {shape[plan.shard_dim]} "
+                    f"experts on dim {plan.shard_dim}, but the config declares {plan.shard_total}. "
+                    f"The expert-parallel split covers only the config's count, so the extra experts "
+                    f"would be dropped in silence. Load this checkpoint with its own config.json."
+                )
+            idx = [slice(None)] * len(shape)
+            idx[plan.shard_dim] = slice(plan.shard_start, plan.shard_end)
+            return s[tuple(idx)]
+
+        def _fetch(plan: WeightPlan) -> tuple[WeightPlan, torch.Tensor]:
+            return plan, materialize_weight_plan(plan, _read_cpu)
+
+        n_workers = min(_PARALLEL_LOAD_MAX_WORKERS, max(2, len(live) // 8))
+        target_dev = torch.device(self._device)
+        non_blocking = target_dev.type == "cuda"
+        expert_sharded = 0
+        # Bounded window keeps peak host RAM to a few tensors at a time.
+        window = n_workers * 2
+        with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="halo-st-load") as pool:
+            it = iter(live)
+            pending = []
+            for _ in range(window):
+                nxt = next(it, None)
+                if nxt is None:
+                    break
+                pending.append(pool.submit(_fetch, nxt))
+            while pending:
+                fut = pending.pop(0)
+                nxt = next(it, None)
+                if nxt is not None:
+                    pending.append(pool.submit(_fetch, nxt))
+                plan, tensor = fut.result()
+                sharded = plan.action == WeightAction.EXPERT_SHARD
+                verify_loaded_shape(
+                    model,
+                    plan.model_key,
+                    f"checkpoint key(s) {plan.disk_keys}",
+                    tensor,
+                    shard_dim=plan.shard_dim if sharded else None,
+                    shard_len=plan.shard_end - plan.shard_start if sharded else None,
+                )
+                target_dtype: torch.dtype | None = None
+                if tensor.is_floating_point() and isinstance(_target_tensor(model, plan.model_key), nn.Parameter):
+                    reject_fp8_tensor(plan.model_key, tensor, dtype)
+                    if dtype is not None:
+                        target_dtype = torch.float32 if plan.model_key in keep_fp32 else dtype
+                elif tensor.is_floating_point() and plan.model_key in pinned:
+                    target_dtype = torch.float32
+                if target_dev.type != "cpu" or (target_dtype is not None and tensor.dtype != target_dtype):
+                    tensor = tensor.to(
+                        device=target_dev,
+                        dtype=target_dtype or tensor.dtype,
+                        non_blocking=non_blocking,
+                    )
+                assign_tensor_to_model(model, plan.model_key, tensor)
+                expert_sharded += sharded
+        if non_blocking:
+            torch.cuda.current_stream(target_dev).synchronize()
+            torch.cuda.empty_cache()
+        return expert_sharded
 
     def load_into_model(
         self,
@@ -147,6 +277,10 @@ class SafetensorsWeightLoader:
         the family pins it."""
         pinned = fp32_pinned_names(model, include_buffers=True)
         live = [plan for plan in plans if plan.action != WeightAction.IGNORE]
+        if nemotron_launch_fast_enabled() and len(live) >= _PARALLEL_LOAD_MIN_PLANS:
+            expert_sharded = self._load_parallel(model, live, dtype=dtype, keep_fp32=keep_fp32, pinned=pinned)
+            logger.info(f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded) to device={self._device}")
+            return
         try:
             for shard_file in sorted({plan.shard_file for plan in live}):
                 self._handle(shard_file)

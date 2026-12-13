@@ -6,16 +6,17 @@ from __future__ import annotations
 
 import inspect
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping, MutableMapping
 
 import torch
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from transformers import AutoConfig
 
+from halo.env import nemotron_launch_fast_enabled
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
-from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS, LigerFamilySpec
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
 from halo.models.introspection.config_access import set_config_field_run_scoped, text_config
@@ -37,9 +38,113 @@ LIGER_CP_FUSED_LOSS_ATTR = "_halo_liger_cp_fused_loss"
 # (a partial, mrope or YARN rotary; GptOss's clamped experts), honored over the shared default-on.
 _APPLIER_DEFAULT_OFF_FLAGS = ("rope", "swiglu", "geglu")
 
+_SPEC_BY_MODEL_TYPE: dict[str, LigerFamilySpec] = {
+    model_type: spec for spec in LIGER_FAMILY_SPECS for model_type in spec.model_types
+}
+
+
+class _LazyToolkitAppliers(MutableMapping[str, Callable]):
+    """On-demand ``LigerApplier`` mapping active only under ``HALO_NEMOTRON_LAUNCH_FAST=1`` so resolving a
+    non-delegating family (e.g. ``nemotron_h``) never materializes upstream ``liger_kernel`` for delegating specs."""
+
+    def __init__(self, specs: tuple[LigerFamilySpec, ...]) -> None:
+        self._specs: dict[str, LigerFamilySpec] = {}
+        for spec in specs:
+            for model_type in spec.model_types:
+                if model_type in self._specs:
+                    raise ValueError(f"Two LigerFamilySpecs claim model_type {model_type!r}")
+                self._specs[model_type] = spec
+        self._built: dict[str, Callable] = {}
+        self._overrides: dict[str, Callable] = {}
+        self._deleted: set[str] = set()
+
+    def _build_for_spec(self, spec: LigerFamilySpec) -> LigerApplier:
+        applier = LigerApplier(spec)
+        for alias in spec.model_types:
+            if alias not in self._deleted and alias not in self._overrides:
+                self._built[alias] = applier
+        return applier
+
+    def __getitem__(self, key: str) -> Callable:
+        if key in self._overrides:
+            return self._overrides[key]
+        if key in self._deleted:
+            raise KeyError(key)
+        if key in self._built:
+            return self._built[key]
+        spec = self._specs.get(key)
+        if spec is None:
+            raise KeyError(key)
+        return self._build_for_spec(spec)
+
+    def __setitem__(self, key: str, value: Callable) -> None:
+        self._deleted.discard(key)
+        self._overrides[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        if key not in self:
+            raise KeyError(key)
+        self._overrides.pop(key, None)
+        self._built.pop(key, None)
+        self._deleted.add(key)
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str):
+            return False
+        if key in self._overrides:
+            return True
+        if key in self._deleted:
+            return False
+        return key in self._specs
+
+    def __iter__(self) -> Iterator[str]:
+        seen: set[str] = set()
+        for key in self._specs:
+            if key not in self._deleted:
+                seen.add(key)
+                yield key
+        for key in self._overrides:
+            if key not in seen:
+                yield key
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+
+class _LazyPerModelDefaults(Mapping[str, dict[str, bool]]):
+    """On-demand per-family loss defaults derived from ``LIGER_FAMILY_SPECS`` without forcing upstream imports."""
+
+    def __init__(self, appliers: Mapping[str, Callable]) -> None:
+        self._appliers = appliers
+        self._cache: dict[str, dict[str, bool]] = {}
+
+    def __getitem__(self, model_type: str) -> dict[str, bool]:
+        cached = self._cache.get(model_type)
+        if cached is not None:
+            return cached
+        applier = self._appliers[model_type]
+        defaults = {
+            name: param.default
+            for name, param in inspect.signature(applier).parameters.items()
+            if name in ("cross_entropy", "fused_linear_cross_entropy") and param.default is not inspect.Parameter.empty
+        }
+        self._cache[model_type] = defaults
+        return defaults
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._appliers)
+
+    def __len__(self) -> int:
+        return len(self._appliers)
+
+
 # Every family the toolkit patches. A family registered into Liger's own dict instead would resolve on the
 # upstream branch and miss the rules this module derives from this registry.
-_TOOLKIT_LIGER_APPLIERS = build_liger_appliers(LIGER_FAMILY_SPECS)
+_TOOLKIT_LIGER_APPLIERS: MutableMapping[str, Callable] = (
+    _LazyToolkitAppliers(LIGER_FAMILY_SPECS)
+    if nemotron_launch_fast_enabled()
+    else build_liger_appliers(LIGER_FAMILY_SPECS)
+)
 
 # Model types whose fused GLU survives an EP layer: a toolkit spec names the dense and shared-expert
 # MLPs, which every EP layer adopts unchanged; a spec naming none has at most upstream's routed-expert swap.
@@ -48,14 +153,18 @@ _TOOLKIT_GLU_SURVIVES_EP = frozenset(
 )
 
 # Per-family loss defaults, read off each toolkit applier's own signature so the two stay in sync.
-_PER_MODEL_DEFAULTS = {
-    model_type: {
-        name: param.default
-        for name, param in inspect.signature(applier).parameters.items()
-        if name in ("cross_entropy", "fused_linear_cross_entropy") and param.default is not inspect.Parameter.empty
+_PER_MODEL_DEFAULTS: Mapping[str, dict[str, bool]] = (
+    _LazyPerModelDefaults(_TOOLKIT_LIGER_APPLIERS)
+    if nemotron_launch_fast_enabled()
+    else {
+        model_type: {
+            name: param.default
+            for name, param in inspect.signature(applier).parameters.items()
+            if name in ("cross_entropy", "fused_linear_cross_entropy") and param.default is not inspect.Parameter.empty
+        }
+        for model_type, applier in _TOOLKIT_LIGER_APPLIERS.items()
     }
-    for model_type, applier in _TOOLKIT_LIGER_APPLIERS.items()
-}
+)
 
 # Applier lookup order: a toolkit applier wins over Liger's own entry, for either spelling of the family.
 _APPLIER_REGISTRIES = (_TOOLKIT_LIGER_APPLIERS, MODEL_TYPE_TO_APPLY_LIGER_FN)
@@ -198,6 +307,14 @@ def _force_off(user_config: dict, forced_off: dict[str, str], *, yields_to_reque
     return result
 
 
+def _is_non_delegating_toolkit_model(model_config) -> bool:
+    for candidate in _liger_model_types(model_config):
+        if candidate is not None and candidate in _TOOLKIT_LIGER_APPLIERS:
+            spec = _SPEC_BY_MODEL_TYPE.get(candidate)
+            return spec is not None and not spec.delegates_to_upstream
+    return False
+
+
 def sanitize_liger_config(
     user_config: dict,
     *,
@@ -213,7 +330,8 @@ def sanitize_liger_config(
     import, as a model passed to the trainer reaches only the second site, where HF Trainer calls upstream's applier
     itself."""
     pin_liger_impls()
-    ensure_folded_output_classes()
+    if not (nemotron_launch_fast_enabled() and _is_non_delegating_toolkit_model(model_config)):
+        ensure_folded_output_classes()
     forced_off = liger_parallelism_overrides(
         has_ep_wrapped_experts=liger_ep_disables_fused_glu(needs_ep_layers, model_config),
         tp_size=tp_size,
@@ -238,7 +356,10 @@ def trl_reapplication_config(model_config, applied: dict) -> dict:
     toolkit = _toolkit_applier(*_resolve_applier(*_liger_model_types(model_config)))
     if toolkit is None:
         return applied
-    reapplier = MODEL_TYPE_TO_APPLY_LIGER_FN.get(getattr(model_config, "model_type", None))
+    model_type = getattr(model_config, "model_type", None)
+    if nemotron_launch_fast_enabled() and not toolkit.spec.delegates_to_upstream and model_type == "nemotron_h":
+        return {**applied, **dict.fromkeys(sorted(toolkit.spec.upstream_off), False)}
+    reapplier = MODEL_TYPE_TO_APPLY_LIGER_FN.get(model_type)
     reapplied_flags = set(inspect.signature(reapplier).parameters) - {"model"} if reapplier is not None else set()
     owned = {flag for flag in reapplied_flags if not toolkit.hands_upstream(flag)} | set(toolkit.spec.upstream_off)
     return {**applied, **dict.fromkeys(sorted(owned), False)}

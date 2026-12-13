@@ -138,6 +138,7 @@ def ep_step_fast_enabled() -> bool:
 NEMOTRON_FAST_PATH_ENV = "HALO_NEMOTRON_FAST_PATH"
 NEMOTRON_ASYNC_PRECOMPILE_ENV = "HALO_NEMOTRON_ASYNC_PRECOMPILE"
 NEMOTRON_COLD_STEP1_OPT_ENV = "HALO_NEMOTRON_COLD_STEP1_OPT"
+NEMOTRON_LAUNCH_FAST_ENV = "HALO_NEMOTRON_LAUNCH_FAST"
 
 # Removed competition-sweep switches: silently accepted when unset or 0/off, refused loudly when enabled.
 REMOVED_NEMOTRON_SWITCHES: dict[str, str] = {
@@ -167,6 +168,14 @@ def nemotron_cold_step1_opt_enabled() -> bool:
     """Whether Nemotron-H runs opt-in cold Step-1 Triton specialization pruning and background spec-packing
     overlap beside dataset and model load (default off)."""
     return env_flag(NEMOTRON_COLD_STEP1_OPT_ENV)
+
+
+def nemotron_launch_fast_enabled() -> bool:
+    """Whether Nemotron-H runs opt-in cold-launch overlap optimizations (wave-1 self-block fix, pruned bytecode
+    and lazy-import closures, zero-import Liger/FLA dispatch, fast config-only meta shell, multi-threaded safetensors
+    streaming, pre-import shard prefetch + CPU-only Triton precompile, and worker CUDA context pre-init; default
+    off)."""
+    return env_flag(NEMOTRON_LAUNCH_FAST_ENV)
 
 
 PARALLEL_PYCACHE_ENV = "HALO_PARALLEL_PYCACHE"

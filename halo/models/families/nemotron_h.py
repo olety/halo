@@ -4,6 +4,8 @@ signature fails loud. The composite's head accessors, which change no forward, a
 
 import functools
 import logging
+import sys
+from collections.abc import Callable
 from types import ModuleType
 from typing import NamedTuple
 
@@ -15,7 +17,7 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
-from halo.env import nemotron_fast_path_enabled, validate_removed_nemotron_switches
+from halo.env import nemotron_fast_path_enabled, nemotron_launch_fast_enabled, validate_removed_nemotron_switches
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.families.nemotron_fast import install_nemotron_fast_path
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -283,8 +285,59 @@ def set_composite_head_accessors(module: ModuleType) -> None:
         composite.set_output_embeddings = _set_composite_output_embeddings
 
 
+def _is_deferred_proxy(module: ModuleType) -> bool:
+    return type(module).__name__ == "_LazyProxyModule"
+
+
+def _register_deferred_module_hook(module_name: str, hook: Callable[[ModuleType], None]) -> bool:
+    lazy_mod = sys.modules.get("halo.entrypoints.lazy_imports") or sys.modules.get("_halo_lazy_imports_bootstrap")
+    register = getattr(lazy_mod, "register_post_import_hook", None)
+    if callable(register):
+        register(module_name, hook)
+        return True
+    return False
+
+
+def _apply_radio_patch_on_module(module: ModuleType) -> None:
+    verify_upstream_parameters(module.RadioLayerScale.__init__, ("self", "config"), "apply_nemotron_h_patches")
+    scale_cls = module.RadioLayerScale
+    original_init = scale_cls.__init__
+
+    @functools.wraps(original_init)
+    def __init__(self, config):
+        original_init(self, config)
+        self.register_buffer("lambda1", self._parameters.pop("lambda1").data)
+
+    scale_cls.__init__ = __init__
+
+
+def _apply_peft_mamba_patch_on_module(module: ModuleType) -> None:
+    check = getattr(module, "_check_lora_target_modules_mamba", None)
+    if check is None:
+        raise RuntimeError(
+            "peft.tuners.tuners_utils defines no _check_lora_target_modules_mamba in this peft release, but the "
+            "toolkit's replacement (apply_nemotron_h_patches) wraps it to let LoRA on Nemotron-H's out_proj past "
+            "PEFT's Mamba target check: re-derive it on this release's target check."
+        )
+    verify_upstream_parameters(check, ("peft_config", "model", "target_name"), "apply_nemotron_h_patches")
+
+    @functools.wraps(check)
+    def wrapped_check(peft_config, model, target_name):
+        if target_name == "out_proj" and getattr(getattr(model, "config", None), "model_type", None) == "nemotron_h":
+            return
+        check(peft_config, model, target_name)
+
+    module._check_lora_target_modules_mamba = wrapped_check
+
+
 # At import, as a tool resizing a checkpoint takes no family patch.
-set_composite_head_accessors(omni_modeling)
+if nemotron_launch_fast_enabled() and _is_deferred_proxy(omni_modeling):
+    if not _register_deferred_module_hook(
+        "transformers.models.nemotron_h_omni.modeling_nemotron_h_omni", set_composite_head_accessors
+    ):
+        set_composite_head_accessors(omni_modeling)
+else:
+    set_composite_head_accessors(omni_modeling)
 
 
 def apply_nemotron_h_patches() -> None:
@@ -318,14 +371,29 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
-    verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
-    peft_mamba_check = _require_peft_mamba_target_check()
-    verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
+    defer_radio = (
+        nemotron_launch_fast_enabled()
+        and _is_deferred_proxy(radio_modeling)
+        and _register_deferred_module_hook("transformers.models.radio.modeling_radio", _apply_radio_patch_on_module)
+    )
+    if not defer_radio:
+        verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
+    defer_peft = (
+        nemotron_launch_fast_enabled()
+        and _is_deferred_proxy(peft_tuners_utils)
+        and _register_deferred_module_hook("peft.tuners.tuners_utils", _apply_peft_mamba_patch_on_module)
+    )
+    peft_mamba_check = None
+    if not defer_peft:
+        peft_mamba_check = _require_peft_mamba_target_check()
+        verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
-    _patch_radio_layer_scale()
-    _patch_peft_mamba_target_check(peft_mamba_check)
+    if not defer_radio:
+        _patch_radio_layer_scale()
+    if peft_mamba_check is not None:
+        _patch_peft_mamba_target_check(peft_mamba_check)
     if nemotron_fast_path_enabled():
         install_nemotron_fast_path()
     if is_global_main_process():

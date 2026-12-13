@@ -186,6 +186,7 @@ class _ModuleSpec:
 
 _lock = threading.RLock()
 _installed = False
+_launch_fast_specs_installed = False
 _finder: _LazyImportFinder | None = None
 _orig_packages_distributions: Callable[[], dict[str, list[str]]] | None = None
 _pkg_dist_cache_key: tuple[str, ...] | None = None
@@ -478,6 +479,11 @@ class _LazyMapping(Mapping[Any, Any]):
     def __contains__(self, key: object) -> bool:
         return key in self._resolve()
 
+    def __getattr__(self, attr: str) -> Any:
+        if attr in _SAFE_INTROSPECTION_ATTRS:
+            raise AttributeError(attr)
+        return getattr(self._resolve(), attr)
+
     def __repr__(self) -> str:
         return f"<lazy mapping '{self._module_name}.{self._attr_name}'>"
 
@@ -710,6 +716,74 @@ def _lazy_warm_masked_matmul_kernels(model: Any, *, dtype: Any, device: Any = No
 
 def _lazy_fused_loss_applied(model_config: Any) -> bool:
     return bool((getattr(model_config, "_halo_liger_applied_config", None) or {}).get("fused_linear_cross_entropy"))
+
+
+def _lazy_apply_liger_kernel_to_instance(model: Any = None, **kwargs: Any) -> None:
+    """Upstream ``liger_kernel`` registers no applier for ``nemotron_h`` (proven no-op); skip materializing
+    ``liger_kernel`` / ``fla`` / VLM modeling modules inside ``Trainer.__init__`` for ``nemotron_h``."""
+    if not _is_materialized("liger_kernel.transformers"):
+        cfg = getattr(model, "config", None)
+        if getattr(cfg, "model_type", None) == "nemotron_h":
+            return
+    _materialize_module("liger_kernel.transformers")._apply_liger_kernel_to_instance(model=model, **kwargs)
+
+
+def _build_launch_fast_extra_specs() -> dict[str, _ModuleSpec]:
+    """Additional lazy-import specs activated only under ``HALO_NEMOTRON_LAUNCH_FAST=1``."""
+    return {
+        "transformers.generation.continuous_batching.cache": _ModuleSpec(
+            classes=frozenset({"PagedAttentionCache"}),
+            callables=frozenset({"group_layers_by_attn_type"}),
+            constants={
+                "ATTN_TYPE_TO_ALLOCATOR": _LazyMapping(
+                    "transformers.generation.continuous_batching.cache", "ATTN_TYPE_TO_ALLOCATOR"
+                )
+            },
+        ),
+        "accelerate.commands.config.config_args": _ModuleSpec(classes=frozenset({"SageMakerConfig"})),
+        "transformers.integrations.finegrained_fp8": _ModuleSpec(
+            constants={
+                "ALL_FP8_EXPERTS_FUNCTIONS": _LazyMapping(
+                    "transformers.integrations.finegrained_fp8", "ALL_FP8_EXPERTS_FUNCTIONS"
+                )
+            }
+        ),
+        "halo.optimizers.adamw_bf16_multi_tensor": _ModuleSpec(
+            constants={"MULTI_TENSOR_TABLE_SIZE": 1024},
+            classes=frozenset({"MultiTensorStepCache"}),
+            callables=frozenset({"install_deferred_clip_grad_norm", "get_adamw_bf16_multi_tensor_triton_kernels"}),
+        ),
+        "fla": _ModuleSpec(),
+        "fla.modules": _ModuleSpec(classes=frozenset({"FusedRMSNormGated"})),
+        "liger_kernel": _ModuleSpec(),
+        "liger_kernel.transformers": _ModuleSpec(
+            classes=frozenset({"LigerRMSNorm", "LigerCrossEntropyLoss"}),
+            predicates={"_apply_liger_kernel_to_instance": _lazy_apply_liger_kernel_to_instance},
+        ),
+        "liger_kernel.transformers.functional": _ModuleSpec(callables=frozenset({"liger_fused_linear_cross_entropy"})),
+        "liger_kernel.transformers.rope": _ModuleSpec(callables=frozenset({"liger_rotary_pos_emb"})),
+        "liger_kernel.transformers.model": _ModuleSpec(),
+        "liger_kernel.transformers.model.loss_utils": _ModuleSpec(
+            callables=frozenset({"LigerForCausalLMLoss", "unpack_cross_entropy_result"})
+        ),
+        "liger_kernel.transformers.model.output_classes": _ModuleSpec(
+            classes=frozenset({"LigerCausalLMOutputWithPast", "LigerMoeCausalLMOutputWithPast"})
+        ),
+        "liger_kernel.ops": _ModuleSpec(),
+        "liger_kernel.ops.cross_entropy": _ModuleSpec(
+            callables=frozenset({"element_mul_kernel", "liger_cross_entropy_kernel"})
+        ),
+        "liger_kernel.ops.fused_linear_cross_entropy": _ModuleSpec(),
+        "halo.model_loading.liger.upstream_outputs": _ModuleSpec(
+            callables=frozenset({"ensure_folded_output_classes"})
+        ),
+        "transformers.models.nemotron_h_omni": _ModuleSpec(),
+        "transformers.models.nemotron_h_omni.modeling_nemotron_h_omni": _ModuleSpec(
+            classes=frozenset({"NemotronHOmniForConditionalGeneration"})
+        ),
+        "transformers.models.radio": _ModuleSpec(),
+        "transformers.models.radio.modeling_radio": _ModuleSpec(classes=frozenset({"RadioLayerScale"})),
+    }
 
 
 def _build_lazy_specs() -> dict[str, _ModuleSpec]:
@@ -1294,10 +1368,13 @@ def _patch_seq_cls_mapping(modeling_auto: types.ModuleType) -> None:
     object.__setattr__(mapping, "__class__", _LazySeqClsMapping)
 
 
-def install_lazy_imports() -> bool:
+def install_lazy_imports(*, launch_fast: bool = False) -> bool:
     """Install the lazy-import finder and fast ``packages_distributions`` once. Returns True on first install."""
-    global _installed, _finder, _orig_packages_distributions
+    global _installed, _launch_fast_specs_installed, _finder, _orig_packages_distributions
     with _lock:
+        if launch_fast and not _launch_fast_specs_installed:
+            _LAZY_SPECS.update(_build_launch_fast_extra_specs())
+            _launch_fast_specs_installed = True
         if _installed:
             return False
         _finder = _LazyImportFinder()

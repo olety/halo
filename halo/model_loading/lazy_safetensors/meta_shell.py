@@ -12,6 +12,7 @@ from accelerate import init_empty_weights
 from transformers import PreTrainedModel
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
+from halo.env import nemotron_launch_fast_enabled
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.model_preparation import find_generation_config
 from halo.models.introspection.param_roles import fp32_pin_matches
@@ -154,6 +155,19 @@ def _materialize_nonpersistent_buffers_from_config_twin(
     )
 
 
+def _can_use_fast_config_meta_shell(config) -> bool:
+    """Native text-only Nemotron-H checkpoints have 0 non-persistent buffers and untied weights, so config-only meta
+    construction matches ``from_pretrained(device_map='meta')`` key-for-key and dtype-for-dtype without parsing 6,243
+    Hub expert keys."""
+    return (
+        nemotron_launch_fast_enabled()
+        and getattr(config, "model_type", None) == "nemotron_h"
+        and not getattr(config, "auto_map", None)
+        and getattr(config, "quantization_config", None) is None
+        and not getattr(config, "tie_word_embeddings", False)
+    )
+
+
 def instantiate_on_meta(
     model_name_or_path: str,
     model_class,
@@ -169,7 +183,7 @@ def instantiate_on_meta(
     naming shards this filesystem lacks (a per-node pipeline save)."""
     model_class = _resolve_remote_code_class(model_class, config, trust_remote_code, model_kwargs.get("revision"))
     dtype = resolve_load_dtype(dtype, config)
-    if not config_only:
+    if not config_only and not _can_use_fast_config_meta_shell(config):
         try:
             model = model_class.from_pretrained(
                 model_name_or_path,

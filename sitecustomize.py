@@ -115,11 +115,43 @@ def _is_lazy_skipped_invocation(argv: Sequence[str]) -> bool:
     return len(argv) >= 2 and argv[0] == "-m" and argv[1] in _LAZY_SKIP_TOOLS
 
 
-def _bootstrap_parallel_pycache(repo_root: str) -> None:
-    raw = os.environ.get("HALO_PARALLEL_PYCACHE")
-    if not raw or raw.strip().lower() not in _TRUE_VALUES:
+def _env_is_true(name: str) -> bool:
+    raw = os.environ.get(name)
+    return bool(raw and raw.strip().lower() in _TRUE_VALUES)
+
+
+def _load_lazy_imports_module(repo_root: str):
+    if _is_lazy_skipped_invocation(sys.argv):
+        return None
+    mod_path = os.path.join(repo_root, "halo", "entrypoints", "lazy_imports.py")
+    if not os.path.isfile(mod_path):
+        return None
+    spec = importlib.util.spec_from_file_location("_halo_lazy_imports_bootstrap", mod_path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    # Stash under an internal key so ``halo/__init__.py`` still runs on first ``import halo`` and adopts this instance.
+    sys.modules["_halo_lazy_imports_bootstrap"] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop("_halo_lazy_imports_bootstrap", None)
+        raise
+    return module
+
+
+def _bootstrap_parallel_pycache(
+    repo_root: str,
+    *,
+    lazy_imports: bool = False,
+    launch_fast: bool = False,
+    cmdline: Sequence[str] | None = None,
+) -> None:
+    if not _env_is_true("HALO_PARALLEL_PYCACHE"):
         return
-    mode = _detect_invocation_mode(sys.argv)
+    if os.environ.get("_HALO_SKIP_NESTED_PYCACHE") == "1":
+        return
+    mode = _detect_invocation_mode(sys.argv, cmdline)
     if mode == "skip":
         return
     mod_path = os.path.join(repo_root, "halo", "entrypoints", "bytecode_cache.py")
@@ -130,36 +162,72 @@ def _bootstrap_parallel_pycache(repo_root: str) -> None:
         return
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    module.activate_parallel_pycache(repo_root=repo_root, launcher_parent=(mode == "launcher_parent"))
+    if launch_fast:
+        module.activate_parallel_pycache(
+            repo_root=repo_root,
+            launcher_parent=(mode == "launcher_parent"),
+            lazy_imports=lazy_imports,
+            launch_fast=True,
+            cmdline=cmdline,
+        )
+    else:
+        module.activate_parallel_pycache(repo_root=repo_root, launcher_parent=(mode == "launcher_parent"))
 
 
 def _bootstrap_lazy_imports(repo_root: str) -> None:
-    raw = os.environ.get("HALO_LAZY_IMPORTS")
-    if not raw or raw.strip().lower() not in _TRUE_VALUES:
+    if not _env_is_true("HALO_LAZY_IMPORTS"):
         return
-    if _is_lazy_skipped_invocation(sys.argv):
+    module = _load_lazy_imports_module(repo_root)
+    if module is not None:
+        module.install_lazy_imports()
+
+
+def _bootstrap_nemotron_launch_fast(repo_root: str, *, lazy_module=None) -> None:
+    cmdline = _read_proc_cmdline() or list(sys.argv)
+    mode = _detect_invocation_mode(sys.argv, cmdline)
+    if mode == "skip":
         return
-    mod_path = os.path.join(repo_root, "halo", "entrypoints", "lazy_imports.py")
+    mod_path = os.path.join(repo_root, "halo", "entrypoints", "nemotron_launch_fast.py")
     if not os.path.isfile(mod_path):
         return
-    spec = importlib.util.spec_from_file_location("_halo_lazy_imports_bootstrap", mod_path)
+    spec = importlib.util.spec_from_file_location("_halo_nemotron_launch_fast_bootstrap", mod_path)
     if spec is None or spec.loader is None:
         return
     module = importlib.util.module_from_spec(spec)
-    # Stash under an internal key so ``halo/__init__.py`` still runs on first ``import halo`` and adopts this instance.
-    sys.modules["_halo_lazy_imports_bootstrap"] = module
+    sys.modules["_halo_nemotron_launch_fast_bootstrap"] = module
     try:
         spec.loader.exec_module(module)
     except BaseException:
-        sys.modules.pop("_halo_lazy_imports_bootstrap", None)
+        sys.modules.pop("_halo_nemotron_launch_fast_bootstrap", None)
         raise
-    module.install_lazy_imports()
+    module.activate_nemotron_launch_fast(
+        repo_root=repo_root,
+        mode=mode,
+        cmdline=cmdline,
+        fast_path=_env_is_true("HALO_NEMOTRON_FAST_PATH"),
+        cold_step1_opt=_env_is_true("HALO_NEMOTRON_COLD_STEP1_OPT"),
+        use_multi_tensor=_env_is_true("HALO_ADAMW_BF16_MULTI_TENSOR"),
+        async_precompile=_env_is_true("HALO_NEMOTRON_ASYNC_PRECOMPILE"),
+        lazy_module=lazy_module,
+    )
 
 
 def _bootstrap() -> None:
     repo_root = os.path.dirname(os.path.abspath(__file__))
-    _bootstrap_parallel_pycache(repo_root)
-    _bootstrap_lazy_imports(repo_root)
+    if not _env_is_true("HALO_NEMOTRON_LAUNCH_FAST"):
+        _bootstrap_parallel_pycache(repo_root)
+        _bootstrap_lazy_imports(repo_root)
+        return
+    # Under HALO_NEMOTRON_LAUNCH_FAST: load lazy_imports before parallel_pycache hooks SourceLoader.get_code so
+    # loading halo/entrypoints/lazy_imports.py never triggers a synchronous Wave-1 join inside sitecustomize, and
+    # launch the pre-torch early precompile / shard prefetch helper before parallel_pycache forks.
+    lazy_on = _env_is_true("HALO_LAZY_IMPORTS")
+    cmdline = _read_proc_cmdline() or list(sys.argv)
+    lazy_module = _load_lazy_imports_module(repo_root) if lazy_on else None
+    _bootstrap_nemotron_launch_fast(repo_root, lazy_module=lazy_module)
+    _bootstrap_parallel_pycache(repo_root, lazy_imports=lazy_on, launch_fast=True, cmdline=cmdline)
+    if lazy_module is not None:
+        lazy_module.install_lazy_imports(launch_fast=True)
 
 
 _bootstrap()

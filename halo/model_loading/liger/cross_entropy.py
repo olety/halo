@@ -4,8 +4,10 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 from __future__ import annotations
 
 import functools
+import sys
 import weakref
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -15,8 +17,9 @@ from liger_kernel.transformers.functional import liger_fused_linear_cross_entrop
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
+from transformers.modeling_outputs import MoeCausalLMOutputWithPast
 
-from halo.env import nemotron_fast_path_enabled
+from halo.env import nemotron_fast_path_enabled, nemotron_launch_fast_enabled
 from halo.kernels.exact_chunked_ce import exact_chunked_linear_ce, shift_causal_labels
 from halo.kernels.logprobs import (
     LABEL_IGNORE_INDEX,
@@ -36,6 +39,20 @@ _TORCH_CROSS_ENTROPY = F.cross_entropy
 # 1.5 GiB transient peak or cuBLAS slowdown measured at 4992-row chunks.
 _NEMOTRON_CE_CHUNK_BYTES = 512 * 1024 * 1024
 _async_count_buffers: weakref.WeakKeyDictionary[nn.Module, _AsyncCountBuffer] = weakref.WeakKeyDictionary()
+
+
+@dataclass
+class _FastLigerMoeCausalLMOutput(MoeCausalLMOutputWithPast):
+    """Field-identical drop-in for ``LigerMoeCausalLMOutputWithPast`` that avoids importing Liger's VLM output module
+    (and its 12 VLM modeling modules + ``fla``) on Nemotron-H runs under ``HALO_NEMOTRON_LAUNCH_FAST=1``."""
+
+    token_accuracy: torch.FloatTensor | None = None
+    predicted_tokens: torch.LongTensor | None = None
+
+
+def _liger_output_classes_loaded() -> bool:
+    mod = sys.modules.get("liger_kernel.transformers.model.output_classes")
+    return mod is not None and type(mod).__name__ != "_LazyProxyModule"
 
 
 class _AsyncCountBuffer:
@@ -393,6 +410,17 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                 )
 
         # Liger's own output class: TRL reads token_accuracy off it whenever use_liger_kernel is on.
+        if nemotron_launch_fast_enabled() and is_nemotron and not _liger_output_classes_loaded():
+            return _FastLigerMoeCausalLMOutput(
+                loss=loss,
+                aux_loss=None,
+                token_accuracy=token_accuracy,
+                logits=logits,
+                cache=getattr(outputs, cache_name),
+                hidden_states=outputs.hidden_states,
+                attentions=outputs.attentions,
+                router_logits=getattr(outputs, "router_logits", None),
+            )
         return LigerMoeCausalLMOutputWithPast(
             loss=loss,
             aux_loss=None,

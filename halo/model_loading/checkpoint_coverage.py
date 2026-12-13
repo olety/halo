@@ -15,7 +15,8 @@ from transformers import PreTrainedModel
 from transformers.utils import CONFIG_NAME
 
 from halo.checkpoint.format import ADAPTER_CONFIG_FILE
-from halo.env import env_flag, env_pinned
+from halo.env import env_flag, env_pinned, nemotron_launch_fast_enabled
+from halo.model_loading.fast_safetensors import try_fast_safetensors_load
 from halo.model_loading.remote_code import reject_untieable_list_ties
 from halo.models.introspection.config_access import drop_toolkit_stamps
 from halo.models.upstream.conversion_overrides import verify_conversion_overrides_intact
@@ -127,8 +128,16 @@ def from_pretrained_verified(
     checkpoint (a keyed random init), which ``source`` names in the coverage report."""
     if model_name_or_path is not None:
         reject_adapter_directory(model_name_or_path)
-    with full_weights_on_every_rank():
-        model, loading_info = model_class.from_pretrained(model_name_or_path, output_loading_info=True, **kwargs)
+    fast_result = (
+        try_fast_safetensors_load(model_class, model_name_or_path, **kwargs)
+        if model_name_or_path is not None and nemotron_launch_fast_enabled()
+        else None
+    )
+    if fast_result is not None:
+        model, loading_info = fast_result
+    else:
+        with full_weights_on_every_rank():
+            model, loading_info = model_class.from_pretrained(model_name_or_path, output_loading_info=True, **kwargs)
     if kwargs.get("config") is None:
         drop_toolkit_stamps(model.config)
     reject_untieable_list_ties(model)

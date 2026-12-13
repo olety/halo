@@ -4,19 +4,34 @@ import importlib
 import os
 import sys
 
-from halo.env import env_positive_int, lazy_imports_enabled, parallel_pycache_enabled
+from halo.env import env_positive_int, lazy_imports_enabled, nemotron_launch_fast_enabled, parallel_pycache_enabled
 from halo.log import configure_root_logging
 
 # Tokenizer parallelism deadlocks against dataset multiprocessing; setdefault so a user export wins.
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 configure_root_logging()
 
+_LAUNCH_FAST = nemotron_launch_fast_enabled()
+_LAZY_IMPORTS = lazy_imports_enabled()
+
+if _LAUNCH_FAST:
+    import halo.entrypoints  # noqa: E402  package stub only; adopt early sitecustomize module if present
+
+    _early_lf = sys.modules.get("_halo_nemotron_launch_fast_bootstrap")
+    if _early_lf is not None:
+        _early_lf.__name__ = "halo.entrypoints.nemotron_launch_fast"
+        _early_lf.__package__ = "halo.entrypoints"
+        sys.modules["halo.entrypoints.nemotron_launch_fast"] = _early_lf
+        halo.entrypoints.nemotron_launch_fast = _early_lf
+
 if parallel_pycache_enabled():
     from halo.entrypoints.bytecode_cache import activate_parallel_pycache  # noqa: E402
 
-    activate_parallel_pycache()
+    if _LAUNCH_FAST:
+        activate_parallel_pycache(lazy_imports=_LAZY_IMPORTS, launch_fast=True)
+    else:
+        activate_parallel_pycache()
 
-_LAZY_IMPORTS = lazy_imports_enabled()
 if _LAZY_IMPORTS:
     import halo.entrypoints  # noqa: E402  package stub only; adopt early sitecustomize module if present
 
@@ -29,7 +44,7 @@ if _LAZY_IMPORTS:
 
     from halo.entrypoints.lazy_imports import install_lazy_imports, register_post_import_hook  # noqa: E402
 
-    install_lazy_imports()
+    install_lazy_imports(launch_fast=_LAUNCH_FAST)
 
 import torch  # noqa: E402  after the logging setup above
 
