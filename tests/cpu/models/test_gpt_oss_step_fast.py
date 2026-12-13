@@ -1,4 +1,4 @@
-"""CPU unit tests for ``HALO_GPTOSS_FIXED_STEP_FAST`` (I-319): switch default-off, host batch metadata and
+"""CPU unit tests for ``HALO_GPTOSS_FIXED_STEP_FAST``: switch default-off, host batch metadata and
 supervised-row precomputation, all-attended mask guard, host MoE metrics parity, and consolidated logging."""
 
 from __future__ import annotations

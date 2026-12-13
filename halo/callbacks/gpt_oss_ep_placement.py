@@ -1,4 +1,4 @@
-"""Online load- and similarity-balanced EP expert placement (I-120) for GptOss layers behind
+"""Online load- and similarity-balanced EP expert placement for GptOss layers behind
 ``HALO_GPTOSS_EP_PLACEMENT`` (default off). Collects exact logical co-activations during warmup steps 1..K,
 solves a deterministic 4-stage balanced partition, and exchanges expert weights and optimizer moments in place."""
 

@@ -28,12 +28,12 @@ GPTOSS_FP8_SAVED_ACTS_ENV = "HALO_GPTOSS_FP8_SAVED_ACTS"
 
 
 def gptoss_moe_bw_enabled() -> bool:
-    """Whether I-188 fused/vectorized H200-bandwidth GptOss kernels are active (default off)."""
+    """Whether fused/vectorized H200-bandwidth GptOss kernels are active (default off)."""
     return env_flag(GPTOSS_MOE_BW_ENV, False)
 
 
 def gptoss_fast_path_mem_enabled() -> bool:
-    """Whether lossless BF16 activation trimming, I-126 MoE linear adjoint, and compact sort metadata are active."""
+    """Whether lossless BF16 activation trimming, MoE linear adjoint, and compact sort metadata are active."""
     return env_flag(GPTOSS_FAST_PATH_MEM_ENV, False)
 
 

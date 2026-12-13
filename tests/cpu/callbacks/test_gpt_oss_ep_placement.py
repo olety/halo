@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""CPU and 8-rank Gloo tests for online load- and similarity-balanced GptOss EP expert placement (I-120)."""
+"""CPU and 8-rank Gloo tests for online load- and similarity-balanced GptOss EP expert placement."""
 
 from __future__ import annotations
 
@@ -181,7 +181,7 @@ def test_solver_reduces_skew_packs_coactivations_and_balances_cumulative_memory(
     dedup_before = intra_rank_coactivation_sum(coact, identity, ep_size)
     assert skew_before > 1.45
 
-    # Compare pure makespan (zero affinity) vs full I-120 (co-activation + router similarity).
+    # Compare pure makespan (zero affinity) vs full affinity (co-activation + router similarity).
     perm_no_aff, inv_no_aff = solve_balanced_expert_placement(base_counts, ep_size)
     perm_full, inv_full = solve_balanced_expert_placement(coact, ep_size, router_sim=router_sim)
     perm_repeat, inv_repeat = solve_balanced_expert_placement(coact, ep_size, router_sim=router_sim)
