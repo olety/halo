@@ -11,7 +11,21 @@ from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCo
 from halo.data.completion_spans import mask_batch_to_completion_spans, resolve_span_bounds
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template, warn_if_pad_equals_eos
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.models.segment_markers import single_row_varlen_kwargs
+from halo.models.attention.adaptive_causal import HALO_ALL_ATTENDED_KEY, adaptive_causal_attention_enabled
+from halo.models.segment_markers import positions_restart, single_row_varlen_kwargs
+
+
+def _maybe_mark_all_attended(batch: dict[str, Any], *, emit_all_attended_hint: bool) -> None:
+    """Record on CPU that every token is attended and single-doc, avoiding a GPU mask sync per forward."""
+    if not emit_all_attended_hint or not adaptive_causal_attention_enabled():
+        return
+    mask = batch.get("attention_mask")
+    if mask is None or not bool(mask.all()):
+        return
+    position_ids = batch.get("position_ids")
+    if position_ids is not None and positions_restart(position_ids):
+        return
+    batch[HALO_ALL_ATTENDED_KEY] = True
 
 
 class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
@@ -25,6 +39,7 @@ class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
         train_on_last_assistant_only: bool = False,
         eos_token_ids: frozenset[int] | None = None,
         emit_varlen_one_document: bool = False,
+        emit_all_attended_hint: bool = False,
         **kwargs,
     ):
         super().__init__(*args, mlm=False, **kwargs)
@@ -35,6 +50,7 @@ class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
         self.eos_token_ids = eos_token_ids if eos_token_ids is not None else resolve_eos_token_ids(self.tokenizer)
         self.span_bounds = resolve_span_bounds(self.tokenizer, self.response_token_ids, self.eos_token_ids)
         self.emit_varlen_one_document = emit_varlen_one_document
+        self.emit_all_attended_hint = emit_all_attended_hint
 
         warn_if_pad_equals_eos(self.tokenizer)
 
@@ -50,15 +66,21 @@ class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
         )
         if self.emit_varlen_one_document:
             batch.update(single_row_varlen_kwargs(batch))
+        _maybe_mark_all_attended(batch, emit_all_attended_hint=self.emit_all_attended_hint)
         return batch
 
 
 class DataCollatorForLanguageModelingWithVarlen(TRLDataCollatorForLanguageModeling):
     """TRL's SFT collator, handing a one-document batch its varlen set."""
 
+    def __init__(self, *args, emit_all_attended_hint: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.emit_all_attended_hint = emit_all_attended_hint
+
     def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
         batch = super().torch_call(examples)
         batch.update(single_row_varlen_kwargs(batch))
+        _maybe_mark_all_attended(batch, emit_all_attended_hint=self.emit_all_attended_hint)
         return batch
 
 

@@ -5,6 +5,13 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Function
 
+from halo.kernels.tunable_gemm import (
+    tunable_gemm_enabled,
+    tunable_grouped_mm_dgrad,
+    tunable_grouped_mm_fwd,
+    tunable_grouped_mm_wgrad,
+)
+
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
 GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
@@ -22,6 +29,10 @@ def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bo
             grad_output = torch.empty(grad_output.shape, dtype=grad_output.dtype, device=grad_output.device)
         else:
             grad_output = grad_output.contiguous()
+    if tunable_gemm_enabled():
+        grad_a = tunable_grouped_mm_dgrad(grad_output, mat_b, offs) if needs_a else None
+        grad_b = tunable_grouped_mm_wgrad(mat_a, grad_output, offs) if needs_b else None
+        return grad_a, grad_b
     grad_a = F.grouped_mm(grad_output, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
     grad_b = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs) if needs_b else None
     return grad_a, grad_b
@@ -36,6 +47,8 @@ class _GroupedMMFunction(Function):
         if offs is not None:
             offs = offs.to(torch.int32)
         ctx.save_for_backward(mat_a, mat_b, offs)
+        if tunable_gemm_enabled():
+            return tunable_grouped_mm_fwd(mat_a, mat_b, offs)
         return F.grouped_mm(mat_a, mat_b, offs=offs)
 
     @staticmethod

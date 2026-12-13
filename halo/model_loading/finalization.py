@@ -16,6 +16,7 @@ from halo.models.attention.layout import has_gated_delta_net_layers
 from halo.models.introspection.config_access import text_config
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers, embedding_module
 from halo.models.kernel_warmups import warm_registered_kernels
+from halo.models.tunable_gemm import install_tunable_gemm
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -118,5 +119,6 @@ def finalize_loaded_model(
     apply_fla_launch_options()
     _warn_on_torch_gated_backward(model)
     attach_external_tables(model, weights_dir, checkpoint_name)
+    install_tunable_gemm(model)
     warm_registered_kernels(model)
     warm_fla_l2norm(model)

@@ -8,7 +8,9 @@ Qwen3.5 / Qwen3.6 share the name prefix but use a different `Qwen3_5*` class hie
 
 ## Qwen3 dense
 
-Standard transformer with GQA, RoPE, SwiGLU MLP. Stock `Qwen3ForCausalLM`, no patching.
+Standard transformer with GQA, RoPE, SwiGLU MLP. Stock `Qwen3ForCausalLM`, no patching by default; setting `HALO_QWEN3_FAST_PATH=1` opts into `halo/models/families/qwen3.py` (collapsed trunk autograd node, fused Triton block kernels, zero-copy packed QKV/GateUp weights, and paired full-trunk CUDA Graph capture on single-GPU full SFT without gradient checkpointing).
+
+Set `HALO_QWEN3_FA3_GRAPH=1` with the fast path to let the BF16 FlashAttention 3 custom op allocate its output during both warm-up and capture. Its return value cannot alias an input. The backward graph reads that same output. `halo/models/attention/dense_causal.py` owns the attention calls and their saved context. The family adapter owns projection packing and graph storage; `halo/models/exact_chunked_head_loss.py` independently supports plain causal language model heads with tied or untied weights. On compact graphs with enough space per layer, each layer except the last writes its matrix gradients into the next layer’s gate/up buffer after backward has consumed it. The trainer must clear gradients before the next replay. The first eager step for each shape is a warm-up, not a fallback. The log counts paired replays and reports stock and fused-eager fallbacks.
 
 - FSDP2 is the default under torchrun; under `accelerate launch` the `--config_file` decides.
 - TP runs HF's native `tp_plan="auto"`, which shards attention and MLP.

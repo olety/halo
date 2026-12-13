@@ -123,6 +123,27 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def adamw_bf16_multi_tensor_enabled() -> bool:
+    """Whether AdamWBF16 runs its opt-in zero-spill multi-tensor launch and deferred clipping path."""
+    return env_flag("HALO_ADAMW_BF16_MULTI_TENSOR")
+
+
+QWEN3_ASYNC_PRECOMPILE_ENV = "HALO_QWEN3_ASYNC_PRECOMPILE"
+
+
+def qwen3_async_precompile_enabled() -> bool:
+    """Whether Qwen3 SFT runs parallel background CUDA/Triton precompilation behind ``HALO_QWEN3_ASYNC_PRECOMPILE``."""
+    return env_flag(QWEN3_ASYNC_PRECOMPILE_ENV)
+
+
+TUNABLE_GEMM_CACHE_ENV = "HALO_TUNABLE_GEMM_CACHE"
+
+
+def tunable_gemm_cache_enabled() -> bool:
+    """Whether ``HALO_TUNABLE_GEMM`` uses persistent cached builds, header probes, async pool overlap, and saved plans."""
+    return env_flag(TUNABLE_GEMM_CACHE_ENV)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION
@@ -181,3 +202,61 @@ def is_accelerate_fsdp_launch() -> bool:
 def is_accelerate_launch() -> bool:
     """``accelerate launch`` sets ``ACCELERATE_MIXED_PRECISION`` for every config; torchrun never does."""
     return env_str("ACCELERATE_MIXED_PRECISION") is not None or is_accelerate_fsdp_launch()
+
+
+TRAINER_HOST_FAST_ENV = "HALO_TRAINER_HOST_FAST"
+TRAINER_HOST_FAST_FEATURES = frozenset({"static_params", "deferred_clip", "one_sync_logging", "pinned_async_h2d"})
+
+
+def trainer_host_fast_features() -> frozenset[str]:
+    """Active ``HALO_TRAINER_HOST_FAST`` feature set: ``1/true/yes/on/all`` enables all four levers, ``0/false/no/off``
+    or unset disables all, and a comma-separated subset enables only the named levers for ablations."""
+    raw = os.environ.get(TRAINER_HOST_FAST_ENV)
+    if not _is_set(raw):
+        return frozenset()
+    flag = parse_flag(raw)
+    if flag is True:
+        return TRAINER_HOST_FAST_FEATURES
+    if flag is False:
+        return frozenset()
+    tokens = [tok.strip().lower() for tok in raw.split(",") if tok.strip()]
+    if tokens == ["all"]:
+        return TRAINER_HOST_FAST_FEATURES
+    valid = frozenset(tok for tok in tokens if tok in TRAINER_HOST_FAST_FEATURES)
+    unknown = [tok for tok in tokens if tok not in TRAINER_HOST_FAST_FEATURES]
+    if unknown:
+        warn_key = f"{TRAINER_HOST_FAST_ENV}:{','.join(sorted(set(unknown)))}"
+        if warn_key not in _warned_flags:
+            _warned_flags.add(warn_key)
+            logger.warning(
+                f"Ignoring unknown {TRAINER_HOST_FAST_ENV} feature(s) {unknown!r} "
+                f"(expected 1/0/all or comma-separated subset of {sorted(TRAINER_HOST_FAST_FEATURES)})."
+            )
+    return valid
+
+
+def trainer_host_fast_enabled(feature: str | None = None) -> bool:
+    """Whether ``HALO_TRAINER_HOST_FAST`` is active (or a specific named feature within it)."""
+    features = trainer_host_fast_features()
+    if feature is None:
+        return bool(features)
+    if feature not in TRAINER_HOST_FAST_FEATURES:
+        raise ValueError(
+            f"Unknown {TRAINER_HOST_FAST_ENV} feature {feature!r}; "
+            f"expected one of {sorted(TRAINER_HOST_FAST_FEATURES)}."
+        )
+    return feature in features
+
+
+PARALLEL_PYCACHE_ENV = "HALO_PARALLEL_PYCACHE"
+LAZY_IMPORTS_ENV = "HALO_LAZY_IMPORTS"
+
+
+def parallel_pycache_enabled() -> bool:
+    """Whether ``HALO_PARALLEL_PYCACHE`` compiles uncached Python imports in parallel worker processes at startup."""
+    return env_flag(PARALLEL_PYCACHE_ENV, False)
+
+
+def lazy_imports_enabled() -> bool:
+    """Whether ``HALO_LAZY_IMPORTS`` enables demand-loaded imports and fast metadata discovery at startup."""
+    return env_flag(LAZY_IMPORTS_ENV, False)

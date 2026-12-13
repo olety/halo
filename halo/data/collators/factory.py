@@ -14,7 +14,9 @@ from halo.data.collators.padded import (
 )
 from halo.data.completion_spans import PACKED_SPAN_POLICY, PADDED_SPAN_POLICY, reject_untrainable_text_completions
 from halo.data.turn_markers import resolve_eos_token_ids
+from halo.models.attention.adaptive_causal import adaptive_causal_attention_enabled
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
+from halo.models.introspection.config_access import model_type_matches
 from halo.models.segment_markers import segment_markers_for
 from halo.runtime.ranks import is_global_main_process
 
@@ -80,6 +82,14 @@ def select_data_collator(
     one_document = (
         emit_varlen_one_document and not keeps_packed_rows and supports_one_document_varlen_set(model_config)
     )
+    all_attended_hint = (
+        emit_varlen_one_document
+        and not keeps_packed_rows
+        and not use_context_parallel
+        and model_config is not None
+        and model_type_matches(model_config, "qwen3")
+        and adaptive_causal_attention_enabled()
+    )
     flat_markers = {"return_seq_idx": markers.seq_idx}
     packed_markers = {
         "return_seq_idx": markers.seq_idx,
@@ -111,12 +121,17 @@ def select_data_collator(
     elif train_on_completions_only:
         prefix, name = "📝", f"DataCollatorForCompletionOnlyLM{last_only}"
         collator = DataCollatorForCompletionOnlyLM(
-            **completion_kwargs, emit_varlen_one_document=one_document, pad_to_multiple_of=pad_to_multiple_of
+            **completion_kwargs,
+            emit_varlen_one_document=one_document,
+            emit_all_attended_hint=all_attended_hint,
+            pad_to_multiple_of=pad_to_multiple_of,
         )
     elif one_document:
         prefix, name = "ℹ️", "DataCollatorForLanguageModelingWithVarlen (TRL's, with the one-document varlen set)"
         collator = DataCollatorForLanguageModelingWithVarlen(
-            pad_token_id=tokenizer.pad_token_id, pad_to_multiple_of=pad_to_multiple_of
+            pad_token_id=tokenizer.pad_token_id,
+            pad_to_multiple_of=pad_to_multiple_of,
+            emit_all_attended_hint=all_attended_hint,
         )
     else:
         prefix, name, collator = "ℹ️", "None (default TRL behavior)", None

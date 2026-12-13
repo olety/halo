@@ -21,6 +21,10 @@ import halo.models.upstream.seq_cls_heads  # noqa: F401  registers the heads bef
 from halo.checkpoint.model_card import HUB_TAGS
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified, reject_adapter_directory
 from halo.model_loading.remote_code import apply_remote_code_compat_shims
+from halo.models.attention.adaptive_causal import (
+    adaptive_causal_attention_enabled,
+    apply_qwen3_adaptive_causal_attention,
+)
 from halo.models.attention.backend_setup import (
     ensure_cudnn_sdpa_off_on_affected_hopper,
     install_fa4_varlen_softcap_refusal,
@@ -40,9 +44,14 @@ from halo.models.attention.selection import (
     is_flash_attn_implementation,
     verify_live_sinks_carried,
 )
+from halo.models.exact_chunked_head_loss import (
+    install_exact_chunked_head_loss,
+    is_exact_chunked_head_loss_enabled,
+)
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.families.qwen3 import apply_qwen3_fast_path
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
 from halo.models.hyper_connections import apply_hyper_connection_patches
@@ -191,6 +200,9 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # its model forward lacks (it never passes position_ids down to attention or the CCA convs).
     if model_type_matches(model_config, "zaya"):
         apply_zaya_patches()
+    # Opt-in per-shape unmasked causal attention, fused QK-norm/RoPE, and zero-sync mask skip for Qwen3.
+    if model_type_matches(model_config, "qwen3") and adaptive_causal_attention_enabled():
+        apply_qwen3_adaptive_causal_attention()
     # Else its router matmuls fp32 hidden states against the weight the run dtype cast to bf16.
     if model_type_matches(model_config, "inkling2"):
         apply_inkling2_patches()
@@ -254,7 +266,10 @@ def apply_run_model_policies(
     model.add_model_tags(list(HUB_TAGS))
     sanitize_generation_config(model)
     apply_prefix_lm_causal_decoder(model, model_config)
+    apply_qwen3_fast_path(model, model_config, attn_implementation)
     verify_qwen4_exp_patched(model)
     if sinks_pretrained or sinks_policy is not SinksPolicy.NEUTRALIZED:
         apply_sinks_policy(model, model_config, policy=sinks_policy, attn_implementation=attn_implementation)
     verify_live_sinks_carried(model)
+    if is_exact_chunked_head_loss_enabled():
+        install_exact_chunked_head_loss(model)
