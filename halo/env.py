@@ -28,6 +28,7 @@ GEMMA4_COLD_STEP1_FAST_ENV = "HALO_GEMMA4_COLD_STEP1_FAST"
 PARALLEL_PYCACHE_ENV = "HALO_PARALLEL_PYCACHE"
 LAZY_IMPORTS_ENV = "HALO_LAZY_IMPORTS"
 SMPO_STEP_FAST_ENV = "HALO_SMPO_STEP_FAST"
+EP_ARENA_BOUND_ENV = "HALO_EP_ARENA_BOUND"
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
@@ -165,6 +166,12 @@ def smpo_step_fast_enabled() -> bool:
     """Whether ``HALO_SMPO_STEP_FAST`` enables cached multi-tensor ``AdamWBF16``, fused deferred clipping, and
     fixed-per-step host/data/sync elimination (off by default)."""
     return env_flag(SMPO_STEP_FAST_ENV, False)
+
+
+def ep_arena_bound_enabled() -> bool:
+    """Whether ``HALO_EP_ARENA_BOUND`` sizes the first elastic DeepEP arena to the run's input bound (off by
+    default)."""
+    return env_flag(EP_ARENA_BOUND_ENV, False)
 
 
 def watchdog_bounded_seconds() -> float:

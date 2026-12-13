@@ -54,7 +54,7 @@ base_commit: "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "env HALO_SMPO_FAST_PATH=1 HALO_SMPO_DP_BALANCE=1 HALO_PARALLEL_PYCACHE=1 HALO_LAZY_IMPORTS=1 HALO_GEMMA4_ASYNC_PRECOMPILE=1 HALO_GEMMA4_COLD_STEP1_FAST=1 HALO_SMPO_STEP_FAST=1 python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-smpo-ep8 --point 4096x4"       # ONE command that reproduces your result
+  command: "env HALO_SMPO_FAST_PATH=1 HALO_SMPO_DP_BALANCE=1 HALO_PARALLEL_PYCACHE=1 HALO_LAZY_IMPORTS=1 HALO_GEMMA4_ASYNC_PRECOMPILE=1 HALO_GEMMA4_COLD_STEP1_FAST=1 HALO_SMPO_STEP_FAST=1 HALO_EP_ARENA_BOUND=1 python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-smpo-ep8 --point 4096x4"       # ONE command that reproduces your result
   config: "scripts/benchmarks/reference/configs/gemma4-26b-a4b-smpo-ep8.yaml"        # path of the configuration it uses, if any
   gpus: 8           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
