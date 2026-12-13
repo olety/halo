@@ -16,6 +16,7 @@ from halo.entrypoints import gemma4_precompile as gp_entry
 from halo.env import (
     GEMMA4_ASYNC_PRECOMPILE_ENV,
     GEMMA4_COLD_STEP1_FAST_ENV,
+    SMPO_STEP_FAST_ENV,
     env_pinned,
     gemma4_async_precompile_enabled,
     gemma4_cold_step1_fast_enabled,
@@ -96,6 +97,25 @@ def test_build_gemma4_triton_specs_from_config_smpo_ep8_and_ljf():
     # LJF places AdamWBF16 specs ahead of fused_glu, moe_permute, and moe_sort.
     assert specs[0].label.startswith("adamw_bf16_step_")
     assert specs[-1].label.startswith("moe_sort_")
+
+    with env_pinned(GEMMA4_COLD_STEP1_FAST_ENV, "1"), env_pinned(SMPO_STEP_FAST_ENV, "1"):
+        mt_dp1 = build_adamw_bf16_compile_specs(90, ep_size=1)
+        mt_ep8 = build_adamw_bf16_compile_specs(90, ep_size=8)
+        mt_specs = gp_entry.build_gemma4_triton_specs_from_config(
+            cfg,
+            sm=90,
+            dtype=torch.bfloat16,
+            ep_size=8,
+            use_liger_kernel=False,
+            use_adamw_bf16=True,
+            include_ep_moe_specs=True,
+        )
+    assert len(mt_dp1) == 6
+    assert len(mt_ep8) == 12
+    assert len(mt_specs) == 22
+    assert len(mt_specs) == len({s.cache_key for s in mt_specs})
+    assert mt_specs[0].label.startswith("adamw_bf16_mt_")
+    assert mt_specs[-1].label.startswith("moe_sort_")
 
 
 def test_triton_sharding_dedup_and_zero_lingering_threads(monkeypatch, tmp_path):

@@ -1114,6 +1114,20 @@ def _build_lazy_specs() -> dict[str, _ModuleSpec]:
             classes=frozenset({"AdamWBF16"}),
             callables=frozenset({"adamw_bf16_optimizer_from_args", "build_adamw_bf16_compile_specs"}),
         ),
+        "halo.optimizers.adamw_bf16_multi_tensor": _ModuleSpec(
+            constants={"MULTI_TENSOR_TABLE_SIZE": 1024},
+            classes=frozenset({"MultiTensorStepCache"}),
+            callables=frozenset(
+                {
+                    "arm_paired_clip_step_handoff",
+                    "get_multi_tensor_optimizer_kernels",
+                    "install_deferred_clip_grad_norm",
+                }
+            ),
+        ),
+        "halo.entrypoints.ep_step_fast": _ModuleSpec(
+            callables=frozenset({"install_ep_step_fast"}),
+        ),
         "halo.entrypoints.gemma4_precompile": _ModuleSpec(
             classes=frozenset({"PrecompileStats"}),
             callables=frozenset(

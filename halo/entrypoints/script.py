@@ -28,13 +28,15 @@ from halo.distributed.expert_parallel.deepep.dispatcher import destroy_all_dispa
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.entrypoints.data_setup import carry_image_refusal_above_adapters, reject_pp_media_placeholder_rows
+from halo.entrypoints.ep_step_fast import install_ep_step_fast
 from halo.entrypoints.run_setup import configure_training_run, install_log_tee, prepare_distributed_resume
-from halo.env import nccl_timeout
+from halo.env import nccl_timeout, smpo_step_fast_enabled
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import BIAS_UPDATE_MODES
+from halo.optimizers.adamw_bf16_multi_tensor import install_deferred_clip_grad_norm
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import run_on_rank0_raising_everywhere
 from halo.runtime.filesystem import verify_input_filesystem_sharing, verify_output_filesystem_sharing
@@ -267,6 +269,9 @@ def run_trainer(
     carry_image_refusal_above_adapters(trainer.model)
 
     parallelism_config = context.parallelism_config
+    if smpo_step_fast_enabled():
+        install_deferred_clip_grad_norm(trainer, parallelism_config)
+        install_ep_step_fast(trainer, parallelism_config)
     if parallelism_config.is_pp_mode:
         reject_pp_media_placeholder_rows(
             (trainer.train_dataset, trainer.eval_dataset),

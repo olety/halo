@@ -88,7 +88,7 @@ def _resolve_triton_shard_assignment(
 def _triton_spec_ljf_priority(spec: KernelCompileSpec) -> int:
     """Approximate compile-cost rank (lower = slower = scheduled first) to minimize sharded makespan."""
     lbl = spec.label
-    if lbl.startswith("adamw_bf16_step_"):
+    if lbl.startswith(("adamw_bf16_step_", "adamw_bf16_mt_")):
         return 0
     if lbl.startswith("fused_glu_"):
         return 1

@@ -27,6 +27,7 @@ GEMMA4_ASYNC_PRECOMPILE_ENV = "HALO_GEMMA4_ASYNC_PRECOMPILE"
 GEMMA4_COLD_STEP1_FAST_ENV = "HALO_GEMMA4_COLD_STEP1_FAST"
 PARALLEL_PYCACHE_ENV = "HALO_PARALLEL_PYCACHE"
 LAZY_IMPORTS_ENV = "HALO_LAZY_IMPORTS"
+SMPO_STEP_FAST_ENV = "HALO_SMPO_STEP_FAST"
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
@@ -158,6 +159,12 @@ def parallel_pycache_enabled() -> bool:
 def lazy_imports_enabled() -> bool:
     """Whether ``HALO_LAZY_IMPORTS`` enables demand-loaded imports and fast metadata discovery at startup."""
     return env_flag(LAZY_IMPORTS_ENV, False)
+
+
+def smpo_step_fast_enabled() -> bool:
+    """Whether ``HALO_SMPO_STEP_FAST`` enables cached multi-tensor ``AdamWBF16``, fused deferred clipping, and
+    fixed-per-step host/data/sync elimination (off by default)."""
+    return env_flag(SMPO_STEP_FAST_ENV, False)
 
 
 def watchdog_bounded_seconds() -> float:
