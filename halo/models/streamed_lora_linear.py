@@ -15,7 +15,7 @@ from halo.env import env_non_negative_int
 from halo.kernels.lora_up_accumulate import LoRATerm, lora_up_accumulate_refusal
 
 # Tokens per forward under which a LoRA linear keeps PEFT's own forward: a step that small waits on the host, and the
-# stream's autograd function and op take more host time per call than PEFT's three launches (I-148 on an H200).
+# stream's autograd function and op take more host time per call than PEFT's three launches (measured on an H200).
 MIN_TOKENS_SWITCH = "HALO_LORA_UP_STREAM_MIN_TOKENS"
 MIN_TOKENS_DEFAULT = 8192
 # Set on a LoRA linear whose forward this module installed.
