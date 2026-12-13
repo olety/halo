@@ -54,10 +54,10 @@ base_commit: "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "env HALO_NEMOTRON_FAST_PATH=1 HALO_NEMOTRON_ASYNC_PRECOMPILE=1 HALO_ADAMW_BF16_MULTI_TENSOR=1 HALO_EP_STEP_FAST=1 HALO_PARALLEL_PYCACHE=1 HALO_LAZY_IMPORTS=1 HALO_NEMOTRON_COLD_STEP1_OPT=1 python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-ep8 --point 4096x1"       # ONE command that reproduces your result
+  command: "env HALO_NEMOTRON_FAST_PATH=1 HALO_NEMOTRON_ASYNC_PRECOMPILE=1 HALO_ADAMW_BF16_MULTI_TENSOR=1 HALO_EP_STEP_FAST=1 HALO_PARALLEL_PYCACHE=1 HALO_LAZY_IMPORTS=1 HALO_NEMOTRON_COLD_STEP1_OPT=1 HALO_NEMOTRON_LAUNCH_FAST=1 python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-ep8 --point 4096x1"       # ONE command that reproduces your result
   config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-sft-ep8.yaml"        # path of the configuration it uses, if any
   gpus: 8           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
   minutes: null     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
@@ -156,7 +156,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
+agents: [{name: "Neon", model: "gemini-4-neon-xhigh"}, {name: "Prime Agent", model: "GPT-6.3 Astra"}]          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: ""           # free form: anything else the judges should know
 limitations: ""     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
