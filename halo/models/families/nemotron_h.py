@@ -15,7 +15,9 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.env import nemotron_fast_path_enabled, validate_removed_nemotron_switches
 from halo.models.attention.tensor_memo import TensorMemo
+from halo.models.families.nemotron_fast import install_nemotron_fast_path
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
@@ -286,7 +288,10 @@ set_composite_head_accessors(omni_modeling)
 
 
 def apply_nemotron_h_patches() -> None:
+    validate_removed_nemotron_switches()
     if nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan:
+        if nemotron_fast_path_enabled():
+            install_nemotron_fast_path()
         return
     patch = "apply_nemotron_h_patches"
     verify_upstream_parameters(
@@ -321,6 +326,8 @@ def apply_nemotron_h_patches() -> None:
     _patch_mamba_mixer()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
+    if nemotron_fast_path_enabled():
+        install_nemotron_fast_path()
     if is_global_main_process():
         logger.info(
             "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "

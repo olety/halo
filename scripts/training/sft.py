@@ -2,7 +2,9 @@
 """Distributed SFT (text or VLM): the model class follows the checkpoint, the data path the run."""
 
 import logging
+import os
 
+import torch
 from trl import SFTConfig
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
@@ -54,6 +56,10 @@ from halo.entrypoints.model_setup import (
     log_model_info,
     plan_row_attention,
 )
+from halo.entrypoints.nemotron_precompile import (
+    start_nemotron_async_precompile_from_config,
+    wait_nemotron_async_precompile,
+)
 from halo.entrypoints.script import (
     configure_balancing_and_build_callbacks,
     distributed_trainer_kwargs,
@@ -61,6 +67,11 @@ from halo.entrypoints.script import (
     parse_script_args,
     run_trainer,
     with_distributed_teardown,
+)
+from halo.env import (
+    nemotron_async_precompile_enabled,
+    nemotron_cold_step1_opt_enabled,
+    validate_removed_nemotron_switches,
 )
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
@@ -75,9 +86,11 @@ from halo.models.attention.tree import (
     resolve_tree_full_form,
     resolve_tree_plan_options,
 )
+from halo.models.introspection.config_access import model_type_matches
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import get_local_world_size, is_global_main_process
+from halo.trainers.construction.optimizer_selection import resolve_bf16_optimizer
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
     reject_unsupported_mtp_options,
@@ -292,6 +305,7 @@ def _prepare_vlm_data(
 
 
 def main():
+    validate_removed_nemotron_switches()
     args, sft_config, model_config, dist_args = parse_script_args(
         SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments
     )
@@ -367,6 +381,52 @@ def main():
         supports_init_from_scratch=True,
     )
     parallelism_config = context.parallelism_config
+    if (
+        nemotron_async_precompile_enabled()
+        and checkpoint_config is not None
+        and torch.cuda.is_available()
+        and not sft_config.use_cpu
+        and model_type_matches(checkpoint_config, "nemotron_h")
+    ):
+        is_preproc_dir = isinstance(args.dataset, str) and os.path.isfile(os.path.join(args.dataset, "metadata.json"))
+        cold_opt = nemotron_cold_step1_opt_enabled()
+        if token_run or sft_config.packing or sft_config.padding_free or args.tree_packing:
+            has_seq_idx_hint: bool | None = True
+        elif is_preproc_dir:
+            if cold_opt:
+                try:
+                    has_seq_idx_hint = bool(load_preprocessed_metadata(args.dataset).packed)
+                except Exception:
+                    has_seq_idx_hint = None
+            else:
+                has_seq_idx_hint = None
+        else:
+            has_seq_idx_hint = False
+        precompile_extra = (
+            {
+                "max_grad_norm": sft_config.max_grad_norm,
+                "average_tokens_across_devices": bool(sft_config.average_tokens_across_devices),
+            }
+            if cold_opt
+            else {}
+        )
+        start_nemotron_async_precompile_from_config(
+            checkpoint_config,
+            dtype=resolve_training_dtype(sft_config),
+            use_liger_kernel=bool(sft_config.use_liger_kernel),
+            use_adamw_bf16=resolve_bf16_optimizer(
+                dist_args.bf16_optimizer,
+                parallelism_config,
+                sft_config,
+                replicated_ddp=False,
+            ),
+            ep_size=parallelism_config.ep_size,
+            local_rank=context.local_rank,
+            local_world_size=get_local_world_size(),
+            max_length=sft_config.max_length,
+            has_seq_idx=has_seq_idx_hint,
+            **precompile_extra,
+        )
     if args.tree_packing:
         # Tree rows are packed text rows, never pre-processed, so the planned backend is the one the load makes.
         args.tree_full_attention = resolve_tree_full_form(checkpoint_config, planned_attn, args.tree_full_attention)
@@ -520,6 +580,9 @@ def main():
         callbacks.append(MtpAcceptanceGate(args.mtp_min_acceptance_gain))
 
     disable_trl_dataset_prep(sft_config)
+
+    if nemotron_async_precompile_enabled():
+        wait_nemotron_async_precompile()
 
     barrier()
 

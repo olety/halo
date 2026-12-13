@@ -123,6 +123,78 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def adamw_bf16_multi_tensor_enabled() -> bool:
+    """Whether AdamWBF16 runs its opt-in zero-spill multi-tensor launch and fused deferred clipping path."""
+    return env_flag("HALO_ADAMW_BF16_MULTI_TENSOR")
+
+
+def ep_step_fast_enabled() -> bool:
+    """Whether the opt-in fixed-per-step-work elimination path (host-loop cache, single-sync logging,
+    async H2D prefetch hints, text-only FSDP2 post-backward fast path, paired clip-to-step handoff, and
+    budget-gated activation trimming) is enabled (default off)."""
+    return env_flag("HALO_EP_STEP_FAST")
+
+
+NEMOTRON_FAST_PATH_ENV = "HALO_NEMOTRON_FAST_PATH"
+NEMOTRON_ASYNC_PRECOMPILE_ENV = "HALO_NEMOTRON_ASYNC_PRECOMPILE"
+NEMOTRON_COLD_STEP1_OPT_ENV = "HALO_NEMOTRON_COLD_STEP1_OPT"
+
+# Removed competition-sweep switches: silently accepted when unset or 0/off, refused loudly when enabled.
+REMOVED_NEMOTRON_SWITCHES: dict[str, str] = {
+    "HALO_NEMOTRON_FP8_GEMM": "blockwise FP8 GEMM (removed; off on card)",
+    "HALO_NEMOTRON_FP8_SAVED_MOE": "FP8 saved MoE activations (removed; off on card)",
+    "HALO_NEMOTRON_TUNABLE_GEMM": "tunable CUDA GEMM backend (removed; off on card)",
+    "HALO_NEMOTRON_EP_OVERLAP": "EP overlap / wire kernels (removed; off on card)",
+    "HALO_NEMOTRON_COMPACT_SINGLE_PASS": "compact single-pass tiers (removed; off on card)",
+    "HALO_SFT_MICRO_BATCH_TOKENS": "SFT micro-batched forward (removed; unset on card)",
+}
+
+_OFF_SWITCH_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def nemotron_fast_path_enabled() -> bool:
+    """Whether ``HALO_NEMOTRON_FAST_PATH`` is enabled (default off = exact base behavior)."""
+    return env_flag(NEMOTRON_FAST_PATH_ENV, False)
+
+
+def nemotron_async_precompile_enabled() -> bool:
+    """Whether Nemotron-H runs opt-in parallel CPU-only Triton precompilation with warm-cache skipping and
+    Step-1 expert-warmup deduplication beside model load (default off)."""
+    return env_flag(NEMOTRON_ASYNC_PRECOMPILE_ENV)
+
+
+def nemotron_cold_step1_opt_enabled() -> bool:
+    """Whether Nemotron-H runs opt-in cold Step-1 Triton specialization pruning and background spec-packing
+    overlap beside dataset and model load (default off)."""
+    return env_flag(NEMOTRON_COLD_STEP1_OPT_ENV)
+
+
+PARALLEL_PYCACHE_ENV = "HALO_PARALLEL_PYCACHE"
+LAZY_IMPORTS_ENV = "HALO_LAZY_IMPORTS"
+
+
+def parallel_pycache_enabled() -> bool:
+    """Whether ``HALO_PARALLEL_PYCACHE`` compiles uncached Python imports in parallel worker processes at startup."""
+    return env_flag(PARALLEL_PYCACHE_ENV, False)
+
+
+def lazy_imports_enabled() -> bool:
+    """Whether ``HALO_LAZY_IMPORTS`` enables demand-loaded imports and fast metadata discovery at startup."""
+    return env_flag(LAZY_IMPORTS_ENV, False)
+
+
+def validate_removed_nemotron_switches() -> None:
+    """Accept removed switches when unset, blank, or false/0; raise ``ValueError`` naming the switch when enabled."""
+    for name, reason in REMOVED_NEMOTRON_SWITCHES.items():
+        raw = env_str(name)
+        if raw is None:
+            continue
+        text = raw.strip().lower()
+        if not text or text in _OFF_SWITCH_VALUES:
+            continue
+        raise ValueError(f"{name}={raw!r} is not supported: {reason}. Leave {name} unset or set it to 0.")
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION
