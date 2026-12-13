@@ -5,6 +5,8 @@ checkpoint, the data path the run, so a multimodal checkpoint on text-only pairs
 A VLM run passes raw rows through: the trainer templates them and auto-selects ``DataCollatorForVLMSMPO``. It supports
 none of CP, PP or padding_free."""
 
+import torch
+
 from halo.config_validation import reject_non_default_args, reject_unsupported_args
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.preference import SMPOConfig, SMPOScriptArguments
@@ -16,10 +18,13 @@ from halo.entrypoints.data_setup import (
     prepare_script_preference_data,
     resolve_preference_vlm_run,
 )
+from halo.entrypoints.gemma4_precompile import (
+    start_gemma4_async_precompile_from_config,
+    wait_gemma4_async_precompile,
+)
 from halo.entrypoints.model_setup import (
     apply_max_length,
     apply_text_path_padding_side,
-    default_padded_attn_implementation,
     install_resolved_tokenizer,
     load_policy_model,
     log_model_info,
@@ -32,9 +37,45 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.entrypoints.smpo_fast_path import install_smpo_fast_path, resolve_smpo_attn_default
+from halo.env import gemma4_async_precompile_enabled, gemma4_cold_step1_fast_enabled
+from halo.model_loading.dtype import resolve_training_dtype
+from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
+from halo.models.introspection.config_access import model_type_matches
 from halo.runtime.collectives import barrier
 from halo.trainers.preference.smpo import SMPOTrainer
+
+
+def _start_precompile(model_config, smpo_config, parallelism_config):
+    if not gemma4_async_precompile_enabled() or smpo_config.use_cpu or not torch.cuda.is_available():
+        return None, False
+    # Reuse this collective probe for the preference modality decision below.
+    checkpoint_probe = probe_checkpoint(
+        model_config.model_name_or_path,
+        revision=model_config.model_revision,
+        trust_remote_code=model_config.trust_remote_code,
+    )
+    checkpoint_config = checkpoint_probe[0]
+    if checkpoint_config is None or not model_type_matches(checkpoint_config, "gemma4"):
+        return checkpoint_probe, False
+    run_dtype = resolve_training_dtype(smpo_config)
+    precompile_kwargs = {
+        "dtype": run_dtype,
+        "ep_size": parallelism_config.ep_size,
+        "use_liger_kernel": bool(smpo_config.use_liger_kernel),
+        "use_adamw_bf16": (run_dtype == torch.bfloat16 and parallelism_config.bf16_optimizer is not False),
+    }
+    if gemma4_cold_step1_fast_enabled():
+        precompile_kwargs["average_tokens_across_devices"] = bool(smpo_config.average_tokens_across_devices)
+        # Gradient-checkpointed or padded SMPO falls back to stock EPGemma4MoELayer on step 1, so keep EP MoE specs
+        # in the sharded background precompile pool at ep_size > 1 instead of stalling step 1 on live EP compiles.
+        if parallelism_config.ep_size > 1 and (
+            bool(smpo_config.gradient_checkpointing) or not bool(smpo_config.padding_free)
+        ):
+            precompile_kwargs["include_ep_moe_specs"] = True
+    start_gemma4_async_precompile_from_config(checkpoint_config, **precompile_kwargs)
+    return checkpoint_probe, True
 
 
 def main():
@@ -47,11 +88,15 @@ def main():
     )
     parallelism_config = context.parallelism_config
 
+    checkpoint_probe, precompile_active = _start_precompile(model_config, smpo_config, parallelism_config)
+
     ds, dataset_presharded = load_script_datasets(args, parallelism_config)
 
     # The data path, decided before the model load, which needs the processor for a VLM run, so the CP and PP refusals
     # below raise before any weight is read (the trainer repeats them and adds padding_free).
-    is_vlm = resolve_preference_vlm_run(args, model_config, ds, text_only_model=args.text_only_model, method="SMPO")
+    is_vlm = resolve_preference_vlm_run(
+        args, model_config, ds, text_only_model=args.text_only_model, method="SMPO", checkpoint_probe=checkpoint_probe
+    )
     if dist_args.context_parallel_size > 1 and is_vlm:
         raise ValueError("SMPO VLM mode does not support Context Parallelism — drop --context_parallel_size.")
     if dist_args.pipeline_parallel_size > 1 and is_vlm:
@@ -63,16 +108,15 @@ def main():
         # The VLM collator refuses an over-length prompt instead of cutting one.
         reject_non_default_args("SMPO VLM mode", smpo_config, "truncation_mode")
 
-    # Padded preference takes the shared padded-workload request (dropped under live sinks and under CP).
+    # Padded preference takes the shared padded-workload request (dropped under live sinks and under CP);
+    # HALO_SMPO_FAST_PATH=1 opts text non-CP non-PP runs into varlen FlashAttention + chunked supervised head.
     policy = load_policy_model(
         context,
         smpo_config,
         model_config,
         args,
         vlm_run=is_vlm,
-        attn_default=default_padded_attn_implementation(
-            model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
-        ),
+        attn_default=resolve_smpo_attn_default(model_config, smpo_config, args, parallelism_config, is_vlm=is_vlm),
     )
     model = policy.model
     tokenizer = apply_max_length(smpo_config, args, model, policy.tokenizer)
@@ -80,6 +124,8 @@ def main():
     apply_text_path_padding_side(tokenizer, is_vlm)
 
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
+    if precompile_active:
+        wait_gemma4_async_precompile()
     apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm)
 
     log_model_info(model, tokenizer)
@@ -112,6 +158,7 @@ def main():
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
         is_vlm=is_vlm,
     )
+    install_smpo_fast_path(trainer, moe_balancing=args.moe_balancing)
     run_trainer(
         trainer,
         context,

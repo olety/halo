@@ -21,6 +21,12 @@ WATCHDOG_WARN_FRACTION = 0.8
 DEFAULT_STORE_TIMEOUT_HOURS = 4
 # NFS's default ``acdirmax``: a cached negative lookup can hide a peer's new file this long.
 DEFAULT_FS_PROBE_TIMEOUT_SECONDS = 60
+SMPO_FAST_PATH_ENV = "HALO_SMPO_FAST_PATH"
+GEMMA4_SMPO_TWO_GROUP_ENV = "HALO_GEMMA4_SMPO_TWO_GROUP"
+GEMMA4_ASYNC_PRECOMPILE_ENV = "HALO_GEMMA4_ASYNC_PRECOMPILE"
+GEMMA4_COLD_STEP1_FAST_ENV = "HALO_GEMMA4_COLD_STEP1_FAST"
+PARALLEL_PYCACHE_ENV = "HALO_PARALLEL_PYCACHE"
+LAZY_IMPORTS_ENV = "HALO_LAZY_IMPORTS"
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
@@ -121,6 +127,37 @@ def nccl_timeout() -> timedelta:
 def weight_sync_gather_ahead() -> int:
     """EP layers whose expert gather the RL weight sync issues ahead of the one being forwarded; ``0`` is in turn."""
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
+
+
+def smpo_fast_path_enabled() -> bool:
+    return env_flag(SMPO_FAST_PATH_ENV)
+
+
+def gemma4_smpo_two_group_enabled() -> bool:
+    """Whether Gemma 4 SMPO runs its opt-in two-group rectangular SDPA + flat expert stream fast path
+    (default off)."""
+    return env_flag(GEMMA4_SMPO_TWO_GROUP_ENV)
+
+
+def gemma4_async_precompile_enabled() -> bool:
+    """Whether opt-in background CPU-only Triton precompilation for Gemma 4 is enabled (default off)."""
+    return env_flag(GEMMA4_ASYNC_PRECOMPILE_ENV)
+
+
+def gemma4_cold_step1_fast_enabled() -> bool:
+    """Whether opt-in Gemma 4 cold step-1 Triton precompile ordering and SMPO EP-MoE spec coverage is enabled
+    (default off)."""
+    return env_flag(GEMMA4_COLD_STEP1_FAST_ENV)
+
+
+def parallel_pycache_enabled() -> bool:
+    """Whether ``HALO_PARALLEL_PYCACHE`` enables launch-scoped parallel bytecode precompilation (off by default)."""
+    return env_flag(PARALLEL_PYCACHE_ENV, False)
+
+
+def lazy_imports_enabled() -> bool:
+    """Whether ``HALO_LAZY_IMPORTS`` enables demand-loaded imports and fast metadata discovery at startup."""
+    return env_flag(LAZY_IMPORTS_ENV, False)
 
 
 def watchdog_bounded_seconds() -> float:

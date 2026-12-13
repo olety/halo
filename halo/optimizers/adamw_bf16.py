@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from halo.kernels.gemma4_precompile import AlignedPointerStub, KernelCompileSpec, build_spec_emitter
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -534,3 +535,47 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
             f"{fp32_count / 1e6:.1f}M fp32 params (standard)"
         )
     return optimizer
+
+
+def build_adamw_bf16_compile_specs(
+    sm: int,
+    *,
+    ep_size: int = 1,
+) -> list[KernelCompileSpec]:
+    """Build offline Triton ``ASTSource`` specs for stock ``AdamWBF16`` step kernels on ``sm``."""
+    del ep_size
+    emit, specs = build_spec_emitter(sm)
+    bf16 = AlignedPointerStub(torch.bfloat16)
+    fp32 = AlignedPointerStub(torch.float32)
+    i64 = AlignedPointerStub(torch.int64)
+    u1 = AlignedPointerStub(torch.bool)
+    grad_scale_modes = ((True, fp32, ""), (False, bf16, "_nogs"))
+
+    cap = (sm // 10, sm % 10)
+    table_size = _MAX_TENSORS_PER_LAUNCH if cap in _MULTI_TENSOR_LAUNCH_CAPABILITIES else 1
+    for numel_div in (True, False):
+        div_flags = {k: (numel_div if k == "NUMEL_DIVISIBLE" else True) for k in _DIVISIBILITY_FLAGS}
+        for has_skip, skip_stub in ((False, bf16), (True, u1)):
+            for has_gs, gs_stub, gs_suffix in grad_scale_modes:
+                emit(
+                    f"adamw_bf16_step_t{table_size}_d{int(numel_div)}_sk{int(has_skip)}{gs_suffix}",
+                    _adam_bf16_sr_kernel,
+                    bf16,
+                    bf16,
+                    bf16,
+                    bf16,
+                    i64,
+                    fp32,
+                    2,
+                    gs_stub,
+                    skip_stub,
+                    HAS_GRAD_SCALE=has_gs,
+                    HAS_SKIP=has_skip,
+                    TABLE_SIZE=table_size,
+                    BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
+                    BLOCK_SIZE=SR_BLOCK_SIZE,
+                    num_warps=_ADAM_NUM_WARPS,
+                    maxnreg=_ADAM_MAX_REGISTERS,
+                    **div_flags,
+                )
+    return specs

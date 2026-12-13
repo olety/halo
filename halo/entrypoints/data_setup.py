@@ -215,15 +215,23 @@ def _reject_trl_image_rows(checkpoint_config, model_name_or_path: str, method: s
 
 
 def resolve_preference_vlm_run(
-    args, model_config, datasets, *, text_only_model: bool, method: str, trl_renders_rows: bool = False
+    args,
+    model_config,
+    datasets,
+    *,
+    text_only_model: bool,
+    method: str,
+    trl_renders_rows: bool = False,
+    checkpoint_probe: tuple[Any, bool] | None = None,
 ) -> bool:
     """As :func:`resolve_vlm_run`, off one probe that also refuses an image run on a prefix-LM checkpoint, and with
     ``trl_renders_rows`` one on a family TRL's vision path does not carry."""
-    checkpoint_probe = probe_checkpoint(
-        model_config.model_name_or_path,
-        revision=model_config.model_revision,
-        trust_remote_code=model_config.trust_remote_code,
-    )
+    if checkpoint_probe is None:
+        checkpoint_probe = probe_checkpoint(
+            model_config.model_name_or_path,
+            revision=model_config.model_revision,
+            trust_remote_code=model_config.trust_remote_code,
+        )
     checkpoint_config = checkpoint_probe[0]
     is_vlm = resolve_vlm_run(
         args, model_config, datasets, text_only_model=text_only_model, checkpoint_probe=checkpoint_probe
