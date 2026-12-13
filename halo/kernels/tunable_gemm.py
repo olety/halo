@@ -18,7 +18,12 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Function
 
-from halo.env import env_flag, qwen3_async_precompile_enabled, tunable_gemm_cache_enabled
+from halo.env import (
+    env_flag,
+    qwen3_async_precompile_enabled,
+    tunable_gemm_cache_enabled,
+    tunable_gemm_fixed_shapes_only_enabled,
+)
 from halo.kernels.tunable_gemm_build import load_tunable_gemm_extension_parallel
 from halo.kernels.tunable_gemm_cache import (
     build_or_load_cached_torch_extension,
@@ -45,6 +50,7 @@ _PLAIN_TENSOR_TYPES = (torch.Tensor, torch.nn.Parameter)
 # Module-level runtime state (lowercase per Halo convention).
 # Read once at import via Halo's env helper (zero per-call env overhead on hot GEMM paths).
 _tunable_gemm_enabled = env_flag("HALO_TUNABLE_GEMM", False)
+_tunable_gemm_fixed_shapes_only = tunable_gemm_fixed_shapes_only_enabled()
 _ext_module: Any = None
 _ext_load_attempted = False
 _ext_build_dir: str | None = None
@@ -56,6 +62,11 @@ _triton_grouped_probed = False
 def tunable_gemm_enabled() -> bool:
     """Whether runtime cuBLASLt/Triton GEMM tuning is enabled (``HALO_TUNABLE_GEMM``, off by default)."""
     return _tunable_gemm_enabled
+
+
+def tunable_gemm_fixed_shapes_only() -> bool:
+    """Whether variable-row 2D GEMMs bypass runtime tuning (``HALO_TUNABLE_GEMM_FIXED_SHAPES_ONLY``, default off)."""
+    return _tunable_gemm_fixed_shapes_only
 
 
 def bucket_dynamic_dim(size: int) -> int:
@@ -1647,6 +1658,7 @@ def tunable_mm_raw(
     """Runtime-tuned 2D ``a @ b`` without wrapping in an autograd node (for custom ``Function`` internals)."""
     if (
         not tunable_gemm_enabled()
+        or ((coarse_m or dynamic_m) and tunable_gemm_fixed_shapes_only())
         or a.ndim != 2
         or b.ndim != 2
         or a.dtype != b.dtype
@@ -1698,6 +1710,7 @@ def tunable_addmm_raw(
         return tunable_mm_raw(a, b, dynamic_m=dynamic_m, coarse_m=coarse_m)
     if (
         not tunable_gemm_enabled()
+        or ((coarse_m or dynamic_m) and tunable_gemm_fixed_shapes_only())
         or a.ndim != 2
         or b.ndim != 2
         or a.dtype != b.dtype
@@ -1747,6 +1760,7 @@ def tunable_mm_out(
     """Runtime-tuned 2D ``torch.mm(a, b, out=out)`` supporting contiguous or column-sliced ``out``."""
     if (
         not tunable_gemm_enabled()
+        or ((coarse_m or dynamic_m) and tunable_gemm_fixed_shapes_only())
         or a.ndim != 2
         or b.ndim != 2
         or out.ndim != 2
@@ -1804,6 +1818,7 @@ def tunable_addmm_(
     """In-place runtime-tuned 2D ``c.addmm_(a, b, beta=beta, alpha=alpha)`` with overflow-safe scratch tuning."""
     if (
         not tunable_gemm_enabled()
+        or (dynamic_m and tunable_gemm_fixed_shapes_only())
         or a.ndim != 2
         or b.ndim != 2
         or c.ndim != 2
@@ -2009,7 +2024,7 @@ def tunable_mm(
     dynamic_m: bool = False,
 ) -> torch.Tensor:
     """Runtime-tuned 2D matmul ``a @ b (+ bias)`` for plain CUDA bf16/fp32 tensors."""
-    if not tunable_gemm_enabled() or not a.is_cuda:
+    if not tunable_gemm_enabled() or (dynamic_m and tunable_gemm_fixed_shapes_only()) or not a.is_cuda:
         return torch.addmm(bias, a, b) if bias is not None else torch.mm(a, b)
     a_c, b_c, bias_c = _autocast_operands(a, b, bias)
     if (

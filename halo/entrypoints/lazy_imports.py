@@ -984,6 +984,7 @@ def _build_lazy_specs() -> dict[str, _ModuleSpec]:
                     "is_plain_tensor",
                     "start_tunable_gemm_prebuild_async",
                     "tunable_gemm_enabled",
+                    "tunable_gemm_fixed_shapes_only",
                     "tunable_grouped_mm_dgrad",
                     "tunable_grouped_mm_fwd",
                     "tunable_grouped_mm_wgrad",

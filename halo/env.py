@@ -144,6 +144,14 @@ def tunable_gemm_cache_enabled() -> bool:
     return env_flag(TUNABLE_GEMM_CACHE_ENV)
 
 
+TUNABLE_GEMM_FIXED_SHAPES_ONLY_ENV = "HALO_TUNABLE_GEMM_FIXED_SHAPES_ONLY"
+
+
+def tunable_gemm_fixed_shapes_only_enabled() -> bool:
+    """Whether ``HALO_TUNABLE_GEMM`` tunes only fixed-shape 2D GEMMs and keeps variable-row calls on native torch."""
+    return env_flag(TUNABLE_GEMM_FIXED_SHAPES_ONLY_ENV)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

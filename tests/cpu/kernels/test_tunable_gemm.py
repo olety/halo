@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
+from halo.env import TUNABLE_GEMM_FIXED_SHAPES_ONLY_ENV, tunable_gemm_fixed_shapes_only_enabled
 from halo.kernels import exact_chunked_ce as ec
 from halo.kernels import tunable_gemm as tg
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -20,6 +21,7 @@ from halo.kernels.tunable_gemm import (
     tunable_addmm_raw,
     tunable_gemm_enabled,
     tunable_gemm_entries_2d,
+    tunable_gemm_fixed_shapes_only,
     tunable_gemm_stats,
     tunable_linear,
     tunable_mm,
@@ -34,6 +36,8 @@ from halo.models.tunable_gemm import install_tunable_gemm, is_tunable_gemm_forwa
 
 def test_switch_defaults_off():
     assert not tunable_gemm_enabled()
+    assert not tunable_gemm_fixed_shapes_only()
+    assert not tunable_gemm_fixed_shapes_only_enabled()
     assert tunable_gemm_entries_2d() == []
 
 
@@ -293,6 +297,59 @@ def test_install_tunable_gemm_coinstalls_with_qwen3_full_sft_stack(monkeypatch):
     assert torch.isfinite(loss_on)
     # Single-chunk bf16 calls tunable_mm_out 3 times: logits fwd, dgrad, wgrad (all with coarse_m=True).
     assert calls == [True, True, True]
+
+    # With HALO_TUNABLE_GEMM_FIXED_SHAPES_ONLY=1, exact_chunked_ce bypasses tunable_mm_out while matching loss.
+    calls.clear()
+    monkeypatch.setattr(tg, "_tunable_gemm_fixed_shapes_only", True)
+    loss_fixed_only, _ = ec._ExactChunkedLinearCEFunction.apply(*ce_args)
+    assert torch.isfinite(loss_fixed_only)
+    assert calls == []
+    torch.testing.assert_close(loss_fixed_only, loss_off)
+
+
+def test_fixed_shapes_only_env_and_variable_gemm_bypass(monkeypatch):
+    """``HALO_TUNABLE_GEMM_FIXED_SHAPES_ONLY`` routes coarse/dynamic-M GEMMs to native torch while keeping fixed-shape
+    GEMMs on the tunable extension path."""
+    monkeypatch.delenv(TUNABLE_GEMM_FIXED_SHAPES_ONLY_ENV, raising=False)
+    assert not tunable_gemm_fixed_shapes_only_enabled()
+    monkeypatch.setenv(TUNABLE_GEMM_FIXED_SHAPES_ONLY_ENV, "1")
+    assert tunable_gemm_fixed_shapes_only_enabled()
+
+    ext_calls = 0
+
+    def spy_load_ext():
+        nonlocal ext_calls
+        ext_calls += 1
+        return None
+
+    monkeypatch.setattr(tg, "_tunable_gemm_enabled", True)
+    monkeypatch.setattr(tg, "_tunable_gemm_fixed_shapes_only", True)
+    monkeypatch.setattr(tg, "_is_plain_tunable_2d_cuda", lambda _t: True)
+    monkeypatch.setattr(tg, "_load_extension", spy_load_ext)
+
+    torch.manual_seed(5)
+    a = torch.randn(256, 256, dtype=torch.bfloat16)
+    b = torch.randn(256, 256, dtype=torch.bfloat16)
+    out = torch.empty(256, 256, dtype=torch.bfloat16)
+    acc = torch.randn(256, 256, dtype=torch.bfloat16)
+    acc_ref = acc.clone()
+
+    # Coarse/dynamic shapes must short-circuit before touching the extension.
+    torch.testing.assert_close(tunable_mm_raw(a, b, coarse_m=True), torch.mm(a, b))
+    torch.testing.assert_close(tunable_mm_raw(a, b, dynamic_m=True), torch.mm(a, b))
+    torch.testing.assert_close(tunable_addmm_raw(a, b, alpha=2.0, coarse_m=True), torch.mm(a, b) * 2.0)
+    torch.testing.assert_close(tunable_mm_out(a, b, out, coarse_m=True), torch.mm(a, b))
+    torch.testing.assert_close(tunable_mm_out(a, b, out, dynamic_m=True), torch.mm(a, b))
+    torch.testing.assert_close(
+        tunable_addmm_(acc, a, b, alpha=1.5, beta=1.0, dynamic_m=True),
+        acc_ref.addmm_(a, b, alpha=1.5, beta=1.0),
+    )
+    assert ext_calls == 0
+
+    # Fixed shapes must still reach the extension loader.
+    tunable_mm_out(a, b, out, coarse_m=False, dynamic_m=False)
+    tunable_mm_raw(a, b, coarse_m=False, dynamic_m=False)
+    assert ext_calls == 2
 
 
 if __name__ == "__main__":

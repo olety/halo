@@ -10,7 +10,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.kernels.tunable_gemm import tunable_gemm_enabled, tunable_mm_out
+from halo.kernels.tunable_gemm import tunable_gemm_enabled, tunable_gemm_fixed_shapes_only, tunable_mm_out
 
 try:
     from triton.language.extra.libdevice import tanh as _tl_tanh
@@ -545,7 +545,7 @@ class _ExactChunkedLinearCEFunction(torch.autograd.Function):
             grad_weight_kept = None
 
         grad_bias = torch.zeros((full_vocab,), dtype=torch.float32, device=device) if needs_bias_grad else None
-        use_tunable = tunable_gemm_enabled()
+        use_tunable = tunable_gemm_enabled() and not tunable_gemm_fixed_shapes_only()
 
         for chunk_idx in range(num_chunks):
             start = chunk_idx * chunk_rows
