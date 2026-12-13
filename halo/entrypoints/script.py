@@ -28,9 +28,15 @@ from halo.distributed.expert_parallel.deepep.dispatcher import destroy_all_dispa
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.entrypoints.data_setup import carry_image_refusal_above_adapters, reject_pp_media_placeholder_rows
+from halo.entrypoints.ep_arena_bound import install_ep_arena_bound
 from halo.entrypoints.gpt_oss_step_fast import install_gptoss_step_fast
 from halo.entrypoints.run_setup import configure_training_run, install_log_tee, prepare_distributed_resume
-from halo.env import adamw_bf16_fused_clip_enabled, gptoss_fixed_step_fast_enabled, nccl_timeout
+from halo.env import (
+    adamw_bf16_fused_clip_enabled,
+    ep_arena_bound_enabled,
+    gptoss_fixed_step_fast_enabled,
+    nccl_timeout,
+)
 from halo.log import configure_training_logging
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.models.attention.selection import effective_attn_implementation, enable_flash_attention_deterministic
@@ -273,6 +279,8 @@ def run_trainer(
         install_deferred_clip_grad_norm(trainer, parallelism_config)
     if gptoss_fixed_step_fast_enabled():
         install_gptoss_step_fast(trainer, parallelism_config)
+    if ep_arena_bound_enabled():
+        install_ep_arena_bound(trainer, parallelism_config)
     if parallelism_config.is_pp_mode:
         reject_pp_media_placeholder_rows(
             (trainer.train_dataset, trainer.eval_dataset),

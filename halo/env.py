@@ -155,6 +155,12 @@ def gptoss_lean_build_enabled() -> bool:
 
 PARALLEL_PYCACHE_ENV = "HALO_PARALLEL_PYCACHE"
 SMPO_PROMPT_ONCE_ENV = "HALO_SMPO_PROMPT_ONCE"
+EP_ARENA_BOUND_ENV = "HALO_EP_ARENA_BOUND"
+
+
+def ep_arena_bound_enabled() -> bool:
+    """Whether the first DeepEP elastic arena allocation is sized to the run's real input bound (default off)."""
+    return env_flag(EP_ARENA_BOUND_ENV, False)
 
 
 def parallel_pycache_enabled() -> bool:
