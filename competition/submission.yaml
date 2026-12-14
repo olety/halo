@@ -23,18 +23,18 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: "opt-hf"
+track: "opt-gpt-oss"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "In-process BFD packing and parallel byte-level BPE for openai/gpt-oss-20b"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Halo reads Parquet text in parallel and packs the encoded documents in the same process. The C sink in halo/data/pipeline/vector_pack_sink.c writes packed sequences directly to Arrow IPC, avoiding a second worker pool. Two C builds overlap with tokenizer setup. The loader reads the vocabulary through views and skips the unused attention mask for packed text. HALO_DP_COLD_COLLAPSE enables this path by default."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-data-processing-cpu16"
+  config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 5     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,22 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
+  repeats: 3
   seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  baseline: 5973.0
+  value: 185185.2
+  conditions: 'reference row gpt-oss-20b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
+    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2, gain 31.0037 (+3000.37%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches. Seconds from launch to exit, the median base/head and the head''s warm-up
+    launch: whole sample 29.0/12.2, 12.7. The head''s warm-up launch in the clock over its measured median: whole sample 1.01.'
+  points:
+  - label: whole sample
+    baseline: 5973.0
+    value: 185185.2
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -89,12 +93,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "data-processing"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceFW/fineweb-edu"
+  subset: "sample-10BT"
+  dataset_reason: "The reference row uses the pinned text sample: the first 100,000 rows of FineWeb-Edu sample-10BT, file sample/10BT/000_00000.parquet at revision 87f09149ef4734204d70ed1d046ddc9ca3f2b8f9. Every tokenization and data-processing row of the kit reads this file. FineWeb-Edu is the educational subset of FineWeb."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -120,7 +124,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal provided 16 pinned CPUs on one B200 node for the paired comparison on AuthenticAMD family 26 model 2. The eight launches including warm-ups took 165.0 s in total. The comparison took 169.2 s of wall time. No GPU computation."
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -163,16 +167,30 @@ builds_on:          # anyone else's published work you reused. You only get cred
   - "Droptops' opt-mistral submission, T5: a copy-free handoff of the encoder's output buffers to Arrow, with one shared all-ones mask, whose effect our uncopied range buffers and our per-chunk masks sliced from one buffer of ones reach (halo/model_loading/byte_level_bpe.py, halo/data/pipeline/text_rows.py)."
   - "Droptops' opt-mistral submission (https://github.com/Droptops/halo, track opt-mistral), dated Fri 4 Dec 2026: its tokenization stage returns the encoded table without save_to_disk. Our one-call bake keeps its rows in memory, unwritten, inside a single-process scratch scope where the caller needs no files and they fit (halo/data/pipeline/coordinated_map.py, switch HALO_SCRATCH_TRANSFORM_IN_MEMORY); the write and read-back it removes follow that idea."
   - "Droptops' opt-mistral submission, dated Fri 4 Dec 2026: the BPE's vocabulary and merges read from tokenizer.json in C, on a background thread. Our strict C reader of a BPE model's vocabulary and merges, outside the GIL, with a Python fallback for JSON it does not take (halo/model_loading/bpe_model_json.c, halo/model_loading/bpe_model_json.py), came after it."
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://huggingface.co/spaces/oneiron-dev/halo-in-flight"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+agents:             # coding agents used: - {name: "Claude Code", model: "..."}
+  - {name: "Antigravity", model: "Claude Opus 5.5"}
+  - {name: "Antigravity", model: "Gemini 4 Neon"}
+  - {name: "Claude Code", model: "Claude Fable 5.2"}
+  - {name: "Claude Code", model: "Claude Opus 5.5"}
+  - {name: "Claude Code", model: "Muse Ember"}
+  - {name: "Neon", model: "gemini-4-neon-xhigh"}
+  - {name: "OpenAI API, review calls without tools", model: "GPT-6.1 Sol"}
+  - {name: "Prime Agent", model: "GPT-6.3 Astra"}
+  - {name: "prime-agent", model: "Claude Fable 5.2"}
+  - {name: "prime-agent", model: "Claude Opus 5.5"}
+  - {name: "prime-agent", model: "GPT-6.2 Astra"}
+  - {name: "prime-agent", model: "GPT-6.2 Sol"}
+notes: "On AuthenticAMD family 26 model 2, code parent 34cd91e7 processed 185185.2 rows/s against 5973.0 for stock 6fe2d75d (31.0037x). Whole sample, stock / head: median processing 16.742 / 0.540 s. Median launch to exit 29.0 / 12.2 s (2.377x). Summed stage CPU-seconds 547.080 / 16.220 across the three measured launches per side. The kit compared three interleaved cold launches per side after discarding one warm-up per side. No seed applies. The paired run used the reference comparison with a warm-up check and no Halo switch overrides. The command in run.command measures one side. run.minutes = 5 is a cached-input execution allowance. Download time with an empty cache is NOT MEASURED. The docstring at halo/data/preprocessed/cold_builds.py:83 says off by default. All 11 runtime checks for HALO_DP_COLD_COLLAPSE default to true. Intel 6/207 on 34cd91e7: NOT MEASURED. The processing ratio is not an end-to-end training gain."
+limitations: "The sample covers the first 100,000 rows of FineWeb-Edu sample-10BT. The rate measures raw-text preparation, not training or full launch time. Chat and multimodal input are outside this measurement. Scope: the submission loader and launcher of the organisers are NOT CHECKED (none is supplied)."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra:
+  model: "openai/gpt-oss-20b"
+  reference_row: "gpt-oss-20b-data-processing-cpu16"
