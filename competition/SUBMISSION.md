@@ -1,45 +1,51 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
 - Track: opt-hf
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
+- Model: Qwen/Qwen3-4B-Instruct-2507
+- Category (optimization tracks): tokenization
+- Reference row (optimization tracks): qwen3-4b-tokenization-cpu16
+- Best-use tracks: modal
 - Team lead: @olety
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Branch of the public fork that holds the final code: sub/qwen3-4b-tokenization-cpu16
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Halo reads local Parquet text in parallel and passes Arrow buffers to halo/model_loading/byte_level_bpe.c. The threaded byte-level BPE encoder processes a batch instead of calling Python once per row. The lazy tokenizer avoids loading the full tokenizer on the common path. Unsupported rows go back to the standard tokenizer.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Code parent 2bd041b7 carries the same program as 45833dec, timed on AMD against stock 6fe2d75d. A local 16-CPU launch independently confirmed output parity.
+
+Whole sample, first 100,000 rows of FineWeb-Edu. AMD is primary. Intel is separate. Values are baseline / head, excluding the discarded warm-up. Preparation has no seed.
+
+AMD, 45833dec vs 6fe2d75d, n=5 per side: 5046547.3 to 225731078.4 text-tokens/s (44.7298x). Median launch-to-exit 34.3 / 12.3 s (2.789x). Summed stage CPU-seconds 1161.840 / 29.610.
+
+Intel, 213f6029 vs 6fe2d75d, n=5 per side: 3498488.6 to 152001532.2 text-tokens/s (43.4478x). Median launch-to-exit 49.3 / 19.0 s (2.595x). Summed stage CPU-seconds 1670.730 / 39.610.
+
+The Intel measurement is for a different revision.
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure qwen3-4b-tokenization-cpu16
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+run.minutes = 5 is a cached-input execution allowance in minutes. It is an estimate. Empty-cache Hub model and dataset downloads are NOT MEASURED.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Hugging Face tokenizers, datasets and transformers; Apache Arrow and Parquet; GPT-2 byte mapping; Unicode character data. Droptops, https://github.com/Droptops/halo: Parquet decoding, concurrent compilation and loading, lexer design, Arrow handoff, in-memory rows and vocabulary parsing. See builds_on for the exact scope and sources.
+
+## Platforms used
+
+Modal B200 nodes, 16 pinned CPUs per run, 0 GPU-hours. No GPU computation. The local workstation checked parity separately. Per-row container minutes are unavailable.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+These measurements cover raw text only. They exclude chat templates and training. Startup can dominate small inputs. Stage rates and launch-to-exit times measure different work. the submission loader and launcher of the organisers are NOT CHECKED (none is supplied).
 
 ## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @olety, 2026-12-02
