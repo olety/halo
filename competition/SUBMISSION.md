@@ -1,45 +1,45 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: opt-hf
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
+- Track: opt-gemma
+- Model: google/gemma-4-26B-A4B-it
+- Category (optimization tracks): data-processing
+- Reference row (optimization tracks): gemma4-26b-a4b-data-processing-cpu16
+- Best-use tracks: modal
 - Team lead: @olety
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Branch of the public fork that holds the final code: sub/gemma4-26b-a4b-data-processing-cpu16
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Halo reads Parquet text in parallel and packs the encoded documents in the same process. The C sink in halo/data/pipeline/vector_pack_sink.c writes packed sequences directly to Arrow IPC, avoiding a second worker pool. Two C builds overlap with tokenizer setup. The loader reads the vocabulary through views and skips the unused attention mask for packed text. HALO_DP_COLD_COLLAPSE enables this path by default.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+On AuthenticAMD family 26 model 2, code parent 34cd91e7 processed 177935.9 rows/s against 5040.6 for stock 6fe2d75d (35.3007x). Whole sample, stock / head: median processing 19.839 / 0.562 s. Median launch to exit 33.5 / 12.1 s (2.769x). Summed stage CPU-seconds 565.840 / 15.420 across the three measured launches per side.
+
+The kit compared three interleaved cold launches per side after discarding one warm-up per side. No seed applies. The paired run used the reference comparison with a warm-up check and no Halo switch overrides. The measure command times one side. The docstring at halo/data/preprocessed/cold_builds.py:83 says off by default. All 11 runtime checks for HALO_DP_COLD_COLLAPSE default to true. Intel 6/207 on 34cd91e7: NOT MEASURED. The processing ratio is not an end-to-end training gain.
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-data-processing-cpu16
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+run.minutes = 5 is a cached-input execution allowance. Download time with an empty cache is NOT MEASURED.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Hugging Face tokenizers, datasets and transformers; Apache Arrow and Parquet; GPT-2 byte mapping; Unicode character data. Droptops, https://github.com/Droptops/halo: Parquet decoding, concurrent compilation and loading, lexer design, Arrow handoff, in-memory rows and vocabulary parsing. See builds_on for the exact scope and sources.
+
+## Platforms used
+
+Modal provided 16 pinned CPUs on one B200 node for the paired comparison on AuthenticAMD family 26 model 2. The eight launches including warm-ups took 180.2 s in total. The comparison took 185.0 s of wall time. No GPU computation.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+The sample covers the first 100,000 rows of FineWeb-Edu sample-10BT. The rate measures raw-text preparation, not training or full launch time. Chat and multimodal input are outside this measurement. Scope: the submission loader and launcher of the organisers are NOT CHECKED (none is supplied).
 
 ## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @olety, 2026-12-02
