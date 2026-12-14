@@ -31,10 +31,10 @@ track: "opt-meta"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Muse Glimmer 30B LoRA SFT: fused LoRA decoder block with SM90 FP8 frozen-base GEMMs, per-layer checkpointing plan, supervised chunked head loss, media tower offload and Hopper multi-tensor AdamWBF16"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Glimmer uses a fused LoRA decoder block and a per-layer checkpointing plan. Frozen base GEMMs use FP8 on Hopper while adapters stay in BF16. Chunked head loss avoids materializing dense logits and the unused vision tower moves to CPU. Code-identical timed parent 509a4d19 raises meta-models/Muse-Glimmer-30B LoRA SFT throughput on one H200 GPU from 2,311.2 to 4,821.3 tokens/s/GPU (2.0860x geometric mean, +108.60%, over all 9 reference points both sides fit; seq 32k batch 1 runs on head at 4,238.0 tokens/s/GPU and OOMs on base). Base Halo (6fe2d75d) trains all 52 text decoder layers under full gradient checkpointing, runs norms, RoPE, gates and residual sums as eager ops around PEFT LoRA Linear with Liger off, and builds the [tokens, 202048] logits plane. Seven changes without editing any kit file: (1) a fused LoRA decoder block (halo/models/fused_lora_block.py, halo/kernels/fused_lora_block.py, default fused_lora_block: auto on CUDA without CP, TP, PP, DeepSpeed or trainer FSDP) runs norms, QK norm with RoPE, output gate, SwiGLU and residual sums as Triton kernels, folds each adapter up-projection and scaled residual into one addmm, and packs frozen q, k, v and attention-gate weights for one input-gradient GEMM; (2) a token floor (HALO_FUSED_LORA_BLOCK_MIN_TOKENS, default 2,048 tokens per forward) keeps the model's own layers at 1024x1; (3) HALO_FUSED_LORA_BLOCK_FP8=1 (halo/kernels/frozen_fp8_linear.py, default off) runs each layer's eight frozen base GEMMs in 1x128 by 128x128 block-scaled E4M3 FP8 with FP32 accumulation on SM90 Hopper GPUs and frees redundant BF16 weight copies while keeping adapters, attention and head matmuls in BF16; (4) a per-layer gradient checkpointing plan (halo/models/gradient_checkpointing_plan.py, halo/callbacks/gradient_checkpointing_plan.py, default auto_if_eligible) measures one checkpointed step and selects one of four modes per layer within device memory; (5) supervised-only chunked head loss (halo/models/chunked_head_loss.py) activates from eight logit chunks (5,312 rows on Glimmer) so no dense logits plane is built; (6) AdamWBF16 multi-tensor launch (halo/optimizers/adamw_bf16.py) runs on SM90 Hopper so 728 LoRA tensors step up to 256 per launch; (7) frozen vision tower offload (halo/callbacks/media_tower_offload.py) parks unused media modules on CPU during text-only runs."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 15     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,14 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: "tokens per second per GPU, geometric mean over the reference row's points"
+  unit: "tokens/s/GPU"
+  repeats: 3
+  seed: 42
+  baseline: 2311.2
+  value: 4821.3
+  conditions: "reference row muse-glimmer-30b-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded warm-up launch per side, 3 interleaved repeats per side, base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2, gain 2.0860 (+108.60%): the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured: seq 32k, batch 1 does not fit on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch 1 61.1/78.8; seq 1k, largest batch that fits (16) 111.8/112.9; seq 2k, batch 1 64.4/69.9; seq 2k, largest batch that fits (8) 111.8/112.9; seq 4k, batch 1 71.2/109.1; seq 4k, largest batch that fits (5) 125.3/112.5; seq 8k, batch 1 84.7/112.1; seq 8k, largest batch that fits (2) 111.8/112.9; seq 16k, batch 1 111.8/112.9; seq 16k, largest batch that fits (1) 111.8/112.9; seq 32k, batch 1 -/111.5; seq 32k, largest batch that fits (1) -/111.5. Median seconds from launch to the end of step 1, base/head: seq 1k, batch 1 46.9/48.4; seq 1k, largest batch that fits (16) 54.0/52.8; seq 2k, batch 1 48.0/49.0; seq 2k, largest batch that fits (8) 52.9/51.6; seq 4k, batch 1 47.9/49.2; seq 4k, largest batch that fits (5) 54.9/53.1; seq 8k, batch 1 51.9/52.1; seq 8k, largest batch that fits (2) 53.9/58.2; seq 16k, batch 1 54.3/52.5; seq 16k, largest batch that fits (1) 54.3/52.5; seq 32k, batch 1 -/56.8; seq 32k, largest batch that fits (1) -/56.8."
+  points: [{"label": "seq 1k, batch 1", "baseline": 1608.4, "value": 2938.9}, {"label": "seq 1k, largest batch that fits (16)", "baseline": 2571.9, "value": 5328.4}, {"label": "seq 2k, batch 1", "baseline": 2159.1, "value": 5173.3}, {"label": "seq 2k, largest batch that fits (8)", "baseline": 2509.0, "value": 5166.5}, {"label": "seq 4k, batch 1", "baseline": 2357.7, "value": 5584.8}, {"label": "seq 4k, largest batch that fits (5)", "baseline": 2492.2, "value": 4918.8}, {"label": "seq 8k, batch 1", "baseline": 2415.5, "value": 5204.7}, {"label": "seq 8k, largest batch that fits (2)", "baseline": 2451.8, "value": 4927.6}, {"label": "seq 16k, batch 1", "baseline": 2413.6, "value": 4773.2}, {"label": "seq 16k, largest batch that fits (1)", "baseline": 2413.6, "value": 4773.2}]
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -94,7 +90,7 @@ optimization:
   # explain why in `dataset_reason`.
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
-  dataset_reason: ""
+  dataset_reason: "The reference row trains on the supervised chat data of the recipe it derives from (scripts/benchmarks/reference/rows.yaml anchor ultrachat, split train_sft at revision 8049631c405ae6576f93f445c6b8166f76f5505a), which FineWeb's raw text cannot replace."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -120,7 +116,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal ran the 9-point parent comparison on 1 H200 and separate CPU tests. A local RTX 4090 ran the reduced stand-in. Modal GPU-hours are unavailable."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -150,7 +146,7 @@ final_review: false
 #      for example trajectories.tar.gz.
 trajectories: []
 builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://huggingface.co/spaces/oneiron-dev/halo-in-flight"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
@@ -168,8 +164,8 @@ agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "prime-agent", model: "Claude Opus 5.5"}
   - {name: "prime-agent", model: "GPT-6.2 Astra"}
   - {name: "prime-agent", model: "GPT-6.2 Sol"}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "run.minutes = 15 is a cached-input execution allowance in minutes. It is an estimate. Empty-cache Hub model and dataset downloads are NOT MEASURED. The unmeasured duration refers to an empty cache. Empty-cache cold launch time including model download and data build (run.minutes) is NOT MEASURED; with the model cached on Modal H200, the median of three measured head launches at 8192x1 was 94.9 s (1.6 min; a cold launch is never a warm one). Code parent a7b7b525. The kit compared 509a4d19 against 6fe2d75d on 1 H200, seed 42, 25 steps, n=3 per side. Geometric mean over 9 distinct paired points: 2,311.2 to 4,821.3 tokens/s/GPU (2.0860x). At 32768x1 only the parent fit, at 4238.0 tokens/s/GPU. That point is excluded from the mean. The 16384x1 measurement covers two labels and counts once. Point, base and parent tokens/s/GPU, seconds per million tokens, ratio and runs per side: | 1024x1 | 1608.4 | 2938.9 | 621.753 | 340.268 | 1.8272x | 3 | | 1024x16 | 2571.9 | 5328.4 | 388.819 | 187.674 | 2.0718x | 3 | | 2048x1 | 2159.1 | 5173.3 | 463.160 | 193.301 | 2.3961x | 3 | | 2048x8 | 2509.0 | 5166.5 | 398.572 | 193.556 | 2.0592x | 3 | | 4096x1 | 2357.7 | 5584.8 | 424.141 | 179.058 | 2.3687x | 3 | | 4096x5 | 2492.2 | 4918.8 | 401.245 | 203.303 | 1.9736x | 3 | | 8192x1 | 2415.5 | 5204.7 | 413.998 | 192.132 | 2.1548x | 3 | | 8192x2 | 2451.8 | 4927.6 | 407.871 | 202.940 | 2.0098x | 3 | | 16384x1 | 2413.6 | 4773.2 | 414.322 | 209.501 | 1.9777x | 3 | In a separate single-run (`n=1`) cold proof on one H200 at `8192x1` (not a judged multi-repeat run and not pooled with the parent figure), the filed head (`a7b7b525`) matched stock's input batch digest (`99e025dbe768`) and passed the single-run finite-loss, digest, order, data, step-1 loss, and loss-band checks (`loss_mean` `0.872203` vs `0.874024` over steps 2–25 is not judged at `n=1`), measuring `2,461.22` to `5,327.28` tokens/s/GPU (`2.164×` steady-step rate, steps 6–25) and `124.6` to `87.6 s` kit launch-to-exit time (stock/head `1.422×`; separate outer wall `171.3` to `134.5 s`, `TT1` `42.438` to `47.395 s`); the filed row retains the parent commit's (`509a4d19`) official Modal 1× H200 timing (`2,311.2` to `4,821.3` tokens/s/GPU, `2.0860×` geometric mean over `9` paired points at `3` repeats). Modal ran the 9-point parent comparison on 1 H200 and separate CPU tests. A local RTX 4090 ran the reduced stand-in. Modal GPU-hours are unavailable. The separate cold pair on a rented Nebius H200 used 212.2 s (0.059 GPU-h) by the kit clock and 305.8 s (0.085 GPU-h) by the outer clock. Both are part of the same 39.93 min (0.67 GPU-h) shared across four rows. These times do not add together. Nebius Token Factory was not used. Requires 1 H200 GPU inside public.ecr.aws/whitecircle/halo:hopper-1.3.0. Run once on base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 and once on a7b7b525 with separate --root directories; base ignores HALO_FUSED_LORA_BLOCK_FP8. Empty-cache cold launch duration run.minutes is NOT MEASURED. With the model cached on Modal H200, median head launch time at 8192x1 was 94.9 s, or 1.6 min. Here the filed head label in the measurement notes refers to the code parent a7b7b525."           # free form: anything else the judges should know
+limitations: "Measured on one H200 only; no H100, B200 or B300 full-row run is included. The separate cold check covers one point, n=1 per side. Empty-cache launch time is NOT MEASURED. HALO_FUSED_LORA_BLOCK_FP8=1 runs on SM90 Hopper GPUs only and falls back to BF16 with one warning line elsewhere; FP8 is the only reduced-precision change and relies on the kit loss checks rather than bit-exact parity or downstream quality evaluation. Seq 32k batch 1 does not fit on base so it is excluded from the 9-point geometric mean. The fused LoRA block covers Muse Glimmer text layers from 2,048 tokens per forward on CUDA without CP, TP, PP, DeepSpeed or trainer FSDP, excludes DoRA, LoRA bias, multiple active adapters and trainable base weights, and leaves 1024x1 on the model's own layers. The chunked head loss runs for Muse Glimmer and Qwen3 with Liger off, a frozen head and at least eight logit chunks per micro-batch, and logs no training entropy. The per-layer checkpointing plan selects modes from each launch's measured step and memory budget, so layer assignments can vary by one to four layers across repeats. Tooling check: the submission loader and launcher of the organisers are NOT CHECKED (none is supplied)."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
