@@ -1,45 +1,45 @@
 # Submission
 
-<!-- One page at most. This file says in words what submission.yaml says in fields, so keep the two in step:
-update this file in the same commit as the manifest, and state no number here that the manifest does not hold. -->
-
 ## Track
 
-- Track: opt-hf
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
+- Track: opt-meta
+- Model: meta-models/Muse-Glimmer-30B
+- Category (optimization tracks): data-processing
+- Reference row (optimization tracks): muse-glimmer-30b-data-processing-cpu16
+- Best-use tracks: modal
 - Team lead: @olety
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Branch of the public fork that holds the final code: sub/muse-glimmer-30b-data-processing-cpu16
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Halo reads Parquet text in parallel and packs the encoded documents in the same process. The C sink in halo/data/pipeline/vector_pack_sink.c writes packed sequences directly to Arrow IPC, avoiding a second worker pool. Halo reads the Parquet footer once and reuses the IPC schema. It starts native compilation early and skips the unused attention mask for packed text. HALO_DATA_PROCESSING_FAST enables this path by default.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+On GenuineIntel family 6 model 207, code parent f6216b18 processed 135318.0 rows/s against 4199.2 for stock 6fe2d75d (32.2246x). Whole sample, stock / head: median processing 23.814 / 0.739 s. Median launch to exit 40.7 / 16.1 s (2.528x). Summed stage CPU-seconds 758.200 / 23.830 across the three measured launches per side.
+
+The kit compared three interleaved cold launches per side after discarding one warm-up per side. No seed applies. The paired run used the reference comparison with a warm-up check and no Halo switch overrides. The measure command times one side. HALO_ENCODER_HUGE_PAGES remains off by default. These are Intel measurements only. They do not update any AMD measurement. AMD 26/2 on f6216b18: NOT MEASURED. The processing ratio is not an end-to-end training gain.
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-data-processing-cpu16
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+run.minutes = 5 is a cached-input execution allowance. Download time with an empty cache is NOT MEASURED.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+Hugging Face tokenizers, datasets and transformers; Apache Arrow and Parquet; GPT-2 byte mapping; Unicode character data. Droptops, https://github.com/Droptops/halo: Parquet decoding, concurrent compilation and loading, lexer design, Arrow handoff, in-memory rows and vocabulary parsing. See builds_on for the exact scope and sources.
+
+## Platforms used
+
+Modal provided 16 pinned CPUs on one B200 node for the paired comparison on GenuineIntel family 6 model 207. The eight launches including warm-ups took 225.7 s in total. The comparison took 231.3 s of wall time. No GPU computation.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+The sample covers the first 100,000 rows of FineWeb-Edu sample-10BT. The rate measures raw-text preparation, not training or full launch time. Chat and multimodal input are outside this measurement. Scope: the submission loader and launcher of the organisers are NOT CHECKED (none is supplied).
 
 ## Acknowledgment
-
-<!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @olety, 2026-12-02
