@@ -31,10 +31,10 @@ track: "opt-hf"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Qwen3-4B full SFT: fused CUDA-graphed decoder path, supervised chunked head loss, multi-tensor AdamWBF16, cached cuBLASLt GEMMs and startup overlap"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Qwen3-4B full SFT uses paired decoder CUDA graphs and batched AdamWBF16 updates to reduce launch overhead. The head computes loss in chunks over supervised tokens instead of building the full logits tensor. Compilation overlaps data loading. Official 1x H200 and B300 compare.py run measurements for commit 264cb08c against base 6fe2d75d are NOT MEASURED (0 official result sets). Base Halo trains Qwen/Qwen3-4B-Instruct-2507 full BF16 SFT on one GPU with eager decoder ops, per-tensor AdamWBF16 launches, dense logits materialization, uncached GEMM kernels and synchronous Python imports. Commit 264cb08c adds eleven opt-in HALO_* switches (all default off, read via halo/env.py) without editing any kit or protected core file: (1) HALO_QWEN3_FAST_PATH=1 (halo/models/families/qwen3.py, halo/kernels/qwen3_block.py) packs QKV and gate-up projections with zero-copy aliases, fuses block norms and SwiGLU, and captures paired full-trunk forward and backward CUDA graphs; (2) HALO_ADAMW_BF16_MULTI_TENSOR=1 (halo/optimizers/adamw_bf16_multi_tensor.py, halo/optimizers/adamw_bf16.py) batches AdamWBF16 parameter updates and L2 norm clipping with pre-allocated pinned staging rings; (3) HALO_EXACT_CHUNKED_HEAD_LOSS=1 (halo/models/exact_chunked_head_loss.py, halo/kernels/exact_chunked_ce.py) computes supervised-only chunked in-place Triton cross-entropy with async count prefetch, folded argmax and sparse tied-embedding backward; (4) HALO_ADAPTIVE_CAUSAL_ATTENTION=1 (halo/models/attention/adaptive_causal.py, halo/models/attention/dense_causal.py, halo/kernels/qk_norm_rope.py) selects per-shape unmasked causal attention, skips collator-verified unpadded mask syncs and fuses QK-norm with RoPE; (5) HALO_TUNABLE_GEMM=1, HALO_TUNABLE_GEMM_CACHE=1 and HALO_TUNABLE_GEMM_FIXED_SHAPES_ONLY=1 (halo/models/tunable_gemm.py, halo/kernels/tunable_gemm.py, halo/kernels/tunable_gemm_cache.py) cache runtime-tuned cuBLASLt plans under HALO_DATA_ROOT/cuda_ops while keeping variable-row head GEMMs off mid-window retuning; (6) HALO_QWEN3_ASYNC_PRECOMPILE=1 (halo/entrypoints/qwen3_precompile.py, halo/kernels/qwen3_precompile.py) overlaps GEMM and Triton compilation with dataset and model load; (7) HALO_TRAINER_HOST_FAST=1 (halo/entrypoints/trainer_host_fast.py) caches static trainable parameter lists, defers clipping and prefetches batches via pinned async H2D; (8) HALO_PARALLEL_PYCACHE=1 and HALO_LAZY_IMPORTS=1 (halo/entrypoints/bytecode_cache.py, halo/entrypoints/lazy_imports.py, sitecustomize.py, halo/__init__.py) parallelize temporary mmap bytecode compilation and defer unused imports."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/qwen3-4b-sft-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 10     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,14 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
+  metric: "tokens per second per GPU"
+  unit: "tokens/s/GPU"
+  baseline: null
+  value: null
+  repeats: null
   seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  conditions: "reference row qwen3-4b-sft-1gpu (scripts/benchmarks/reference/rows.yaml), 100 steps, seed 42, base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2. Official 1x H200 or B300 compare.py run measurements are NOT MEASURED (0 official result sets). No judged repeat result is available for any of the 12 reference points (1024x1, 1024xmax, 2048x1, 2048xmax, 4096x1, 4096xmax, 8192x1, 8192xmax, 16384x1, 16384xmax, 32768x1, 32768xmax). One 1x H200 exact-line attempt exited at 131.7 s before timing on missing cuda.h and ptxas (NOT MEASURED; a missing log is never a measured zero). The separate H200 proof covers 1024x1 only, n=1 per side. The local RTX 4090 check used a reduced model."
+  points: []
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -94,7 +90,7 @@ optimization:
   # explain why in `dataset_reason`.
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
-  dataset_reason: ""
+  dataset_reason: "The reference row trains on the supervised chat data of the recipe it derives from (scripts/benchmarks/reference/rows.yaml anchor ultrachat, split train_sft at revision 8049631c405ae6576f93f445c6b8166f76f5505a), which FineWeb's raw text cannot replace."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -138,7 +134,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -148,9 +144,9 @@ final_review: false
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: []
+trajectories: ["https://huggingface.co/datasets/oneiron-dev/halo-trajectories/blob/main/opt-hf.tar.gz"]
 builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://huggingface.co/spaces/oneiron-dev/halo-in-flight"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
@@ -159,8 +155,8 @@ artifacts: []       # paths with logs, traces or profiles
 agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Neon", model: "gemini-4-neon-xhigh"}
   - {name: "Prime Agent", model: "GPT-6.3 Astra"}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "run.minutes = 10 is a cached-input execution allowance in minutes. It is an estimate. Empty-cache Hub model and dataset downloads are NOT MEASURED. The unmeasured duration refers to an empty cache. The full H200 sweep and empty-cache cold launch duration (run.minutes) are NOT MEASURED; one 1x H200 exact-line attempt exited at 131.7 s before producing a measurement due to missing cuda.h and ptxas (a missing log is never a measured zero). Earlier Nebius H200 preview only: def6ed05 vs a6895119, not stock. In 3 cold pairs of 25 steps, seconds per step over steps 6 to 25 were 0.063673 to 0.064069 at 1024x1 and 0.564214 to 0.462072 at 8192x1. Both commits fell back from CUDA graph capture in 3/3 runs at 8192x1. The cause was not proved. In a separate single-run (`n=1`) cold proof on one H200 at `1024x1` (not a judged multi-repeat run and not pooled with earlier parent measurements), the filed head (`264cb08c`) matched stock's input batch digest (`dd08cced5e27`) and passed the single-run finite-loss, digest, order, data, step-1 loss, and loss-band checks (`loss_mean` `1.079339` vs `1.078983` over steps 2–100 is not judged at `n=1`), measuring `7,273.59` to `15,875.15` tokens/s/GPU (`2.183×` steady-step rate, steps 6–100) and `43.0` to `23.4 s` kit launch-to-exit time (stock/head `1.838×`; separate outer wall `111.4` to `67.4 s`, `TT1` `26.224` to `14.917 s`); broader H200 timing context comes from earlier measurements on the parent commit (`def6ed05`). Nebius supplied rented H200 compute for earlier checks. A local RTX 4090 ran only a reduced proxy. Earlier per-row GPU-hours are unavailable. The separate cold pair on a rented Nebius H200 used 66.4 s (0.018 GPU-h) by the kit clock and 178.8 s (0.050 GPU-h) by the outer clock. Both are part of the same 39.93 min (0.67 GPU-h) shared across four rows. These times do not add together. Nebius Token Factory was not used. Requires 1 H200 GPU inside public.ecr.aws/whitecircle/halo:hopper-1.3.0. Run once on base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 and once on 264cb08c with separate --root directories; base ignores the 11 HALO_* variables. Empty-cache cold launch duration run.minutes is NOT MEASURED on H200. Commit 264cb08c over base 6fe2d75d has 0 official H200 or B300 result sets for qwen3-4b-sft-1gpu. Only 1024x1 ran in the separate H200 single-pair check. Base Halo trains Qwen/Qwen3-4B-Instruct-2507 full BF16 SFT on one GPU with eager decoder ops, per-tensor AdamWBF16 launches, dense logits materialization, uncached GEMMs and synchronous Python imports. Commit 264cb08c adds 11 opt-in HALO_* environment switches across 42 files. All 11 switches default off, are read via halo/env.py, and touch 0 benchmark kit or protected core files."           # free form: anything else the judges should know
+limitations: "The judged 12-point H200 and B300 sweeps and empty-cache launch duration are NOT MEASURED (0 official result sets), so result.baseline, result.value, result.repeats, result.seed and result.points remain empty. No official H200, H100, B200 or B300 compare.py run completed on 264cb08c, and no downstream quality evaluation ran. The 11 switches target single-process CUDA full-parameter BF16 SFT on Qwen3 without CP, TP, PP, DeepSpeed or trainer FSDP; all switches default off and require the environment prefix in run.command. Local RTX 4090 4-layer timings are home stand-in previews only and do not establish full 36-layer H200 row speed. Tooling check: the submission loader and launcher of the organisers are NOT CHECKED (none is supplied)."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
