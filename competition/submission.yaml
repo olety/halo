@@ -31,10 +31,10 @@ track: "opt-nemotron"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "One-call threaded C byte-level BPE tokenization for nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 with lazy tokenizer load, C JSON vocabulary read, parallel C Parquet string decode and parallel unit compile"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Halo reads local Parquet text in parallel and passes Arrow buffers to halo/model_loading/byte_level_bpe.c. The threaded byte-level BPE encoder processes a batch instead of calling Python once per row. The lazy tokenizer avoids loading the full tokenizer on the common path. Unsupported rows go back to the standard tokenizer."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 5     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,22 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
+  metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: text-tokens/s
+  repeats: 3
   seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  baseline: 6743752.5
+  value: 221649128.6
+  conditions: 'reference row nemotron-3.5-lightning-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only,
+    16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 3 interleaved
+    repeats per side, base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2, gain 32.8673 (+3186.73%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches. Seconds from launch to exit, the median base/head and the head''s warm-up
+    launch: whole sample 31.1/12.7, 12.4. The head''s warm-up launch in the clock over its measured median: whole sample 1.07.'
+  points:
+  - label: whole sample
+    baseline: 6743752.5
+    value: 221649128.6
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -94,7 +98,7 @@ optimization:
   # explain why in `dataset_reason`.
   dataset: "HuggingFaceFW/fineweb-edu"
   subset: "sample-10BT"
-  dataset_reason: ""
+  dataset_reason: "The reference row pinned text sample: the first 100,000 rows of HuggingFaceFW/fineweb-edu sample-10BT, file sample/10BT/000_00000.parquet at revision 87f09149ef4734204d70ed1d046ddc9ca3f2b8f9 (text_sha256 387c4828c71b4461d730216b73216f3bd748445a3dada02bd49e5a1d554933c5), shared by every tokenization and data-processing row of the kit. FineWeb-Edu is the educational subset of FineWeb."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -120,7 +124,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal B200 nodes, 16 pinned CPUs per run, 0 GPU-hours. No GPU computation. The local workstation checked parity separately. Per-row container minutes are unavailable."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -163,7 +167,7 @@ builds_on:          # anyone else's published work you reused. You only get cred
   - "Droptops' opt-mistral submission, T5: a copy-free handoff of the encoder's output buffers to Arrow, with one shared all-ones mask, whose effect our uncopied range buffers and our per-chunk masks sliced from one buffer of ones reach (halo/model_loading/byte_level_bpe.py, halo/data/pipeline/text_rows.py)."
   - "Droptops' opt-mistral submission (https://github.com/Droptops/halo, track opt-mistral), dated Fri 4 Dec 2026: its tokenization stage returns the encoded table without save_to_disk. Our one-call bake keeps its rows in memory, unwritten, inside a single-process scratch scope where the caller needs no files and they fit (halo/data/pipeline/coordinated_map.py, switch HALO_SCRATCH_TRANSFORM_IN_MEMORY); the write and read-back it removes follow that idea."
   - "Droptops' opt-mistral submission, dated Fri 4 Dec 2026: the BPE's vocabulary and merges read from tokenizer.json in C, on a background thread. Our strict C reader of a BPE model's vocabulary and merges, outside the GIL, with a Python fallback for JSON it does not take (halo/model_loading/bpe_model_json.c, halo/model_loading/bpe_model_json.py), came after it."
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://huggingface.co/spaces/oneiron-dev/halo-in-flight"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
@@ -182,8 +186,8 @@ agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "prime-agent", model: "Claude Opus 5.5"}
   - {name: "prime-agent", model: "GPT-6.2 Astra"}
   - {name: "prime-agent", model: "GPT-6.2 Sol"}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "Code parent 072ab728 carries the same program as 213f6029, timed on AMD against stock 6fe2d75d. A local 16-CPU launch independently confirmed output parity. Whole sample, first 100,000 rows of FineWeb-Edu. AMD is primary. Intel is separate. Values are baseline / head, excluding the discarded warm-up. Preparation has no seed. AMD, 213f6029 vs 6fe2d75d, n=3 per side: 6743752.5 to 221649128.6 text-tokens/s (32.8673x). Median launch-to-exit 31.1 / 12.7 s (2.449x). Summed stage CPU-seconds 527.110 / 15.910. Intel, 213f6029 vs 6fe2d75d, n=3 per side: 4837446.3 to 158125301.2 text-tokens/s (32.6878x). Median launch-to-exit 41.5 / 18.6 s (2.231x). Summed stage CPU-seconds 739.250 / 23.070. run.minutes = 5 is a cached-input execution allowance in minutes. It is an estimate. Empty-cache Hub model and dataset downloads are NOT MEASURED."           # free form: anything else the judges should know
+limitations: "These measurements cover raw text only. They exclude chat templates and training. Startup can dominate small inputs. Stage rates and launch-to-exit times measure different work. the submission loader and launcher of the organisers are NOT CHECKED (none is supplied)."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
