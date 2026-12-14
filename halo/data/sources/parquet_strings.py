@@ -32,7 +32,7 @@ def start_parquet_strings_build() -> concurrent.futures.Future | None:
     """Start compiling ``parquet_strings.c`` in five parallel units when ``HALO_PARQUET_C_DECODER`` is on."""
     if not env_flag(PARQUET_C_DECODER, default=True):
         return None
-    needs_libgcc = not env_flag(DATA_PROCESSING_FAST, default=False)
+    needs_libgcc = not env_flag(DATA_PROCESSING_FAST, default=True)
     return start_c_library_compile("parquet_strings", [_SOURCE], ("-pipe",), _UNITS, needs_libgcc=needs_libgcc)
 
 

@@ -274,7 +274,7 @@ def _find_added_in_vocab_bytes(vocab_raw: bytes, vocab_cleaned: bytes, contents:
             for needle in needles(c):
                 plain[needle] = c
     if plain:
-        if env_flag(DATA_PROCESSING_FAST, default=False):
+        if env_flag(DATA_PROCESSING_FAST, default=True):
             found.update(_find_plain_in_vocab_bytes(vocab_cleaned, plain))
         else:
             keys = set(vocab_cleaned.split(b'"')[1::2])

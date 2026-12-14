@@ -131,7 +131,7 @@ def load_parquet_in_memory(path: str, *, columns: Sequence[str] | None = None) -
     on = env_flag(PARQUET_IN_MEMORY, default=True)
     if on and source_type == "local" and data_file_builder(key) == "parquet" and os.path.isfile(key):
         stat = os.stat(key)
-        if env_flag(DATA_PROCESSING_FAST, default=False):
+        if env_flag(DATA_PROCESSING_FAST, default=True):
             opened = pq.ParquetFile(key, memory_map=True)
             metadata, arrow_schema = opened.metadata, opened.schema_arrow
         else:

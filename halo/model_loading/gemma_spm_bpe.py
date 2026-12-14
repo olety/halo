@@ -158,7 +158,7 @@ def _encoder_tables(spec: dict, model: ParsedBpeModel) -> dict:
 
 def start_gemma_spm_compile() -> concurrent.futures.Future:
     """Starts compiling the Gemma SPM C encoder in parallel units once per process."""
-    if env_flag(DATA_PROCESSING_FAST, default=False):
+    if env_flag(DATA_PROCESSING_FAST, default=True):
         return start_c_library_compile(
             "gemma_spm_bpe", [_SOURCE], ("-pipe", _INCLUDE_FLAG, "-DGEMMA_SPLIT_HOT=1"), _FAST_UNITS
         )

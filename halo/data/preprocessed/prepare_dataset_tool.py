@@ -114,7 +114,7 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def _start_encoder_compiles(model_name_or_path: str) -> None:
     tok_json = Path(model_name_or_path) / "tokenizer.json"
-    if env_flag(DATA_PROCESSING_FAST, default=False):
+    if env_flag(DATA_PROCESSING_FAST, default=True):
         fields = peek_tokenizer_json_fields(tok_json, ("normalizer", "pre_tokenizer"))
         if fields is None:
             return
@@ -127,7 +127,7 @@ def _start_encoder_compiles(model_name_or_path: str) -> None:
 
 def _start_early_text_bake_compiles(config: PreprocessingConfig) -> None:
     if not (
-        env_flag(DATA_PROCESSING_FAST, default=False)
+        env_flag(DATA_PROCESSING_FAST, default=True)
         and not config.is_vlm
         and config.mode == "text"
         and is_vector_pack_sink_enabled()

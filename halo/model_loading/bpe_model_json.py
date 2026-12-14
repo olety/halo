@@ -46,7 +46,7 @@ class ParsedBpeModel:
 
 def start_bpe_model_json_compile() -> concurrent.futures.Future:
     """Starts compiling the 4-unit C JSON reader at ``-O1 -pipe`` once per process."""
-    needs_libgcc = not env_flag(DATA_PROCESSING_FAST, default=False)
+    needs_libgcc = not env_flag(DATA_PROCESSING_FAST, default=True)
     return start_c_library_compile("bpe_model_json", [_SOURCE], ("-O1", "-pipe"), _UNITS, needs_libgcc=needs_libgcc)
 
 
@@ -102,7 +102,7 @@ class _Reading:
         if not count:
             return np.zeros(0, dtype)
         buf = (ctypes.c_char * (count * np.dtype(dtype).itemsize)).from_address(address)
-        if env_flag(DATA_PROCESSING_FAST, default=False):
+        if env_flag(DATA_PROCESSING_FAST, default=True):
             buf._halo_owner = self
             return np.frombuffer(buf, dtype)
         return np.frombuffer(buf, dtype).copy()

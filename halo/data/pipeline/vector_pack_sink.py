@@ -144,14 +144,14 @@ def is_vector_pack_sink_enabled() -> bool:
     raw = env_str(PACK_VECTOR_SINK)
     if raw is not None and raw.strip():
         return env_flag(PACK_VECTOR_SINK, default=False)
-    return env_flag(DATA_PROCESSING_FAST, default=False)
+    return env_flag(DATA_PROCESSING_FAST, default=True)
 
 
 def start_vector_pack_sink_compile() -> concurrent.futures.Future | None:
     """Start compiling ``vector_pack_sink.c`` on a background thread when ``HALO_PACK_VECTOR_SINK`` is on."""
     if not is_vector_pack_sink_enabled():
         return None
-    if env_flag(DATA_PROCESSING_FAST, default=False):
+    if env_flag(DATA_PROCESSING_FAST, default=True):
         return start_c_library_compile(
             "vector_pack_sink", [_SOURCE], ("-O1", "-pipe"), _FAST_UNITS, needs_libgcc=False
         )

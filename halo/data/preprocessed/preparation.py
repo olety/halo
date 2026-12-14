@@ -141,7 +141,7 @@ def _tokenize_splits(
 ) -> tuple[dict[str, Dataset], dict[str, int]]:
     tokenized: dict[str, Dataset] = {}
     direct_counts: dict[str, int] = {}
-    fast_dp = env_flag(DATA_PROCESSING_FAST, default=False)
+    fast_dp = env_flag(DATA_PROCESSING_FAST, default=True)
     skip_mask = fast_dp and config.pack_sequences and not config.train_on_completions_only and not config.is_vlm
     last = [split for split, split_data in splits.items() if split_data is not None][-1:]
     for split, split_data in splits.items():
@@ -277,7 +277,7 @@ def preprocess_dataset(
         and config.pack_sequences
         and not config.is_vlm
         and not config.train_on_completions_only
-        and env_flag(DATA_PROCESSING_FAST, default=False)
+        and env_flag(DATA_PROCESSING_FAST, default=True)
         and is_vector_pack_sink_enabled()
         and config.packing_strategy in ("bfd", "bfd_split")
     )

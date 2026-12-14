@@ -208,7 +208,7 @@ def row_ranges(sizes: np.ndarray, threads: int, per_thread: int = 4, max_bytes: 
 def column_rows(column: pa.Array | pa.ChunkedArray) -> tuple[np.ndarray, list[pa.Array]]:
     """Non-null, non-empty string views ``(ptr, len)`` into ``column`` chunks, plus those chunks kept alive."""
     chunked = pa.chunked_array([column]) if isinstance(column, pa.Array) else column
-    if env_flag(DATA_PROCESSING_FAST, default=False) and (
+    if env_flag(DATA_PROCESSING_FAST, default=True) and (
         pa.types.is_string(chunked.type) or pa.types.is_large_string(chunked.type)
     ):
         chunks = chunked.chunks

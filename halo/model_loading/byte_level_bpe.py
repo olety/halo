@@ -145,7 +145,7 @@ def _gate(spec: dict, model: ParsedBpeModel) -> str | None:
 
 
 def _compile_family(pat: str) -> str:
-    if env_flag(DATA_PROCESSING_FAST, default=False):
+    if env_flag(DATA_PROCESSING_FAST, default=True):
         if pat == O200K_SPLIT_PATTERN:
             return "o200k"
         if pat == TEKKEN_SPLIT_PATTERN:
@@ -392,7 +392,7 @@ def _build_from_lazy(
         if not (env_flag(BYTE_LEVEL_BPE, default=True) or env_flag(GEMMA_SPM_BPE, default=True)):
             return None, f"{BYTE_LEVEL_BPE} and {GEMMA_SPM_BPE} are off"
         with cyclic_gc_paused():
-            if env_flag(DATA_PROCESSING_FAST, default=False):
+            if env_flag(DATA_PROCESSING_FAST, default=True):
                 digest_box: list[str] = []
 
                 def _hash_raw() -> None:
