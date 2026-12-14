@@ -28,13 +28,13 @@ track: "opt-nemotron"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Unpacked varlen Triton Mamba-2 scan, compact MoE and sharded cold Triton precompile for Nemotron-H EP8 offline GRPO"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "The offline GRPO path removes batch padding, resets state at document boundaries and restores the original layout after the model pass. The Nemotron-H blocks use a pipelined Mamba-2 scan, direct attention and compact expert computation. Ranks share compilation work at startup. Adds seven opt-in switches under halo/kernels/, halo/models/, halo/entrypoints/, halo/model_loading/liger/cross_entropy.py, halo/optimizers/adamw_bf16.py and scripts/training/grpo/offline.py. Four runtime switches unpack padded offline GRPO batches into variable-length streams with document resets. They run pipelined Triton Mamba-2 scan and gated RMSNorm kernels adapted from state-spaces/mamba, direct FlashAttention and compact MoE before repacking outputs. Three startup switches shard CPU Triton precompilation across ranks, parallelize bytecode compilation and defer imports."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-offline-grpo-ep8.yaml"        # path of the configuration it uses, if any
   gpus: 8           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 15     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,14 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: "samples per second per GPU"
+  unit: "samples/s/GPU"
+  baseline: 4.999558
+  value: 20.778952
+  repeats: 2
+  seed: 42
+  conditions: "Code parent 333e036a vs 6fe2d75d on Modal 8x NVIDIA H200, 6144x8, 100 steps, seed 42, n=2 per side (1 cold, 1 warm). Non-judged exact-line sitting; NOT official n>=3 compare.py run (loss_mean over steps 2-100 is not judged at n=2). Headline uses the cold pair. Cold: 4.999558 to 20.778952 samples/s/GPU (4.1562x); kit launch 337.2 to 169.9 s (1.9847x); outer wall 371.7 to 184.9 s; TT1 163.929 to 123.430 s; step1_loss -0.120644 to -0.120646; steps 2-100 mean loss -0.160733 to -0.160141. Warm (separate, never pooled): 4.999255 to 20.715011 samples/s/GPU (4.1436x); kit launch 305.8 to 138.1 s (2.2143x); outer wall 338.3 to 154.0 s; TT1 138.320 to 91.434 s; step1_loss -0.120644 to -0.120646; steps 2-100 mean loss -0.158434 to -0.160442. All four runs matched batch_digests_sha256 02c3ebd49f2037f64ba127c19d0c379aaa2b6ccc7f2846503a34ab6a593b12df (not proof of bit-identical outputs, losses, or logprobs) and canonical rollout 41fa6a12783ba30cac5276b7bb7eaa9315932d2f5ab6157a51f372f50841f5b5. Arena growth NOT MEASURED (no arena marker logged in launch.log or output/log/run.log; a missing log never means zero). Separate unpooled earlier c58356a1 Nebius 8x H200 parent preview (n=1, verdict.pass=false): 5.0093 to 21.0092 samples/s/GPU (4.1940x), aggregate launch 324.2 s, per-side kit launch seconds and arena growth NOT MEASURED."
+  points: [{"label": "6144x8 cold", "baseline": 4.999558, "value": 20.778952}]
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -94,7 +90,7 @@ optimization:
   # explain why in `dataset_reason`.
   dataset: "openbmb/UltraFeedback"
   subset: "train"
-  dataset_reason: ""
+  dataset_reason: "Trains on the UltraFeedback scored completion rollout groups pinned by reference row nemotron-3.5-lightning-offline-grpo-ep8, which FineWeb raw text cannot replace."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -120,7 +116,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal: one 8x NVIDIA H200 serverless container sitting ran the exact-line comparison of candidate 333e036a against stock 6fe2d75d at 6144x8 (2 runs per side: 1 cold, 1 warm; 951.0 s combined kit launch = 2.113 GPU-hours, overlapping 1,048.9 s combined outer wall = 2.331 GPU-hours, 2.475 GPU-hours with 65 s prefetch; execution hours only, not total account GPU-hours)."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -138,7 +134,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -148,9 +144,9 @@ final_review: false
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+trajectories: ["https://huggingface.co/datasets/oneiron-dev/halo-trajectories/blob/main/opt-nemotron.tar.gz"]
+builds_on: ["https://github.com/state-spaces/mamba (Tri Dao and Albert Gu, Apache-2.0, commit e9594ce1c732d97440f0332fdc43170a2294dbfa; gated RMSNorm and Mamba-2 Triton SSD scan kernels adapted in halo/kernels/gated_rms_norm.py, halo/kernels/mamba2_scan/chunk_scan.py, halo/kernels/mamba2_scan/forward.py and halo/kernels/mamba2_scan/backward.py)"]       # anyone else's published work you reused. You only get credit for what you add on top.
+writeup: "https://huggingface.co/spaces/oneiron-dev/halo-in-flight"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
@@ -160,8 +156,8 @@ agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Claude Code", model: "Claude Opus 5.5"}
   - {name: "Neon", model: "gemini-4-neon-xhigh"}
   - {name: "Prime Agent", model: "GPT-6.3 Astra"}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "The exact command on 333e036a ran twice per side on Modal, once cold and once warm. The four launches used 2.113 GPU-hours on the kit clock and 2.331 GPU-hours on the outer clock, or 2.475 GPU-hours with 65 s of prefetch. These execution times overlap. They do not give total account GPU-hours. The earlier c58356a1 preview on eight rented Nebius H200s used 0.720 GPU-hours within a shared 17.60 GPU-hour session. Nebius Token Factory was not used. Total development GPU-hours are unavailable. Per-side launch seconds and arena growth for c58356a1 were NOT MEASURED. A local file inventory had to include the two directory symlinks `.agents/skills` and `.claude/skills` omitted by the original walker. The check used the inclusive hash and negative controls, not an unmodified walker pass. run.minutes = 15 is a cached-input execution allowance in minutes. It is an estimate. Empty-cache Hub model and dataset downloads are NOT MEASURED."           # free form: anything else the judges should know
+limitations: "Each side ran once cold and once warm. This was not an official n>=3 comparison. Mean loss over steps 2-100 was not judged. Matching input batch digests do not prove bit-identical outputs, losses, or logprobs. A wall gain is never a step win. A cold launch is not a warm launch. No downstream quality evaluation. A local file inventory had to include the two directory symlinks `.agents/skills` and `.claude/skills` omitted by the original walker. The check used the inclusive hash and negative controls, not an unmodified walker pass. the submission loader and launcher of the organisers are NOT CHECKED (none is supplied)."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
