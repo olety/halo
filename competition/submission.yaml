@@ -99,7 +99,7 @@ optimization:
   dataset: "HuggingFaceFW/fineweb-edu"
   subset: "sample-10BT"
   dataset_reason: "The reference row uses the pinned text sample: the first 100,000 rows of FineWeb-Edu sample-10BT, file sample/10BT/000_00000.parquet at revision 87f09149ef4734204d70ed1d046ddc9ca3f2b8f9. Every tokenization and data-processing row of the kit reads this file. FineWeb-Edu is the educational subset of FineWeb."
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+  post: "https://x.com/oneiron_dev/status/2132379910106906625"          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------
