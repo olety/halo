@@ -91,7 +91,7 @@ optimization:
   dataset: "allenai/llama-3.1-tulu-3-8b-preference-mixture"
   subset: "train"
   dataset_reason: "Trains on the Tulu-3 preference pairs of the shipped gpt-oss-20b SMPO recipe pinned by reference row gpt-oss-20b-smpo-ep8, which FineWeb raw text cannot replace."
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+  post: "https://x.com/oneiron_dev/status/2132379910106906625"          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------
