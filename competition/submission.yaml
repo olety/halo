@@ -31,10 +31,10 @@ track: "opt-inkling"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Inkling-2-Mini LoRA SFT: CUDA-graphed fast path with fused Triton kernels, EP1 frozen-expert adjoint MoE, chunked softcapped CE, media offload and Hopper multi-tensor AdamWBF16"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Inkling uses a CUDA graph and Triton kernels for the repeated decoder calls. The frozen expert backward pass computes router gradients without saving the full expert output. Chunked softcapped cross-entropy limits logits storage. Code-identical timed parent 3103b13e raises thinkingmachines/Inkling-2-Mini LoRA SFT throughput on one H200 SXM GPU from 2,440.3 to 6,502.2 tokens/s/GPU (2.66449x geometric mean over 9 timed official H200 measurements answering 10 of 12 listed points; 32768x1 and 32768xmax H200 NOT MEASURED). Base Halo (6fe2d75d) runs eager Inkling-2 looped layers with full checkpointing, saves intermediate MoE activations, builds the full softcapped logits tensor and steps LoRA weights per tensor on Hopper. Commit 88cf8df4 combines three opt-in HALO_* switches (all default off) with row-level infrastructure without editing any kit or protected core file: (1) HALO_INKLING2_FAST_PATH=1 (halo/models/families/inkling2_fast.py, halo/kernels/inkling2_fused.py, halo/models/families/inkling2.py, halo/models/attention/inkling2_relative_flex.py) builds a static resolved layer plan, collapses autograd projections, applies dynamic memory-budgeted per-call checkpointing, captures whole-backbone CUDA graphs and fuses block and message attention residuals, message gates, short and dynamic convolutions, head L2-clip, RMSNorm and sink-gate transposes in Triton; (2) HALO_INKLING2_FROZEN_MOE=1 (halo/kernels/inkling2_frozen_moe.py, halo/kernels/softcapped_glu.py) fuses EP1 frozen-expert MoE backward by skipping saved mat_a, fusing BF16 unpermute and weighted reduction in FP32 registers and computing exact router-weight gradients via linear adjoint without saving down_proj output; (3) HALO_CHUNKED_SOFTCAPPED_CE=1 (halo/kernels/chunked_softcapped_ce.py) computes supervised-only chunked softcapped cross-entropy by splitting unaligned vocab widths into 64-aligned GEMMs with a two-pass in-place Triton softcap, CE, argmax and dlogits kernel; (4) row infrastructure adds MediaTowerOffloadCallback (halo/callbacks/media_tower_offload.py) to park unused media modules on CPU and admits AdamWBF16 multi-tensor launch on SM90 Hopper (halo/optimizers/adamw_bf16.py)."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 10     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,14 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: "tokens per second per GPU, geometric mean over the 9 timed measurements of the reference row"
+  unit: "tokens/s/GPU"
+  baseline: 2440.3
+  value: 6502.2
+  repeats: 3
+  seed: 42
+  conditions: "Code parent 88cf8df4. The kit compared 3103b13e against 6fe2d75d on 1 H200, seed 42, 25 steps, n=3 per side. Geometric mean over 9 distinct paired points: 2,440.3 to 6,502.2 tokens/s/GPU (2.66449x). The 16384x1 measurement covers two labels and counts once. Partial measurement from per-point kit outputs. Rates use the unrounded kit values, not reciprocals of rounded times. Not measured: seq 32k, batch 1 (32768x1) H200 NOT MEASURED; seq 32k, largest batch that fits (32768xmax) H200 NOT MEASURED."
+  points: [{"label": "seq 1k, batch 1", "baseline": 1172.7, "value": 4816.8}, {"label": "seq 1k, largest batch that fits (16)", "baseline": 2697.9, "value": 8379.4}, {"label": "seq 2k, batch 1", "baseline": 2201.5, "value": 6252.3}, {"label": "seq 2k, largest batch that fits (8)", "baseline": 2859.5, "value": 7778.1}, {"label": "seq 4k, batch 1", "baseline": 2667.1, "value": 7071.0}, {"label": "seq 4k, largest batch that fits (5)", "baseline": 2891.5, "value": 7007.7}, {"label": "seq 8k, batch 1", "baseline": 2731.9, "value": 6535.9}, {"label": "seq 8k, largest batch that fits (2)", "baseline": 2806.4, "value": 6251.7}, {"label": "seq 16k, batch 1", "baseline": 2606.2, "value": 5227.4}, {"label": "seq 16k, largest batch that fits (1)", "baseline": 2606.2, "value": 5227.4}]
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -94,7 +90,7 @@ optimization:
   # explain why in `dataset_reason`.
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
-  dataset_reason: ""
+  dataset_reason: "The reference row trains on the supervised chat data of the recipe it derives from (scripts/benchmarks/reference/rows.yaml anchor ultrachat, split train_sft at revision 8049631c405ae6576f93f445c6b8166f76f5505a), which FineWeb's raw text cannot replace."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -150,7 +146,7 @@ final_review: false
 #      for example trajectories.tar.gz.
 trajectories: []
 builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://huggingface.co/spaces/oneiron-dev/halo-in-flight"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
@@ -160,8 +156,8 @@ agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Claude Code", model: "Claude Opus 5.5"}
   - {name: "Neon", model: "gemini-4-neon-xhigh"}
   - {name: "Prime Agent", model: "GPT-6.3 Astra"}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "run.minutes = 10 is a cached-input execution allowance in minutes. It is an estimate. Empty-cache Hub model and dataset downloads are NOT MEASURED. The unmeasured duration refers to an empty cache. Empty-cache cold launch time (run.minutes) is NOT MEASURED on H200. Code parent 88cf8df4. The kit compared 3103b13e against 6fe2d75d on 1 H200, seed 42, 25 steps, n=3 per side. Geometric mean over 9 distinct paired points: 2,440.3 to 6,502.2 tokens/s/GPU (2.66449x). The 16384x1 measurement covers two labels and counts once. Point, base and parent tokens/s/GPU, seconds per million tokens, ratio and runs per side: | 1024x1 | 1172.7 | 4816.8 | 852.740 | 207.607 | 4.1075x | 3 | | 1024x16 | 2697.9 | 8379.4 | 370.654 | 119.340 | 3.1059x | 3 | | 2048x1 | 2201.5 | 6252.3 | 454.230 | 159.941 | 2.8400x | 3 | | 2048x8 | 2859.5 | 7778.1 | 349.714 | 128.565 | 2.7201x | 3 | | 4096x1 | 2667.1 | 7071.0 | 374.945 | 141.422 | 2.6513x | 3 | | 4096x5 | 2891.5 | 7007.7 | 345.840 | 142.701 | 2.4235x | 3 | | 8192x1 | 2731.9 | 6535.9 | 366.045 | 153.001 | 2.3924x | 3 | | 8192x2 | 2806.4 | 6251.7 | 356.327 | 159.958 | 2.2276x | 3 | | 16384x1 | 2606.2 | 5227.4 | 383.703 | 191.299 | 2.0058x | 3 | In a separate single-run (`n=1`) cold proof on one H200 at `1024x1` (not promoted, making no faster claim, and not pooled with the parent figure), the filed head (`88cf8df4`) matched stock's input batch digest (`00d3069c4ff2`) and passed the single-run finite-loss, digest, order, data, step-1 loss, and loss-band checks (`loss_mean` `0.796571` vs `0.796262` over steps 2–25 is not judged at `n=1`); its kit launch-to-exit time rose from `80.0` to `86.9 s` (stock/head `0.921×`, slower — head time was `1.086×` stock, cold start included; separate outer wall `122.1` to `129.2 s`, `TT1` `57.108` to `78.674 s`), while steady-step throughput was `3.90×` stock (`1,232.73` to `4,805.15` tokens/s/GPU, steps 6–25); the filed row retains the parent commit's (`3103b13e`) official Brev 1× H200 figure (`2,440.3` to `6,502.2` tokens/s/GPU, `2.66449×` geometric mean over `9` unique paired points at `3` repeats; `32k` not measured). NVIDIA Brev ran the timed parent on 1 H200. Earlier development used Nebius rental. A local RTX 4090 ran the reduced stand-in. Earlier per-row GPU-hours are unavailable. The separate cold pair on a rented Nebius H200 used 166.9 s (0.046 GPU-h) by the kit clock and 251.3 s (0.070 GPU-h) by the outer clock. Both are part of the same 39.93 min (0.67 GPU-h) shared across four rows. These times do not add together. Nebius Token Factory was not used. Requires 1 H200 GPU inside public.ecr.aws/whitecircle/halo:hopper-1.3.0. Run once on base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 and once on 88cf8df4 with separate --root directories; base ignores the three HALO_* variables. Empty-cache cold launch duration run.minutes is NOT MEASURED on H200."           # free form: anything else the judges should know
+limitations: "32768x1 and 32768xmax are H200 NOT MEASURED and omitted from the 9-measurement geometric mean; this manifest is compiled from per-point official H200 runs on timed parent 3103b13e rather than a single 12-point compare.py report block. The separate cold check covers one point, n=1 per side. Empty-cache launch time is NOT MEASURED. Measured on one H200 SXM GPU only; no H100, B200 or B300 run is included, and no downstream quality evaluation ran. End-to-end gain G is uncomputed because no CPU data-processing reference row shares Inkling-2-Mini. The three switches target single-process CUDA EP1 LoRA SFT on Inkling-2-Mini without CP, TP, PP, DeepSpeed or trainer FSDP; all three switches default off and require the environment prefix in run.command. Tooling check: the submission loader and launcher of the organisers are NOT CHECKED (none is supplied)."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
