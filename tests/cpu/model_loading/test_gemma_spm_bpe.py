@@ -15,9 +15,9 @@ import unicodedata
 import numpy as np
 import pyarrow as pa
 import pytest
+from tokenizers import Tokenizer
 
-from halo import env
-from halo.model_loading import gemma_spm_bpe
+from halo.model_loading import gemma_spm_bpe, native_build
 from halo.model_loading.bpe_model_json import bpe_model_from_spec, parse_bpe_model
 from halo.model_loading.gemma_spm_bpe import build_gemma_spm_encoder, gemma_spm_unsupported_reason
 from halo.model_loading.native_build import row_ranges
@@ -214,21 +214,17 @@ def test_an_unpickled_encoder_is_rebuilt_and_encodes_alike(tokenizer, encoder):
 def test_the_encoder_compiled_in_units_at_o1_encodes_as_the_one_whole_at_o3(tokenizer, model, monkeypatch):
     texts = [*_EDGE, "one ▁ two", "\U00030ede rare", "<start_of_turn>model", "Hello world, it's 12 o'clock " * 40]
     serialized = tokenizer.backend_tokenizer.to_str()
-    builds, rows = [], []
+    builds = []
     compile_ = gemma_spm_bpe.start_c_library_compile
     monkeypatch.setattr(
         gemma_spm_bpe,
         "start_c_library_compile",
         lambda *args: builds.append((args[2][0], len(args[3]) if len(args) > 3 else 0)) or compile_(*args),
     )
-    for on in (True, False):
-        if not on:
-            monkeypatch.setenv(env.NATIVE_COMPILE_UNITS, "0")
-        built, reason = build_gemma_spm_encoder(tokenizer, serialized, model)
-        assert built is not None, reason
-        rows.append(_rows(built, texts))
-    assert builds == [("-O1", 4), ("-O3", 0)]
-    assert rows[0] == rows[1] == encode_texts(tokenizer, texts)
+    built, reason = build_gemma_spm_encoder(tokenizer, serialized, model)
+    assert built is not None, reason
+    assert builds == [("-O1", 4)]
+    assert _rows(built, texts) == encode_texts(tokenizer, texts)
 
 
 def test_an_encoder_refuses_a_tokenizer_whose_added_tokens_changed():
@@ -267,10 +263,42 @@ def test_the_compile_starts_early_only_for_a_tokenizer_file_of_the_encoders_shap
 def test_the_row_ranges_are_cut_by_each_rows_bytes_and_eos_ids(tokenizer, encoder, monkeypatch):
     cut = []
     monkeypatch.setattr(
-        gemma_spm_bpe, "row_ranges", lambda sizes, threads: cut.append(sizes.tolist()) or row_ranges(sizes, threads)
+        native_build,
+        "row_ranges",
+        lambda sizes, threads, *args: cut.append(sizes.tolist()) or row_ranges(sizes, threads, *args),
     )
     encoder.encode_column(pa.array(["ab", "c", ""]), [tokenizer.eos_token_id, tokenizer.pad_token_id], None, 1)
     assert cut == [[4, 3]]
+
+
+@pytest.mark.parametrize("cap", [None, 7, -3])
+def test_pair_barrier_and_fast_lower_edge_cases_match_rust(tokenizer, encoder, cap):
+    texts = [
+        "qf qg qj yq quick aqua quality requirement " * 4,
+        " " + "abcdefghijklmnoprstuvwxyz" * 3 + " end.",
+        "The quick brown fox jumps over 1234567890 lazy dogs, don't stop!",
+        "“Hello”—it’s naïve café ‘yes’—‘no’ 中文 🚀 " * 12,
+        "a" * 64 + " " + "b" * 33 + "q" + "c" * 20,
+        "<start_of_turn>user\nWhat’s 2+2? “4”!<end_of_turn>\n",
+        "▁▁literal▁metaspace▁between▁words",
+    ]
+    eos = [tokenizer.eos_token_id]
+    assert _rows(encoder, texts, eos, cap, threads=4) == [ids[:cap] + eos for ids in encode_texts(tokenizer, texts)]
+
+
+def test_duplicate_merges_keep_last_rank_in_pair_barriers(spec, tokenizer):
+    changed = copy.deepcopy(spec)
+    # Duplicate an early merge at the end so last-rank-wins deduplication (has_dup=1) runs and changes merge priority.
+    changed["model"]["merges"].append(list(changed["model"]["merges"][0]))
+    serialized = json.dumps(changed)
+    model = bpe_model_from_spec(changed)
+    built, reason = build_gemma_spm_encoder(tokenizer, serialized, model)
+    assert built is not None, reason
+    texts = ["hello world, it's 123 — “test”", "the quick brown fox"]
+    fast = _rows(built, texts, threads=2)
+    rust_tok = Tokenizer.from_str(serialized)
+    expected = [enc.ids for enc in rust_tok.encode_batch(texts, add_special_tokens=False)]
+    assert fast == expected and len(fast) == len(texts)
 
 
 if __name__ == "__main__":

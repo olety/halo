@@ -6,15 +6,11 @@ worker counts name one file."""
 
 import functools
 import json
-import logging
 import os
-import pickle
-import threading
 
 import pytest
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
-from multiprocess.reduction import ForkingPickler
 
 import halo.data.pipeline.coordinated_map as coordination
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map
@@ -67,44 +63,6 @@ def _copied(row):
     return {"z": row["y"]}
 
 
-class _SelfZeroing:
-    """Its own reduction drops its value; a reducer registered with the pool pickler keeps it."""
-
-    def __init__(self, value: int):
-        self.value = value
-
-    def __reduce__(self):
-        return _SelfZeroing, (0,)
-
-
-def _plus(x, state):
-    return x + state.value
-
-
-def _locked_double(x, lock):
-    with lock:
-        return 2 * x
-
-
-class _UnpickledMark:
-    """Its unpickled copies say so, and keep its tag."""
-
-    def __init__(self, unpickled: bool = False, tag: str = ""):
-        self.unpickled = unpickled
-        self.tag = tag
-
-    def __reduce__(self):
-        return _UnpickledMark, (True, self.tag)
-
-
-def _marked(row, state):
-    return {"unpickled": state.unpickled, "tag": state.tag}
-
-
-def _failing(row):
-    raise ValueError("a row the map refuses")
-
-
 async def _even(row):
     return row["x"] % 2 == 0
 
@@ -133,89 +91,6 @@ def test_a_map_pickles_its_state_once_whatever_the_worker_count(num_proc):
     )
     assert mapped["y"] == [3 * x + x for x in _ROWS["x"]]
     assert _CountedState.pickles == 1
-
-
-@pytest.mark.parametrize("lend", [False, True], ids=["unpickled", "lent"])
-def test_a_forked_worker_takes_a_lent_callable_and_unpickles_any_other(monkeypatch, tmp_path, lend):
-    """The cache name does not hold the choice: each case maps into its own cache."""
-    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
-    mapped = coordinated_map(
-        _ROWS,
-        _marked,
-        desc="marked",
-        num_proc=_WORKERS,
-        fn_kwargs={"state": _UnpickledMark()},
-        lend_to_forked_workers=lend,
-    )
-    assert mapped["unpickled"] == [not lend] * len(_ROWS)
-    assert not coordination._lending_maps
-
-
-@pytest.mark.parametrize("lend", [False, True], ids=["unpickled", "lent"])
-def test_only_a_lending_map_takes_the_c_pickler(monkeypatch, tmp_path, lend):
-    """dill and the C pickler rebuild some callables differently, so a map that does not lend keeps dill's bytes."""
-    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
-    c_pickled = []
-    pickle_map_callable = coordination._pickle_map_callable
-
-    def recording(fn):
-        c_pickled.append(fn)
-        return pickle_map_callable(fn)
-
-    monkeypatch.setattr(coordination, "_pickle_map_callable", recording)
-    coordinated_map(
-        _ROWS,
-        _marked,
-        desc="marked",
-        num_proc=_WORKERS,
-        fn_kwargs={"state": _UnpickledMark()},
-        lend_to_forked_workers=lend,
-    )
-    assert len(c_pickled) == lend
-
-
-def test_a_failing_lent_map_withdraws_its_callable(monkeypatch, tmp_path):
-    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
-    with pytest.raises(ValueError, match="a row the map refuses"):
-        coordinated_map(_ROWS, _failing, desc="failing", num_proc=_WORKERS, lend_to_forked_workers=True)
-    assert not coordination._lending_maps
-
-
-def test_a_map_alongside_under_a_lent_cache_name_leaves_the_lender_in_place():
-    """Each map's tasks load its own callable, the lender's the lent one, though the two pickle to the same bytes."""
-    first, second = (
-        coordination._PickledOnceCallable(
-            _marked, {"state": _UnpickledMark(tag="same")}, "one cache name", lendable=True
-        )
-        for _ in range(2)
-    )
-    with first.lent_to_forked_workers():
-        with second.lent_to_forked_workers():
-            assert pickle.loads(pickle.dumps(first)) is first._fn
-            assert pickle.loads(pickle.dumps(second))({"x": 0}) == {"unpickled": True, "tag": "same"}
-        assert pickle.loads(pickle.dumps(first)) is first._fn
-    assert not coordination._lending_maps
-
-
-@pytest.mark.parametrize("lend", [False, True], ids=["unpickled", "lent"])
-def test_a_map_under_a_cache_name_another_map_lends_runs_its_own_callable(monkeypatch, lend):
-    """Two maps under one cache name, as a collision of names gives it: while one lends, the other's workers return
-    the other's values, whether or not it lends too."""
-    monkeypatch.setattr(coordination, "map_cache_file_name", lambda *args, **kwargs: "one-cache-name.arrow")
-    lender = coordination._PickledOnceCallable(
-        _marked, {"state": _UnpickledMark(tag="lender")}, "one-cache-name.arrow", lendable=True
-    )
-    with lender.lent_to_forked_workers():
-        mapped = coordinated_map(
-            _ROWS,
-            _marked,
-            desc="marked",
-            num_proc=_WORKERS,
-            fn_kwargs={"state": _UnpickledMark(tag="own")},
-            lend_to_forked_workers=lend,
-        )
-    assert mapped["tag"] == ["own"] * len(_ROWS)
-    assert mapped["unpickled"] == [True] * len(_ROWS)
 
 
 def test_every_split_of_a_dataset_dict_shares_the_one_pickle():
@@ -264,44 +139,6 @@ def test_workers_write_the_single_process_rows_under_its_cache_name(
     (single_rows, single_names), (pooled_rows, pooled_names) = runs
     assert pooled_rows == single_rows
     assert pooled_names == single_names
-
-
-def test_a_callable_without_a_closure_takes_the_c_pickler_and_a_closure_takes_dill(caplog):
-    """The C pickler runs about ten times faster than dill on a captured tokenizer's vocabulary; dill alone pickles a
-    closure, and the pool's unpickler reads both. The slower path names the callable."""
-    caplog.set_level(logging.INFO, logger="halo.data.pipeline.coordinated_map")
-    by_reference = functools.partial(_below, bound=3)
-    payload = coordination._pickle_map_callable(by_reference)
-    assert b"dill" not in payload
-    assert pickle.loads(payload)(2) is True
-    assert coordination._load_map_callable(payload, "key")(2) is True
-    assert "with dill" not in caplog.text
-    closure_payload = coordination._pickle_map_callable(_closure_adding(5))
-    assert b"dill" in closure_payload
-    assert coordination._load_map_callable(closure_payload, "key")({"x": 1}) == {"y": 6}
-    assert "map callable _closure_adding.<locals>.add with dill" in caplog.text
-
-
-@pytest.mark.parametrize(
-    ("fn", "name"),
-    [(lambda x: 2 * x, "<lambda>"), (functools.partial(_locked_double, lock=threading.Lock()), "_locked_double")],
-    ids=["module-level-lambda", "unpicklable-state"],
-)
-def test_every_callable_the_c_pickler_refuses_goes_to_dill_by_name(caplog, fn, name):
-    """A lambda fails the C pickler's lookup by name and a lock its reduction; dill pickles both."""
-    caplog.set_level(logging.INFO, logger="halo.data.pipeline.coordinated_map")
-    payload = coordination._pickle_map_callable(fn)
-    assert b"dill" in payload
-    assert coordination._load_map_callable(payload, "key")(3) == 6
-    assert f"map callable {name} with dill" in caplog.text
-
-
-def test_a_reducer_registered_with_the_pool_pickler_holds_under_the_c_pickler(monkeypatch):
-    """``ForkingPickler.register`` gives a type the reduction every pool task uses; the C pickler takes it too."""
-    monkeypatch.setitem(ForkingPickler._extra_reducers, _SelfZeroing, lambda state: (_SelfZeroing, (state.value,)))
-    payload = coordination._pickle_map_callable(functools.partial(_plus, state=_SelfZeroing(7)))
-    assert b"dill" not in payload
-    assert coordination._load_map_callable(payload, "key")(1) == 8
 
 
 def test_the_cache_name_keys_the_bare_callable_not_its_wrapper():

@@ -1,7 +1,4 @@
-"""The cyclic garbage collector paused around work that makes many objects at once (a tokenizer's JSON, its
-vocabulary): with the hundreds of thousands of objects a training stack's imports leave alive, a full collection that
-falls inside such work costs more than the work. Pauses nest and may overlap across threads; the collector resumes when
-the last one ends, and only if it ran before the first. A forked child starts with no pause and the collector as it was."""
+"""Nestable, fork-safe cyclic GC pause around bulk object allocations during tokenizer and encoder setup."""
 
 import contextlib
 import gc
@@ -9,7 +6,7 @@ import os
 import threading
 from collections.abc import Iterator
 
-from halo.env import GC_PAUSE, fast_path_on
+from halo.env import GC_PAUSE, env_flag
 
 _lock = threading.Lock()
 _pauses = 0
@@ -18,10 +15,9 @@ _was_enabled = False
 
 @contextlib.contextmanager
 def cyclic_gc_paused() -> Iterator[None]:
-    """The block runs with the cyclic garbage collector off; reference counting still frees what it can. Where
-    ``HALO_GC_PAUSE`` is off, the block runs with the collector as it is."""
+    """Pause cyclic GC for the block while ``HALO_GC_PAUSE`` is on; restores prior state after the outermost exit."""
     global _pauses, _was_enabled
-    if not fast_path_on(GC_PAUSE):
+    if not env_flag(GC_PAUSE, default=True):
         yield
         return
     with _lock:
@@ -39,7 +35,6 @@ def cyclic_gc_paused() -> Iterator[None]:
 
 
 def _reset_in_child() -> None:
-    """A forked child has none of the threads that held pauses: it starts with none, the collector as it was before."""
     global _lock, _pauses
     _lock = threading.Lock()
     if _pauses and _was_enabled:

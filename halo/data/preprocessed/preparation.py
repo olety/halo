@@ -1,23 +1,32 @@
 """Offline dataset preparation: tokenize, optionally pack, then save or shard the artifact beside its stamp."""
 
 import functools
+import json
 import logging
 import os
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 from datasets import Dataset, DatasetDict
+from datasets import config as datasets_config
 
 from halo.data.chat_render import resolve_final_turn_closers
-from halo.data.pipeline.bake_pack_pool import find_pack_pool_allocator, pack_pool_holds_rows, pack_split
+from halo.data.pipeline.bake_pack_pool import (
+    find_pack_pool_allocator,
+    pack_pool_holds_rows,
+    pack_split,
+    pack_split_direct,
+)
 from halo.data.pipeline.coordinated_map import resolve_map_num_proc
 from halo.data.pipeline.linked_save import save_dataset_dict
+from halo.data.pipeline.vector_pack_sink import DirectPackedSplit, is_vector_pack_sink_enabled
+from halo.data.preprocessed.cold_builds import is_cold_collapse_enabled
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
 from halo.data.vlm_detection import carried_image_columns
-from halo.env import ARTIFACT_HARDLINKS, fast_path_on
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 
 logger = logging.getLogger(__name__)
@@ -127,30 +136,52 @@ def _tokenize_splits(
     tokenizer_or_processor: Any,
     config: PreprocessingConfig,
     eos_token_ids: frozenset[int] | None,
-) -> dict[str, Dataset]:
-    tokenized = {}
+    *,
+    direct_output_dir: str | None = None,
+) -> dict[str, Dataset | DirectPackedSplit]:
+    tokenized: dict[str, Dataset | DirectPackedSplit] = {}
     last = [split for split, split_data in splits.items() if split_data is not None][-1:]
+    direct_ready = (
+        direct_output_dir is not None
+        and config.pack_sequences
+        and not config.is_vlm
+        and config.num_shards == 1
+        and is_cold_collapse_enabled()
+        and is_vector_pack_sink_enabled()
+    )
     for split, split_data in splits.items():
         if split_data is None:
             continue
-        # Packed on a pack pool with its memory file, the tokenized rows stay in memory, unwritten, and reach its workers
-        # through the file (encoded straight into it with HALO_PACK_POOL_MEMORY_FILE); otherwise they stay in cache
-        # files: an unpacked artifact is made from them and the pack reads them by path.
         held = config.pack_sequences and pack_pool_holds_rows()
         allocate = find_pack_pool_allocator() if held else None
-        tokenize = (
-            tokenize_vlm_dataset
-            if config.is_vlm
-            else functools.partial(tokenize_dataset, keep_rows_in_memory=held, allocate=allocate)
-        )
+        tok_kwargs: dict[str, Any] = {"keep_rows_in_memory": held, "allocate": allocate}
+        if direct_ready and not config.train_on_completions_only:
+            tok_kwargs["include_attention_mask"] = False
+        tokenize = tokenize_vlm_dataset if config.is_vlm else functools.partial(tokenize_dataset, **tok_kwargs)
         rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
         if config.pack_sequences:
+            num_proc = resolve_map_num_proc(config.num_proc)
+            direct = (
+                pack_split_direct(
+                    rows,
+                    seq_length=config.max_length,
+                    strategy=config.packing_strategy,
+                    split=split,
+                    num_proc=num_proc,
+                    target_dir=os.path.join(direct_output_dir, split),
+                )
+                if direct_ready
+                else None
+            )
+            if direct is not None:
+                tokenized[split] = direct
+                continue
             rows = pack_split(
                 rows,
                 seq_length=config.max_length,
                 strategy=config.packing_strategy,
                 split=split,
-                num_proc=resolve_map_num_proc(config.num_proc),
+                num_proc=num_proc,
                 last_pack=[split] == last,
             )
         tokenized[split] = rows
@@ -176,7 +207,10 @@ def _has_pixel_values(tokenized: dict[str, Dataset], config: PreprocessingConfig
 
 
 def _write_artifact(
-    splits: dict[str, Dataset], metadata: PreprocessedDatasetMetadata, config: PreprocessingConfig, output_dir: str
+    splits: dict[str, Dataset | DirectPackedSplit],
+    metadata: PreprocessedDatasetMetadata,
+    config: PreprocessingConfig,
+    output_dir: str,
 ) -> dict[str, ShardIndex] | None:
     """Save the splits, sharded at ``num_shards > 1``, then the stamp; returns a sharded artifact's shard indices. An
     unsharded split held whole in its map's cache files is saved with hard links to them (``HALO_ARTIFACT_HARDLINKS``),
@@ -191,9 +225,16 @@ def _write_artifact(
             shard_indices[split] = index
             write_stamped_sidecar(os.path.join(output_dir, split, SHARD_INDEX_FILE), index)
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
+    elif any(isinstance(v, DirectPackedSplit) for v in splits.values()):
+        Path(output_dir, datasets_config.DATASETDICT_JSON_FILENAME).write_text(
+            json.dumps({"splits": list(splits)}), encoding="utf-8"
+        )
+        for name, split_data in splits.items():
+            if not isinstance(split_data, DirectPackedSplit):
+                split_data.save_to_disk(os.path.join(output_dir, name))
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
-        save_dataset_dict(DatasetDict(splits), output_dir, link=fast_path_on(ARTIFACT_HARDLINKS))
+        save_dataset_dict(DatasetDict(splits), output_dir)
 
     write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
     logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")
@@ -205,6 +246,8 @@ def preprocess_dataset(
     tokenizer_or_processor: Any,
     config: PreprocessingConfig,
     output_dir: str | None = None,
+    *,
+    return_splits: bool = True,
 ) -> dict[str, Any]:
     """Returns the baked ``train``/``test`` splits, ``metadata`` and, when sharded, ``shard_indices``."""
     _reject_unconsumed_image_columns(dataset, config)
@@ -225,7 +268,8 @@ def preprocess_dataset(
         resolve_label_eos_token_ids(config, tokenizer) if is_chat_bake(config.mode, config.is_vlm) else None
     )
     splits = {"train": train_data, "test": test_data}
-    tokenized = _tokenize_splits(splits, tokenizer_or_processor, config, eos_token_ids)
+    direct_dir = output_dir if (output_dir is not None and not return_splits) else None
+    tokenized = _tokenize_splits(splits, tokenizer_or_processor, config, eos_token_ids, direct_output_dir=direct_dir)
     metadata = PreprocessedDatasetMetadata(
         model_name=config.model_name_or_path,
         tokenizer_vocab_size=len(tokenizer),

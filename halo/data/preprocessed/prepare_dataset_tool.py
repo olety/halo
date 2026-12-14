@@ -1,6 +1,7 @@
 """The offline preparation tool's run around the bake, behind ``scripts/before_training/prepare_dataset.py``:
 arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
+import concurrent.futures
 import contextlib
 import gc
 import hashlib
@@ -8,6 +9,8 @@ import logging
 import os
 import shutil
 import sys
+import threading
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -22,11 +25,17 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.bake_pack_pool import bake_pack_pool
+from halo.data.pipeline.vector_pack_sink import is_vector_pack_sink_enabled
 from halo.data.pipeline.coordinated_map import (
     dataset_num_proc_override,
     ensure_cache_dir,
     resolve_map_num_proc,
     scratch_dataset_maps,
+)
+from halo.data.preprocessed.cold_builds import (
+    is_cold_collapse_enabled,
+    is_local_config_known_packable,
+    start_cold_data_bundles,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
@@ -36,7 +45,7 @@ from halo.data.sources.parquet_strings import start_parquet_strings_build
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
-from halo.env import ENCODER_EARLY_COMPILE, GC_FREEZE, fast_path_on
+from halo.env import GC_PAUSE, env_flag
 from halo.hardware import available_cpu_count
 from halo.model_loading.byte_level_bpe import prebuild_byte_level_bpe_encoder, start_byte_level_bpe_compile_for
 from halo.model_loading.gc_pause import cyclic_gc_paused
@@ -48,6 +57,17 @@ logger = logging.getLogger(__name__)
 
 # CPUs the bake's default worker count leaves to the tool's own process and the host.
 _BAKE_RESERVED_CPUS = 2
+
+# One-shot column hint set by load_tokenizer for the immediately following load_input_dataset in raw-text mode.
+_pending_input_columns: tuple[str, ...] | None = None
+
+
+def _text_input_columns(config: PreprocessingConfig) -> tuple[str, ...] | None:
+    if config.mode != "text" or config.is_vlm:
+        return None
+    if any(getattr(config, knob) for knob in (*TEMPLATE_COLUMN_KNOBS, "images_field")):
+        return None
+    return (config.text_field,)
 
 
 @dataclass
@@ -100,13 +120,16 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
-    """The bake's tokenizer; for a raw-text bake, its C encoder starts building while the input loads. The input's
-    parquet string decoder and, for a tokenizer it serves, the C encoder compile while the tokenizer loads. Every object alive once the tokenizer
-    is set up is moved out of the cyclic collector's scans (``gc.freeze``) before the collector resumes."""
-    start_parquet_strings_build()
-    if config.mode == "text" and fast_path_on(ENCODER_EARLY_COMPILE):
-        start_byte_level_bpe_compile_for(config.model_name_or_path)
-        start_gemma_spm_compile_for(Path(config.model_name_or_path) / "tokenizer.json")
+    """Load the bake's tokenizer while starting native compiles ahead and freezing imported objects out of GC."""
+    global _pending_input_columns
+    _pending_input_columns = _text_input_columns(config)
+    if is_cold_collapse_enabled() and config.mode == "text":
+        start_cold_data_bundles(config.model_name_or_path, with_pack=False)
+    else:
+        start_parquet_strings_build()
+        if config.mode == "text":
+            start_byte_level_bpe_compile_for(config.model_name_or_path)
+            start_gemma_spm_compile_for(Path(config.model_name_or_path) / "tokenizer.json")
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     with cyclic_gc_paused():
         tokenizer = maybe_load_lazy_tokenizer(config)
@@ -115,11 +138,7 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
                 config.model_name_or_path, trust_remote_code=config.trust_remote_code
             )
         apply_tokenizer_overrides(tokenizer, config)
-        # The modules the run imported and the tokenizer live until the tool ends. Left in the collector's generations,
-        # the full collection the pause put off comes back to scan all of them inside the encode; frozen, it never does.
-        # They are frozen before the pause ends: the collector resumes there, and its first allocation can start that
-        # full collection on this thread, holding the GIL the compile threads need to finish.
-        if fast_path_on(GC_FREEZE):
+        if env_flag(GC_PAUSE, default=True):
             gc.freeze()
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
@@ -133,6 +152,8 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
 
 
 def load_vlm_processor(config: PreprocessingConfig):
+    global _pending_input_columns
+    _pending_input_columns = None
     logger.info(f"Loading VLM processor from {config.model_name_or_path}")
     processor = AutoProcessor.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_image_pixel_bounds(processor, config.min_pixels, config.max_pixels)
@@ -146,11 +167,16 @@ def load_vlm_processor(config: PreprocessingConfig):
     return processor
 
 
-def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
+def load_input_dataset(
+    args: PrepareDatasetArguments, *, columns: Sequence[str] | None = None
+) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
+    global _pending_input_columns
+    if columns is None:
+        columns, _pending_input_columns = _pending_input_columns, None
     logger.info(f"Loading dataset from {args.input}")
 
-    dataset = load_parquet_in_memory(args.input) or load_dataset_from_source(args.input)
+    dataset = load_parquet_in_memory(args.input, columns=columns) or load_dataset_from_source(args.input)
 
     if isinstance(dataset, Dataset):
         if args.test_size:
@@ -304,8 +330,17 @@ def bake(
     logger.info(f"Processing dataset into {output_dir}")
     shutil.rmtree(scratch, ignore_errors=True)
     with scratch_dataset_maps(scratch):
+        extra = (
+            {"return_splits": False}
+            if is_cold_collapse_enabled() and preprocess_dataset is _STOCK_PREPROCESS_DATASET
+            else {}
+        )
         metadata = preprocess_dataset(
-            dataset=dataset, tokenizer_or_processor=tokenizer_or_processor, config=config, output_dir=output_dir
+            dataset=dataset,
+            tokenizer_or_processor=tokenizer_or_processor,
+            config=config,
+            output_dir=output_dir,
+            **extra,
         )["metadata"]
 
     logger.info("=" * 60)
@@ -338,7 +373,20 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
 
     if args.allow_cross_document_linear_attention and not config.pack_sequences:
         raise ValueError("--allow_cross_document_linear_attention needs --pack_sequences: only packed rows cross.")
-    if config.pack_sequences:
+    if (
+        not args.dry_run
+        and not config.is_vlm
+        and config.mode == "text"
+        and is_cold_collapse_enabled()
+        and (not config.pack_sequences or is_vector_pack_sink_enabled())
+    ):
+        start_cold_data_bundles(config.model_name_or_path, with_pack=config.pack_sequences)
+    if config.pack_sequences and not (
+        is_cold_collapse_enabled()
+        and AutoConfig is _STOCK_AUTO_CONFIG
+        and not config.trust_remote_code
+        and is_local_config_known_packable(config.model_name_or_path)
+    ):
         hf_config = AutoConfig.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
         reject_unpackable_family(
             hf_config,
@@ -385,8 +433,35 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_remote_output(output_type, output_key, scratch, args)
         # Started before the tokenizer load starts any thread, so its one fork copies no held lock.
         with bake_pack_pool(resolve_map_num_proc(config.num_proc) if config.pack_sequences else 0):
-            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-            dataset = load_input_dataset(args)
+            if (
+                is_cold_collapse_enabled()
+                and not config.is_vlm
+                and config.mode == "text"
+                and not args.test_size
+                and load_tokenizer is _STOCK_LOAD_TOKENIZER
+                and load_input_dataset is _STOCK_LOAD_INPUT_DATASET
+            ):
+                input_future: concurrent.futures.Future[DatasetDict] = concurrent.futures.Future()
+                cols = _text_input_columns(config)
+
+                def _load_input_bg() -> None:
+                    try:
+                        input_future.set_result(load_input_dataset(args, columns=cols))
+                    except BaseException as exc:
+                        input_future.set_exception(exc)
+
+                loader = threading.Thread(target=_load_input_bg, name="parquet-input-load", daemon=True)
+                loader.start()
+                try:
+                    tokenizer_or_processor = load_tokenizer(config)
+                finally:
+                    global _pending_input_columns
+                    _pending_input_columns = None
+                    loader.join()
+                dataset = input_future.result()
+            else:
+                tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+                dataset = load_input_dataset(args)
             require_declared_columns(dataset, config, args.input)
             try:
                 bake(dataset, tokenizer_or_processor, config, staged, scratch)
@@ -399,3 +474,9 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             publish_remote_output(staged, output_type, output_key, args)
 
     logger.info("Done!")
+
+
+_STOCK_AUTO_CONFIG = AutoConfig
+_STOCK_LOAD_TOKENIZER = load_tokenizer
+_STOCK_LOAD_INPUT_DATASET = load_input_dataset
+_STOCK_PREPROCESS_DATASET = preprocess_dataset

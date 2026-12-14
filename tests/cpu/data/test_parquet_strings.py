@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from halo import env
 from halo.data.sources import parquet_strings
 from halo.data.sources.parquet_strings import read_parquet_table
 
@@ -127,9 +128,7 @@ def test_a_codec_the_decoder_does_not_read_is_pyarrows(tmp_path, monkeypatch):
 def test_without_the_decoder_every_column_is_pyarrows(tmp_path, monkeypatch):
     path = str(tmp_path / "plain.parquet")
     pq.write_table(_table(500, seed=2, nulls=False), path)
-    built = parquet_strings.concurrent.futures.Future()
-    built.set_result(None)
-    monkeypatch.setattr(parquet_strings, "_build", built)
+    monkeypatch.setenv(env.PARQUET_C_DECODER, "0")
     assert read_parquet_table(path, 2).equals(pq.read_table(path, memory_map=True), check_metadata=True)
 
 
@@ -154,6 +153,62 @@ def test_a_damaged_page_is_refused_and_read_by_pyarrow(tmp_path, monkeypatch):
         return
     assert read_parquet_table(str(path), 2).equals(expected, check_metadata=True)
     assert calls[-1] == ["text"], "the refused column is pyarrow's"
+
+
+def test_column_subset_decodes_only_requested_columns(tmp_path, monkeypatch):
+    path = str(tmp_path / "subset.parquet")
+    pq.write_table(_table(1200, seed=11, nulls=True), path, compression="snappy", data_page_size=2048)
+    expected = pq.read_table(path, columns=["text"], memory_map=True)
+    calls = _read_columns(monkeypatch)
+    table = read_parquet_table(path, 4, columns=["text"])
+    assert table.equals(expected, check_metadata=True)
+    assert calls == [], "only the requested string column is decoded, without pyarrow"
+
+
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+@pytest.mark.parametrize("nulls", [False, True])
+def test_direct_decode_streams_multi_window_pages_and_overlapping_snappy_copies(tmp_path, monkeypatch, version, nulls):
+    """PLAIN Snappy pages larger than the 256 KiB sliding window, with strings spanning window flushes,
+    empty strings, nulls, and short-period (1..7 B) + medium (8..15 B) + long (>=16 B) Snappy repeats."""
+    rng = random.Random(19)
+    rows: list[str | None] = []
+    # Mix short-period repeats (offsets 1..7), medium repeats (offsets 8..15), incompressible chunks,
+    # empty strings, and a 320 KiB string larger than the 256 KiB window.
+    patterns = [
+        "a" * 300,
+        "ab" * 180,
+        "abc" * 140,
+        "abcd" * 120,
+        "abcde" * 110,
+        "abcdef" * 100,
+        "abcdefg" * 95,
+        "0123456789" * 80,
+        "0123456789abcdef" * 60,
+        "",
+    ]
+    for i in range(420):
+        if nulls and i % 13 == 0:
+            rows.append(None)
+        elif i == 17:
+            rows.append(("".join(rng.choices("xyz0123456789 \n", k=1200)) + "a" * 80) * 260)
+        else:
+            head = patterns[i % len(patterns)]
+            tail = "".join(rng.choices("abcdefghijklmnopqrstuvwxyz ,.\n", k=rng.randrange(0, 1800)))
+            rows.append(head + tail + head)
+    path = str(tmp_path / "window.parquet")
+    pq.write_table(
+        pa.table({"text": pa.array(rows, pa.string())}),
+        path,
+        compression="snappy",
+        data_page_version=version,
+        use_dictionary=False,
+        data_page_size=2 << 20,
+    )
+    expected = pq.read_table(path, memory_map=True)
+    calls = _read_columns(monkeypatch)
+    direct = read_parquet_table(path, 4)
+    assert direct.equals(expected, check_metadata=True)
+    assert calls == []
 
 
 if __name__ == "__main__":

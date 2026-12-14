@@ -98,9 +98,19 @@ _TOKENIZER_FILES = (
 def _isolated(tmp_path, monkeypatch):
     before = dict(os.environ)
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
-    monkeypatch.setattr(env, "_switched_off", set())
-    for switch in env.FAST_PATH_SWITCHES:
-        monkeypatch.delenv(switch, raising=False)
+    for name in (
+        env.PARQUET_IN_MEMORY,
+        env.PARQUET_C_DECODER,
+        env.GC_PAUSE,
+        env.LAZY_TOKENIZER,
+        env.BPE_MODEL_JSON,
+        env.BYTE_LEVEL_BPE,
+        env.GEMMA_SPM_BPE,
+        env.TEXT_BAKE_ONE_CALL,
+        env.ARTIFACT_HARDLINKS,
+        env.PACK_POOL,
+    ):
+        monkeypatch.delenv(name, raising=False)
     yield
     join_byte_level_bpe_prebuilds()
     # A multi-process Dataset.map assigns os.environ the copy it took when it began, past monkeypatch's undo: a switch

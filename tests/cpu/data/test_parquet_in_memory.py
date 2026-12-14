@@ -120,16 +120,32 @@ def _bake_on_rank(rank: int, out: str) -> None:
 
 
 def test_rank_zero_bakes_the_in_memory_rows_and_the_other_rank_reads_the_same_cache(tmp_path):
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
     _write_source(tmp_path)
     env = {"ACCELERATE_USE_CPU": "1", "HF_DATASETS_CACHE": str(tmp_path / "shared")}
     run_gloo_ranks(_bake_on_rank, 2, str(tmp_path), env=env)
     first, second = (json.loads((tmp_path / f"rank-{rank}.json").read_text()) for rank in range(2))
-    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
     expected = [ids[:15] + [tokenizer.eos_token_id] for ids in encode_texts(tokenizer, [t for t in _TEXTS if t])]
     assert first["rows"] == expected and (first["baked"], second["baked"]) == (1, 0)
     assert {key: first[key] for key in ("rows", "source", "stamp", "files")} == {
         key: second[key] for key in ("rows", "source", "stamp", "files")
     }
+
+
+def test_column_pruning_skips_unused_columns_and_keeps_guard_sensitive_schemas(tmp_path):
+    path = _write_source(tmp_path)
+    full = load_parquet_in_memory(path)["train"]
+    pruned = load_parquet_in_memory(path, columns=("text",))["train"]
+    assert pruned.column_names == ["text"]
+    assert pruned["text"] == full["text"]
+    assert pruned._fingerprint != full._fingerprint
+
+    # Guard-sensitive schemas (VLM image or output-shadowing columns) are never pruned.
+    for extra in ("images", "input_ids"):
+        guarded = str(tmp_path / f"guarded-{extra}.parquet")
+        pq.write_table(pa.table({"text": ["a", "b"], extra: ["x", "y"]}), guarded)
+        loaded = load_parquet_in_memory(guarded, columns=("text",))["train"]
+        assert sorted(loaded.column_names) == sorted(["text", extra])
 
 
 if __name__ == "__main__":
