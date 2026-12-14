@@ -31,10 +31,10 @@ track: "opt-hf"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Qwen3-4B LoRA SFT: CUDA-graphed host collapse, fused LoRA decoder blocks with SM90 FP8 frozen-base GEMMs, per-layer checkpointing, planned micro-batching and chunked head loss"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "The Qwen3 LoRA path captures a CUDA graph on short inputs and uses fused decoder blocks on larger inputs. On Hopper, frozen base GEMMs use FP8 while adapters stay in BF16. A checkpointing plan and chunked loss reduce peak memory. Code-identical timed parent 35ea58cb raises Qwen/Qwen3-4B-Instruct-2507 LoRA SFT throughput on one H200 SXM GPU from 9,758.2 to 20,170.3 tokens/s/GPU (2.0670x geometric mean over 10 of 12 reference points; 16384x4 and 32768x2 H200 NOT MEASURED). Base Halo (6fe2d75d) trains all 36 layers under full gradient checkpointing with eager norms, rotary embeddings and PEFT LoRA modules and materializes a dense [tokens, 151936] logits plane. This submission adds six opt-in HALO_* switches (all default off) and an automatic per-layer checkpointing plan without editing any protected core or kit file: (1) below 8,192 tokens per forward (1024x1, 2048x1, 4096x1), HALO_QWEN3_HOST_COLLAPSE=1 (halo/models/qwen3_host_collapse.py, halo/kernels/qwen3_host_collapse.py) captures paired full-model forward and backward CUDA graphs with static gradient buffers, an in-graph L2 norm, fused Triton decoder kernels and zero-sync chunked head cross-entropy; (2) from 8,192 tokens per forward, HALO_SFT_QWEN3_FUSED_LORA_BLOCK=1 and HALO_QWEN3_FUSED_LORA_V2=1 (halo/models/qwen3_fused_lora_block.py, halo/models/qwen3_fused_lora_v2.py, halo/kernels/qwen3_fused_lora_v2.py) lazily pack frozen QKV and gate-up base weights, fuse shared-input Philox dropout with lora_A and RMSNorm reconstruction, fuse SwiGLU with down-projection setup and fuse Q/K norm with RoPE; (3) HALO_LORA_BASE_FP8=1 (halo/kernels/frozen_fp8_linear.py) runs frozen base forward and input-gradient GEMMs in 1x128 by 128x128 block-scaled E4M3 FP8 with FP32 accumulation on SM90 Hopper GPUs and frees redundant BF16 weight copies while keeping trainable LoRA adapters in BF16; (4) gradient_checkpointing_plan: auto_if_eligible (halo/models/gradient_checkpointing_plan.py, halo/callbacks/gradient_checkpointing_plan.py) measures one checkpointed step and chooses per-layer modes within device memory; (5) HALO_SFT_PLANNED_MICRO_BATCH=1 (halo/models/micro_batch_dropout.py, halo/kernels/stock_dropout.py) splits steps that would checkpoint into whole-sequence micro-batches of at least 8,192 tokens with stock Philox dropout masks; (6) HALO_FUSED_CHUNKED_HEAD_LOSS=1 (halo/models/chunked_head_loss.py, halo/kernels/fused_chunked_ce.py) scores supervised tokens in chunks over the frozen head without building the dense logits plane."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/qwen3-4b-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 10     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,14 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: "tokens per second per GPU, geometric mean over the 10 measured points of the reference row"
+  unit: "tokens/s/GPU"
+  baseline: 9758.2
+  value: 20170.3
+  repeats: 1
+  seed: 42
+  conditions: "Code parent c8a87931. The kit compared 35ea58cb against 6fe2d75d on 1 H200, seed 42, 100 steps, n=1 per side. Geometric mean over 10 distinct paired points: 9,758.2 to 20,170.3 tokens/s/GPU (2.0670x). The code in c8a87931 matches 26a4b9dc. 10-point partial, one run per side (n=1), not a judged 3-repeat comparison. Partial measurement from per-point kit outputs. Rates use the unrounded kit values, not reciprocals of rounded times. Not measured: seq 16k, largest batch that fits (4) (16384x4) H200 NOT MEASURED; seq 32k, largest batch that fits (2) (32768x2) H200 NOT MEASURED."
+  points: [{"label": "seq 1k, batch 1", "baseline": 2766.5, "value": 19747.0}, {"label": "seq 1k, largest batch that fits (32)", "baseline": 15929.1, "value": 27218.0}, {"label": "seq 2k, batch 1", "baseline": 5588.4, "value": 21905.9}, {"label": "seq 2k, largest batch that fits (32)", "baseline": 15692.4, "value": 25834.8}, {"label": "seq 4k, batch 1", "baseline": 11032.0, "value": 21437.2}, {"label": "seq 4k, largest batch that fits (16)", "baseline": 14675.2, "value": 23793.3}, {"label": "seq 8k, batch 1", "baseline": 12021.9, "value": 19782.8}, {"label": "seq 8k, largest batch that fits (8)", "baseline": 13041.0, "value": 20484.7}, {"label": "seq 16k, batch 1", "baseline": 10366.7, "value": 15916.6}, {"label": "seq 32k, batch 1", "baseline": 7699.0, "value": 11138.0}]
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -94,7 +90,7 @@ optimization:
   # explain why in `dataset_reason`.
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
-  dataset_reason: ""
+  dataset_reason: "The reference row trains on the supervised chat data of the recipe it derives from (scripts/benchmarks/reference/rows.yaml anchor ultrachat, split train_sft at revision 8049631c405ae6576f93f445c6b8166f76f5505a), which FineWeb's raw text cannot replace."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -150,7 +146,7 @@ final_review: false
 #      for example trajectories.tar.gz.
 trajectories: []
 builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://huggingface.co/spaces/oneiron-dev/halo-in-flight"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
@@ -168,8 +164,8 @@ agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "prime-agent", model: "Claude Opus 5.5"}
   - {name: "prime-agent", model: "GPT-6.2 Astra"}
   - {name: "prime-agent", model: "GPT-6.2 Sol"}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "run.minutes = 10 is a cached-input execution allowance in minutes. It is an estimate. Empty-cache Hub model and dataset downloads are NOT MEASURED. The unmeasured duration refers to an empty cache. Empty-cache cold launch time (run.minutes) is NOT MEASURED on H200. One H200 check attempt on 26a4b9dc stopped during offline dataset preparation before launching run.command (NOT MEASURED; a missing log is never a measured zero). Code parent c8a87931. The kit compared 35ea58cb against 6fe2d75d on 1 H200, seed 42, 100 steps, n=1 per side. Geometric mean over 10 distinct paired points: 9,758.2 to 20,170.3 tokens/s/GPU (2.0670x). The code in c8a87931 matches 26a4b9dc. 10-point partial, one run per side (n=1), not a judged 3-repeat comparison. Point, base and parent tokens/s/GPU, seconds per million tokens, ratio and runs per side: | 1024x1 | 2766.5 | 19747.0 | 361.470 | 50.641 | 7.1379x | 1 | | 1024x32 | 15929.1 | 27218.0 | 62.778 | 36.740 | 1.7087x | 1 | | 2048x1 | 5588.4 | 21905.9 | 178.944 | 45.650 | 3.9199x | 1 | | 2048x32 | 15692.4 | 25834.8 | 63.725 | 38.707 | 1.6463x | 1 | | 4096x1 | 11032.0 | 21437.2 | 90.646 | 46.648 | 1.9432x | 1 | | 4096x16 | 14675.2 | 23793.3 | 68.142 | 42.029 | 1.6213x | 1 | | 8192x1 | 12021.9 | 19782.8 | 83.181 | 50.549 | 1.6456x | 1 | | 8192x8 | 13041.0 | 20484.7 | 76.681 | 48.817 | 1.5708x | 1 | | 16384x1 | 10366.7 | 15916.6 | 96.463 | 62.828 | 1.5354x | 1 | | 32768x1 | 7699.0 | 11138.0 | 129.887 | 89.783 | 1.4467x | 1 | In a separate single-run (`n=1`) cold proof on one H200 at `1024x1` (not a judged multi-repeat run and not pooled with the parent figure), commit `26a4b9dc` (the code- and manifest-identical parent of filed `c8a87931`, which edited only `competition/SUBMISSION.md`) matched stock's input batch digest (`dd08cced5e27`) and passed the single-run finite-loss, digest, order, data, step-1 loss, and loss-band checks (`loss_mean` `0.985087` vs `0.984661` over steps 2–100 is not judged at `n=1`), measuring `2,792.33` to `19,806.77` tokens/s/GPU (`7.093×` steady-step rate, steps 6–100) and `65.3` to `36.3 s` kit launch-to-exit time (stock/head `1.799×`; separate outer wall `122.1` to `92.6 s`, `TT1` `26.228` to `27.015 s`); the filed row retains the parent commit's (`35ea58cb`) H200 timing (`9,758.2` to `20,170.3` tokens/s/GPU, `2.0670×` geometric mean over a 10-point partial, one run per side `n=1`, not a judged 3-repeat comparison; `16384x4` and `32768x2` not measured). Nebius supplied a rented H200 for 35ea58cb. A local RTX 4090 ran the reduced stand-in. Earlier per-row GPU-hours are unavailable. The separate cold pair on a rented Nebius H200 used 101.6 s (0.028 GPU-h) by the kit clock and 214.7 s (0.060 GPU-h) by the outer clock. Both are part of the same 39.93 min (0.67 GPU-h) shared across four rows. These times do not add together. Nebius Token Factory was not used. Requires 1 H200 GPU inside public.ecr.aws/whitecircle/halo:hopper-1.3.0. Run once on base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 and once on this commit with separate --root directories; base ignores the six HALO_* variables. Empty-cache cold launch duration run.minutes is NOT MEASURED on H200. The selected code parent is c8a87931, a text-only child of 26a4b9dc."           # free form: anything else the judges should know
+limitations: "16384x4 and 32768x2 are H200 NOT MEASURED and omitted from the 10-point geometric mean; this manifest is compiled from per-point official H200 runs on timed parent 35ea58cb rather than a single 12-point compare.py report block. The separate cold check covers one point, n=1 per side. Empty-cache launch time is NOT MEASURED. HALO_LORA_BASE_FP8=1 runs block-scaled E4M3 FP8 frozen-base GEMMs on SM90 Hopper GPUs with CUDA 12.9 or later and keeps BF16 elsewhere; no H100, B200 or B300 run is included. FP8 narrows frozen base operands to E4M3 and relies on kit loss checks rather than bit-exact parity; no downstream quality evaluation ran. The fused Qwen3 LoRA block and host-collapse CUDA graph path require single-process CUDA LoRA SFT without CP, TP, PP, DeepSpeed, trainer FSDP, MTP heads or tree packing, and exclude DoRA, LoRA bias, multiple active adapters and trainable base weights. Tooling check: the submission loader and launcher of the organisers are NOT CHECKED (none is supplied)."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

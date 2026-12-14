@@ -4,48 +4,38 @@
 
 - Track: opt-hf
 - Model: Qwen/Qwen3-4B-Instruct-2507
-- Category: sft-step-time
-- Reference row: qwen3-4b-sft-lora-1gpu
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): qwen3-4b-sft-lora-1gpu
 - Best-use tracks: none
 - Team lead: @olety
-- Branch of the public fork that holds the final code: opt-hf
+- Branch of the public fork that holds the final code: sub/qwen3-4b-sft-lora-1gpu
 
 ## What changed and why
 
-Base Halo (`6fe2d75d`) trains `Qwen/Qwen3-4B-Instruct-2507` with LoRA (`r=64`, `alpha=128`) on all seven linear projections per layer. It checkpoints all 36 layers, runs eager norms, rotary embeddings and PEFT LoRA modules, and materializes a dense `[tokens, 151936]` logits plane. This submission adds six opt-in environment switches and an automatic checkpointing plan without editing any protected core path or benchmark kit file.
-
-Below 8,192 tokens per forward (`1024x1`, `2048x1` and `4096x1`), `HALO_QWEN3_HOST_COLLAPSE=1` removes host launch overhead. It lives in `halo/models/qwen3_host_collapse.py` and `halo/kernels/qwen3_host_collapse.py`. The path captures paired full-model forward and backward CUDA graphs with static gradient buffers and an in-graph L2 gradient norm. It also adds fused Triton decoder kernels, zero-sync chunked head cross-entropy and constant-time trainer step helpers.
-
-At 8,192 tokens per forward and above, `HALO_SFT_QWEN3_FUSED_LORA_BLOCK=1` and `HALO_QWEN3_FUSED_LORA_V2=1` take over. Those paths live in `halo/models/qwen3_fused_lora_block.py`, `halo/models/qwen3_fused_lora_v2.py` and `halo/kernels/qwen3_fused_lora_v2.py`. They lazily pack frozen QKV and gate-up base weights and fuse shared-input Philox dropout with `lora_A` and RMSNorm reconstruction. They also fuse SwiGLU with down-projection preparation and run single-load Q and K normalization with rotary embedding.
-
-With `HALO_LORA_BASE_FP8=1` (`halo/kernels/frozen_fp8_linear.py`), frozen base forward and input-gradient GEMMs run in block-scaled E4M3 FP8 on SM90 Hopper GPUs. The scaling uses 1x128 activation blocks and 128x128 weight blocks with FP32 accumulation, and the packed layers release their redundant BF16 weight copies. MLP bases switch to FP8 from 8,192 tokens and attention bases from 32,768 tokens by default, while trainable adapters stay in BF16.
-
-Across all shapes, `gradient_checkpointing_plan: auto_if_eligible` (`halo/models/gradient_checkpointing_plan.py`, `halo/callbacks/gradient_checkpointing_plan.py`) measures one checkpointed step and selects per-layer checkpointing modes that fit device memory. `HALO_SFT_PLANNED_MICRO_BATCH=1` (`halo/models/micro_batch_dropout.py`, `halo/kernels/stock_dropout.py`) splits steps that would otherwise checkpoint into whole-sequence micro-batches of at least 8,192 tokens while preserving the exact stock Philox dropout masks. `HALO_FUSED_CHUNKED_HEAD_LOSS=1` (`halo/models/chunked_head_loss.py`, `halo/kernels/fused_chunked_ce.py`) scores supervised tokens in chunks over the frozen head with a fused in-place Triton cross-entropy kernel. Under v2 it uses supervised-only fused linear cross-entropy with `_foreach_add_` gradient accumulation, so no sequence length builds the dense logits plane. All six environment switches default off.
+The Qwen3 LoRA path captures a CUDA graph on short inputs and uses fused decoder blocks on larger inputs. On Hopper, frozen base GEMMs use FP8 while adapters stay in BF16. A checkpointing plan and chunked loss reduce peak memory.
 
 ## Result
 
-The ten measured points reach a 2.067x geometric-mean speedup on one H200 SXM GPU. Throughput rises from 9,758.2 to 20,169.8 tokens/s/GPU, and the arithmetic mean across the ten points is 2.418x. The fastest point is `1024x1` at 7.138x (361.5 to 50.64 seconds per 1M tokens). The slowest measured point is `32768x1` at 1.447x (129.9 to 89.78 seconds per 1M tokens). Across a 90M-token run with the 31.5 s `qwen3-4b-data-processing-cpu16` baseline on an Intel B200 node, the ten-point geometric mean gives end-to-end gain G = 2.0595. Training accounts for 9,223.0 s of the 9,255 s base run (p = 0.9966).
+Code parent c8a87931. The kit compared 35ea58cb against 6fe2d75d on 1 H200, seed 42, 100 steps, n=1 per side. Geometric mean over 10 distinct paired points: 9,758.2 to 20,170.3 tokens/s/GPU (2.0670x). The code in c8a87931 matches 26a4b9dc. 10-point partial, one run per side (n=1), not a judged 3-repeat comparison.
 
-The filed command was launched at home on a reduced stand-in of the model and timed on the parent commit on H200, not yet proved live on the row.
+| Point | Base (tokens/s/GPU) | Timed parent (tokens/s/GPU) | Base s/1M | Parent s/1M | Rate ratio | Runs per side |
+|---|---:|---:|---:|---:|---:|---:|
+| 1024x1 | 2766.5 | 19747.0 | 361.470 | 50.641 | 7.1379x | 1 |
+| 1024x32 | 15929.1 | 27218.0 | 62.778 | 36.740 | 1.7087x | 1 |
+| 2048x1 | 5588.4 | 21905.9 | 178.944 | 45.650 | 3.9199x | 1 |
+| 2048x32 | 15692.4 | 25834.8 | 63.725 | 38.707 | 1.6463x | 1 |
+| 4096x1 | 11032.0 | 21437.2 | 90.646 | 46.648 | 1.9432x | 1 |
+| 4096x16 | 14675.2 | 23793.3 | 68.142 | 42.029 | 1.6213x | 1 |
+| 8192x1 | 12021.9 | 19782.8 | 83.181 | 50.549 | 1.6456x | 1 |
+| 8192x8 | 13041.0 | 20484.7 | 76.681 | 48.817 | 1.5708x | 1 |
+| 16384x1 | 10366.7 | 15916.6 | 96.463 | 62.828 | 1.5354x | 1 |
+| 32768x1 | 7699.0 | 11138.0 | 129.887 | 89.783 | 1.4467x | 1 |
+| seq 16k, largest batch that fits (4) | - | - | - | - | - | H200 NOT MEASURED |
+| seq 32k, largest batch that fits (2) | - | - | - | - | - | H200 NOT MEASURED |
 
-All ten official points below come from parent commit `35ea58cb` against base `6fe2d75d` on one H200 SXM GPU. The runs used `Qwen/Qwen3-4B-Instruct-2507` at revision `cdbee75f17c01a7cc42f958dc650907174af0554` and `HuggingFaceH4/ultrachat_200k` `train_sft` at revision `8049631c405ae6576f93f445c6b8166f76f5505a`. Each launch ran 100 steps with steady throughput measured over steps 6 to 100, seed 42, three interleaved repeats per side and a 1.0% kit noise margin. The filed child differs from timed parent `35ea58cb` only in `competition/submission.yaml`, `competition/SUBMISSION.md`, one comment in `halo/models/streamed_lora_linear.py`, one docstring in `tests/cpu/models/test_qwen3_lora_stack.py` and restoring `skills/docs/docs-ownership.md` to base `6fe2d75d`.
+In a separate single-run (`n=1`) cold proof on one H200 at `1024x1` (not a judged multi-repeat run and not pooled with the parent figure), commit `26a4b9dc` (the code- and manifest-identical parent of filed `c8a87931`, which edited only `competition/SUBMISSION.md`) matched stock's input batch digest (`dd08cced5e27`) and passed the single-run finite-loss, digest, order, data, step-1 loss, and loss-band checks (`loss_mean` `0.985087` vs `0.984661` over steps 2–100 is not judged at `n=1`), measuring `2,792.33` to `19,806.77` tokens/s/GPU (`7.093×` steady-step rate, steps 6–100) and `65.3` to `36.3 s` kit launch-to-exit time (stock/head `1.799×`; separate outer wall `122.1` to `92.6 s`, `TT1` `26.228` to `27.015 s`); the filed row retains the parent commit's (`35ea58cb`) H200 timing (`9,758.2` to `20,170.3` tokens/s/GPU, `2.0670×` geometric mean over a 10-point partial, one run per side `n=1`, not a judged 3-repeat comparison; `16384x4` and `32768x2` not measured).
 
-| Point | Base (s / 1M tok) | Head (s / 1M tok) | Speedup | Status |
-|---|---:|---:|---:|---|
-| 1024x1 | 361.5 | 50.64 | 7.138x | Official H200 (parent `35ea58cb`, n=3, 1.0% margin) |
-| 1024x32 | 62.78 | 36.74 | 1.709x | Official H200 (parent `35ea58cb`, n=3, 1.0% margin) |
-| 2048x1 | 178.9 | 45.65 | 3.920x | Official H200 (parent `35ea58cb`, n=3, 1.0% margin) |
-| 2048x32 | 63.73 | 38.71 | 1.646x | Official H200 (parent `35ea58cb`, n=3, 1.0% margin) |
-| 4096x1 | 90.65 | 46.65 | 1.943x | Official H200 (parent `35ea58cb`, n=3, 1.0% margin) |
-| 4096x16 | 68.14 | 42.03 | 1.621x | Official H200 (parent `35ea58cb`, n=3, 1.0% margin) |
-| 8192x1 | 83.18 | 50.55 | 1.646x | Official H200 (parent `35ea58cb`, n=3, 1.0% margin) |
-| 8192x8 | 76.68 | 48.82 | 1.571x | Official H200 (parent `35ea58cb`, n=3, 1.0% margin) |
-| 16384x1 | 96.46 | 62.83 | 1.535x | Official H200 (parent `35ea58cb`, n=3, 1.0% margin) |
-| 16384x4 | - | - | - | H200 NOT MEASURED |
-| 32768x1 | 129.9 | 89.78 | 1.447x | Official H200 (parent `35ea58cb`, n=3, 1.0% margin) |
-| 32768x2 | - | - | - | H200 NOT MEASURED |
-
-In `competition/submission.yaml`, `result.*` and `run.minutes` stay at their template defaults in this tree until populated from the final measurement artifacts at hand-in.
+One H200 check attempt on `26a4b9dc` stopped during offline dataset preparation before launching `run.command`. That stop is NOT MEASURED; a missing log never a measured zero. A home figure never an H200 one, a cold launch never a warm one, a wall gain is never a step win, and a stand-in never the row.
 
 ## How to reproduce
 
@@ -53,24 +43,23 @@ In `competition/submission.yaml`, `result.*` and `run.minutes` stay at their tem
 env HALO_SFT_QWEN3_FUSED_LORA_BLOCK=1 HALO_QWEN3_FUSED_LORA_V2=1 HALO_LORA_BASE_FP8=1 HALO_QWEN3_HOST_COLLAPSE=1 HALO_FUSED_CHUNKED_HEAD_LOSS=1 HALO_SFT_PLANNED_MICRO_BATCH=1 python scripts/benchmarks/reference/compare.py measure qwen3-4b-sft-lora-1gpu --point 1024x1
 ```
 
-Run the command from a clean checkout inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0` on one H200 GPU. Run it once on base `6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2` and once on this commit, each with its own `--root` directory. The base commit ignores the six `HALO_*` environment variables, and both launches emit matching `batch_digests_sha256` values on their `REFERENCE_RESULT` lines. To run the full interleaved sweep across points, substitute `compare.py run qwen3-4b-sft-lora-1gpu --base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2 --repeats 3` with the same six environment variables.
+Requires 1 H200 GPU inside `public.ecr.aws/whitecircle/halo:hopper-1.3.0`. Run once on base `6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2` and once on this commit with separate `--root` directories; base ignores the six `HALO_*` variables. Empty-cache cold launch duration `run.minutes` is NOT MEASURED on H200.
+
+run.minutes = 10 is a cached-input execution allowance in minutes. It is an estimate. Empty-cache Hub model and dataset downloads are NOT MEASURED.
 
 ## What it builds on
 
-No external optimization code is reused (`builds_on: []`). The implementation builds on Halo 1.3.0 (`6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2`), PyTorch 2.11 (`torch.nn.functional._scaled_mm`, CUDA graphs and selective activation checkpointing) and Triton 3.6. It also uses PEFT 0.22 LoRA linear modules, Transformers 5.24 Qwen3 modeling code and the pinned public model and dataset releases. The 1x128 by 128x128 block-scaled E4M3 FP8 layout follows the DeepSeek-V3 report (`arXiv:2412.19437`), and selective activation recomputation follows `arXiv:2205.05198`.
+No external optimization code adapted beyond Halo and its dependencies.
 
 ## Platforms used
 
-No partner best-use track is claimed (`partner_tracks: []`). Nebius Cloud supplied rented single-H200 GPU compute for development sweeps and the ten-point parent measurement, with total GPU-hours pending final box-log tally. No Nebius Token Factory use is claimed. A local workstation with one RTX 4090 GPU ran parity tests and the synthetic stand-in cold launch check, and local RTX 4090 timings are not reported as row speeds. Hugging Face Hub supplied the pinned `Qwen/Qwen3-4B-Instruct-2507` checkpoint and `HuggingFaceH4/ultrachat_200k` dataset.
+Nebius supplied a rented H200 for 35ea58cb. A local RTX 4090 ran the reduced stand-in. Earlier per-row GPU-hours are unavailable. The separate cold pair on a rented Nebius H200 used 101.6 s (0.028 GPU-h) by the kit clock and 214.7 s (0.060 GPU-h) by the outer clock. Both are part of the same 39.93 min (0.67 GPU-h) shared across four rows. These times do not add together. Nebius Token Factory was not used.
 
 ## Limits
 
-- `16384x4` and `32768x2` are `H200 NOT MEASURED` and omitted from the ten-point geometric mean.
-- Cold launch wall time (`run.minutes`) and the `result.*` fields remain blank in `competition/submission.yaml` until final filing.
-- `HALO_LORA_BASE_FP8=1` runs block-scaled FP8 base GEMMs on SM90 Hopper GPUs with CUDA 12.9 or later and keeps BF16 elsewhere. No H100, B200 or B300 run is included.
-- The fused Qwen3 LoRA block and host-collapse CUDA graph path require a single-process CUDA LoRA run without CP, TP, PP, DeepSpeed, trainer FSDP, MTP heads or tree packing. They exclude DoRA, LoRA bias, multiple active adapters and trainable base weights.
-- Block-scaled FP8 narrows frozen base weights and activations to E4M3 and relies on the kit loss checks instead of bit-exact parity. No downstream quality evaluation ran.
-- `agents` in `competition/submission.yaml` lists verified harness-and-model session records only. Both sessions that contributed changes after `509a4d19` through `a6c63dfe` and the session for `025fea67` used Claude Opus 5.5 through Claude Code.
+- `16384x4` and `32768x2` are H200 NOT MEASURED and omitted from the 10-point geometric mean; `run.minutes` from an empty cache is NOT MEASURED.
+
+FP8 trades precision for speed. Kit loss checks are not a downstream quality test. the submission loader and launcher of the organisers are NOT CHECKED (none is supplied).
 
 ## Acknowledgment
 
