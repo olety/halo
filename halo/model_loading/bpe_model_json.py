@@ -46,7 +46,7 @@ class ParsedBpeModel:
 
 def start_bpe_model_json_compile() -> concurrent.futures.Future:
     """Starts compiling the 4-unit C JSON reader at ``-O1 -pipe`` once per process."""
-    if env_flag(DP_COLD_COLLAPSE, default=False) and (bundled := find_native_bundle("bpe_model_json")) is not None:
+    if env_flag(DP_COLD_COLLAPSE, default=True) and (bundled := find_native_bundle("bpe_model_json")) is not None:
         return bundled
     return start_c_library_compile("bpe_model_json", [_SOURCE], ("-O1", "-pipe"), _UNITS)
 
@@ -103,7 +103,7 @@ class _Reading:
         if not count:
             return np.zeros(0, dtype)
         raw = (ctypes.c_char * (count * np.dtype(dtype).itemsize)).from_address(address)
-        if env_flag(DP_COLD_COLLAPSE, default=False):
+        if env_flag(DP_COLD_COLLAPSE, default=True):
             weakref.finalize(raw, lambda _owner=self: None).atexit = False
             view = np.frombuffer(raw, dtype)
             view.setflags(write=False)

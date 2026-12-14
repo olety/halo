@@ -161,14 +161,14 @@ def _build_chunk_descriptors(column: pa.ChunkedArray) -> tuple[ctypes.Array, lis
 
 def is_vector_pack_sink_enabled() -> bool:
     """Whether ``HALO_PACK_VECTOR_SINK`` is enabled (off by default, or on under ``HALO_DP_COLD_COLLAPSE``)."""
-    return env_flag(PACK_VECTOR_SINK, default=env_flag(DP_COLD_COLLAPSE, default=False))
+    return env_flag(PACK_VECTOR_SINK, default=env_flag(DP_COLD_COLLAPSE, default=True))
 
 
 def start_vector_pack_sink_compile() -> concurrent.futures.Future | None:
     """Start compiling ``vector_pack_sink.c`` on a background thread when ``HALO_PACK_VECTOR_SINK`` is on."""
     if not is_vector_pack_sink_enabled():
         return None
-    if env_flag(DP_COLD_COLLAPSE, default=False) and (bundled := find_native_bundle("vector_pack_sink")) is not None:
+    if env_flag(DP_COLD_COLLAPSE, default=True) and (bundled := find_native_bundle("vector_pack_sink")) is not None:
         return bundled
     return start_c_library_compile("vector_pack_sink", [_SOURCE], ("-O1", "-pipe"))
 

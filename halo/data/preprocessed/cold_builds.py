@@ -81,7 +81,7 @@ _FLASH_DECLARED_LEAKY_TYPES = frozenset({"gpt_oss"})
 
 def is_cold_collapse_enabled() -> bool:
     """Whether ``HALO_DP_COLD_COLLAPSE`` is enabled (off by default)."""
-    return env_flag(DP_COLD_COLLAPSE, default=False)
+    return env_flag(DP_COLD_COLLAPSE, default=True)
 
 
 def _leaves_text_whole(pre: dict | None) -> bool:

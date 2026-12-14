@@ -280,7 +280,7 @@ def _one_call_reason(dataset: Dataset, config: PreprocessingConfig, tokenizer: P
     column = dataset.data.column(text_field)
     if not (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
         return f"its column {text_field!r} holds {column.type}, not strings"
-    if env_flag(DP_COLD_COLLAPSE, default=False) and column.null_count == 0:
+    if env_flag(DP_COLD_COLLAPSE, default=True) and column.null_count == 0:
         text_bytes = 0
         for chunk in column.chunks:
             if not len(chunk):

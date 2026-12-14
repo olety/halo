@@ -140,7 +140,7 @@ def _gate(spec: dict, model: ParsedBpeModel) -> str | None:
 
 def start_byte_level_bpe_compile(classes: str, *, variant: str | None = None) -> concurrent.futures.Future:
     """Starts compiling the family-pruned C encoder in parallel units at ``-O1 -pipe`` once per process."""
-    if env_flag(DP_COLD_COLLAPSE, default=False):
+    if env_flag(DP_COLD_COLLAPSE, default=True):
         for key in (variant, classes):
             if key and (bundled := find_native_bundle(f"byte_level_bpe:{key}")) is not None:
                 return bundled
@@ -382,7 +382,7 @@ def _build_from_lazy(
         if not (env_flag(BYTE_LEVEL_BPE, default=True) or env_flag(GEMMA_SPM_BPE, default=True)):
             return None, f"{BYTE_LEVEL_BPE} and {GEMMA_SPM_BPE} are off"
         with cyclic_gc_paused():
-            if env_flag(DP_COLD_COLLAPSE, default=False):
+            if env_flag(DP_COLD_COLLAPSE, default=True):
                 digest_box: list[str] = []
                 hasher = threading.Thread(
                     target=lambda: digest_box.append(hashlib.sha256(raw).hexdigest()),

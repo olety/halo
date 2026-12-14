@@ -226,7 +226,7 @@ def _strip_tokenizer_json_header(raw: bytes) -> tuple[dict, bytes, bytes, int] |
     if (tail := _TAIL_MERGES_RE.search(raw, max(v_start, n - 64))) is None:
         return None
     mg_end = tail.start() + 1
-    zero_alloc = env_flag(DP_COLD_COLLAPSE, default=False)
+    zero_alloc = env_flag(DP_COLD_COLLAPSE, default=True)
     for match in _MERGES_KEY_RE.finditer(raw, v_start):
         mg_start = match.end() - 1
         if mg_start >= mg_end:

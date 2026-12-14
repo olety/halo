@@ -151,7 +151,7 @@ def _encoder_tables(spec: dict, model: ParsedBpeModel) -> dict:
 
 def start_gemma_spm_compile() -> concurrent.futures.Future:
     """Starts compiling the 4-unit Gemma SPM C encoder at ``-O1 -pipe`` once per process."""
-    if env_flag(DP_COLD_COLLAPSE, default=False) and (bundled := find_native_bundle("gemma_spm_bpe")) is not None:
+    if env_flag(DP_COLD_COLLAPSE, default=True) and (bundled := find_native_bundle("gemma_spm_bpe")) is not None:
         return bundled
     return start_c_library_compile("gemma_spm_bpe", [_SOURCE], ("-O1", "-pipe", _INCLUDE_FLAG), _UNITS)
 

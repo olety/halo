@@ -32,7 +32,7 @@ def start_parquet_strings_build() -> concurrent.futures.Future | None:
     """Start compiling ``parquet_strings.c`` in five parallel units when ``HALO_PARQUET_C_DECODER`` is on."""
     if not env_flag(PARQUET_C_DECODER, default=True):
         return None
-    if env_flag(DP_COLD_COLLAPSE, default=False) and (bundled := find_native_bundle("parquet_strings")) is not None:
+    if env_flag(DP_COLD_COLLAPSE, default=True) and (bundled := find_native_bundle("parquet_strings")) is not None:
         return bundled
     return start_c_library_compile("parquet_strings", [_SOURCE], ("-pipe",), _UNITS)
 
