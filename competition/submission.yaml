@@ -91,7 +91,7 @@ optimization:
   dataset: "openbmb/UltraFeedback"
   subset: "train"
   dataset_reason: "Trains on the UltraFeedback scored completion rollout groups pinned by reference row nemotron-3.5-lightning-offline-grpo-ep8, which FineWeb raw text cannot replace."
-  post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
+  post: "https://x.com/oneiron_dev/status/2132379910106906625"          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
 # ------------------------------------------------------------------------------------------------------------
