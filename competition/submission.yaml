@@ -31,10 +31,10 @@ track: "opt-nemotron"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Pipelined Triton Mamba-2 scan, single-pass Nemotron-H backbone, multi-tensor AdamWBF16 and overlapped cold startup for EP8 SFT"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "The Nemotron-H path pipelines the Mamba-2 scan and fuses gated RMS normalization. It keeps eligible activations within a memory budget and computes cross-entropy in chunks to avoid a full logits buffer. Multi-tensor optimizer updates and overlapping compilation with startup reduce launch work. Adds eight opt-in switches under halo/kernels/, halo/models/, halo/entrypoints/, halo/model_loading/ and halo/optimizers/. HALO_NEMOTRON_FAST_PATH=1 collapses Nemotron-H block dispatch and runs pipelined Triton Mamba-2 scan and gated RMSNorm kernels adapted from state-spaces/mamba. It retains single-pass activations with rank-uniform EP budgeting, runs compact MoE and direct attention, and computes exact chunked linear cross-entropy. HALO_ADAMW_BF16_MULTI_TENSOR=1 and HALO_EP_STEP_FAST=1 fuse BF16 updates and clipping. Five startup switches overlap CPU Triton precompilation, cold step-1 pruning, safetensors streaming, bytecode compilation and imports."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-sft-ep8.yaml"        # path of the configuration it uses, if any
   gpus: 8           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 10     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,14 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: "tokens per second per GPU"
+  unit: "tokens/s/GPU"
+  baseline: 6406.251867
+  value: 12615.268857
+  repeats: 1
+  seed: 42
+  conditions: "Code parent 5533cf46 vs 6fe2d75d on 8 H200 GPUs, 4096x1, 25 steps, seed 42, n=1 per side. This is a non-judged exact-line sitting; NOT full multi-point compare.py run. The headline uses the cold pair. Cold: 6406.251867 to 12615.268857 tokens/s/GPU (1.969212x). Kit launch to exit: 77.2 to 39.7 s (1.944584x). Batch digests matched. Only the cold pair ran. No warm measurement."
+  points: [{"label": "4096x1 cold", "baseline": 6406.251867, "value": 12615.268857}]
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -149,16 +145,16 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+builds_on: ["https://github.com/state-spaces/mamba (Tri Dao and Albert Gu, Apache-2.0, commit e9594ce1c732d97440f0332fdc43170a2294dbfa; gated RMSNorm and Mamba-2 Triton SSD scan kernels adapted in halo/kernels/gated_rms_norm.py, halo/kernels/mamba2_scan/forward.py and halo/kernels/mamba2_scan/backward.py)"]       # anyone else's published work you reused. You only get credit for what you add on top.
+writeup: "https://huggingface.co/spaces/oneiron-dev/halo-in-flight"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: [{name: "Neon", model: "gemini-4-neon-xhigh"}, {name: "Prime Agent", model: "GPT-6.3 Astra"}]          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "Only the stated point was measured. Nebius rental, 8 H200 GPUs. Nebius Token Factory was not used. Kit launches used 116.9 s or 0.260 GPU-hours inside 265.7 s of outer execution or 0.590 GPU-hours. Including 229 s of prefetch gives 1.099 GPU-hours. The shared session used 7.10 GPU-hours across three rows. These times overlap. Total development GPU-hours for this row are unavailable. run.minutes = 10 is a cached-input execution allowance in minutes. It is an estimate. Empty-cache Hub model and dataset downloads are NOT MEASURED."           # free form: anything else the judges should know
+limitations: "A wall gain is never a step win. A cold launch is not a warm launch. No downstream quality evaluation. the submission loader and launcher of the organisers are NOT CHECKED (none is supplied)."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
