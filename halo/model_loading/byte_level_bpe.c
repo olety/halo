@@ -13,6 +13,7 @@
 #ifndef BPE_FAMILY_TEKKEN
 #define BPE_FAMILY_TEKKEN BPE_FAMILY_CASED
 #endif
+#define BPE_FAMILY_ANY_CASED (BPE_FAMILY_O200K || BPE_FAMILY_TEKKEN)
 #ifndef BPE_UNITS
 #define BPE_UNITS 0
 #endif
@@ -139,6 +140,15 @@ static inline int64_t bpe_ascii_letter_run_end(const uint8_t *t, int64_t j, int6
     while (j < n && (uint8_t)((t[j] | fold) - first) < 26) j++;
     return j;
 }
+static int bpe_emit_word_long(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *p, int64_t n, const uint8_t *row_end) {
+    uint64_t h, k0 = 0, k1 = 0;
+    if (n <= 16) { k0 = bpe_load_key8(p, 8, row_end); k1 = bpe_load_key8(p + 8, n - 8, row_end); h = bpe_hash_u128(k0, k1, (uint32_t)n); }
+    else h = bpe_hash_bytes_long(p, n);
+    if (n <= BPE_VOCAB_MAX_KEY_LEN) { int32_t id = bpe_vocab_find_ext(&m->vocab, k0, k1, h, p, n); if (id >= 0) return bpe_sink_push1(sink, id); }
+    if (w->word_cache && n <= BPE_WORD_MAX_LEN) return bpe_emit_long_word_cached(m, w, sink, p, n, h);
+    int32_t ct[BPE_L1_TOK_MAX], cn = 0;
+    return bpe_merge_word_core(m, w, sink, p, n, ct, &cn);
+}
 static inline int bpe_emit_word(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *sink, const uint8_t *p, int64_t n, const uint8_t *row_end) {
     if (__builtin_expect(n == 1, 0)) return bpe_sink_push1(sink, m->byte_ids[p[0]]);
     if (__builtin_expect(n <= BPE_L1_KEY_MAX, 1)) {
@@ -155,13 +165,7 @@ static inline int bpe_emit_word(const bpe_model_t *m, bpe_worker_t *w, bpe_row_s
         if (bpe_l1_can_pack(cn, ct)) { l1->packed_key = key; l1->payload = bpe_l1_pack((uint32_t)n, cn, ct); }
         return 0;
     }
-    uint64_t h, k0 = 0, k1 = 0;
-    if (n <= 16) { k0 = bpe_load_key8(p, 8, row_end); k1 = bpe_load_key8(p + 8, n - 8, row_end); h = bpe_hash_u128(k0, k1, (uint32_t)n); }
-    else h = bpe_hash_bytes_long(p, n);
-    if (n <= BPE_VOCAB_MAX_KEY_LEN) { int32_t id = bpe_vocab_find_ext(&m->vocab, k0, k1, h, p, n); if (id >= 0) return bpe_sink_push1(sink, id); }
-    if (w->word_cache && n <= BPE_WORD_MAX_LEN) return bpe_emit_long_word_cached(m, w, sink, p, n, h);
-    int32_t ct[BPE_L1_TOK_MAX], cn = 0;
-    return bpe_merge_word_core(m, w, sink, p, n, ct, &cn);
+    return bpe_emit_word_long(m, w, sink, p, n, row_end);
 }
 static inline int64_t bpe_match_contraction_ascii(const uint8_t *t, int64_t pos, int64_t n) {
     if (pos + 1 >= n || t[pos] != '\'') return 0;
@@ -179,6 +183,7 @@ static inline int64_t bpe_ascii_ws_end(const uint8_t *cls, const uint8_t *t, int
     while (j < n) { uint8_t kj = cls[t[j]]; if (kj == nl) last_nl = ++j; else if (kj == sp) j++; else break; }
     return (j < n && cls[t[j]] == BPE_CUT_STOP) ? -1 : (last_nl != -1 ? last_nl : ((j < n && j - 1 > i) ? j - 1 : j));
 }
+#if BPE_UNIT_HOLDS(4) || BPE_UNIT_HOLDS(6) || BPE_UNIT_HOLDS(7)
 static inline uint8_t bpe_decode_utf8_cls(const bpe_model_t *m, uint8_t nm, const uint8_t *t, int64_t pos, int64_t n, int64_t *st, uint8_t *cls) {
     if (__builtin_expect(t[pos] < 0x80u, 1)) { *st = 1; *cls = m->ascii_class[t[pos]]; return BPE_FB_NONE; }
     uint32_t cp = 0; if (__builtin_expect(bpe_decode_utf8(t, pos, n, st, &cp) != 0, 0)) return BPE_FB_INVALID_UTF8;
@@ -193,8 +198,8 @@ static inline int bpe_try_added(const bpe_model_t *m, const bpe_encode_opts_t *o
     if (__builtin_expect(o->encode_special_tokens != 0, 0)) return -1;
     *ml = len; return 1;
 }
-static inline int bpe_uni_other_end(const bpe_model_t *m, uint8_t nm, const bpe_encode_opts_t *o, int chk, const uint8_t *t, int64_t j, int64_t n,
-                                    uint8_t other, int mark, int slash, int64_t *we, int64_t *ni, int32_t *tid, uint8_t *fb) {
+static int bpe_uni_other_end(const bpe_model_t *m, uint8_t nm, const bpe_encode_opts_t *o, int chk, const uint8_t *t, int64_t j, int64_t n,
+                             uint8_t other, int mark, int slash, int64_t *we, int64_t *ni, int32_t *tid, uint8_t *fb) {
     int64_t alen = 0;
     while (j < n) {
         int32_t aid = -1; int ar = bpe_try_added(m, o, chk, t, j, n, &aid, &alen);
@@ -207,8 +212,8 @@ static inline int bpe_uni_other_end(const bpe_model_t *m, uint8_t nm, const bpe_
     if (!alen) while (j < n && (t[j] == '\r' || t[j] == '\n' || (slash && t[j] == '/'))) j++;
     *we = j; *ni = j + alen; return 0;
 }
-static inline int bpe_uni_ws_end(const bpe_model_t *m, uint8_t nm, const bpe_encode_opts_t *o, int chk, const uint8_t *t, int64_t i, int64_t step0,
-                                 uint8_t k0, int64_t n, uint8_t sp, uint8_t nl, int64_t *we, int64_t *ni, int32_t *tid, uint8_t *fb) {
+static int bpe_uni_ws_end(const bpe_model_t *m, uint8_t nm, const bpe_encode_opts_t *o, int chk, const uint8_t *t, int64_t i, int64_t step0,
+                          uint8_t k0, int64_t n, uint8_t sp, uint8_t nl, int64_t *we, int64_t *ni, int32_t *tid, uint8_t *fb) {
     int64_t last_nl = k0 == nl ? i + step0 : -1, last_c = i, j = i + step0, wlen = 0; int32_t wid = -1;
     while (j < n) {
         int ar = bpe_try_added(m, o, chk, t, j, n, &wid, &wlen);
@@ -222,6 +227,7 @@ static inline int bpe_uni_ws_end(const bpe_model_t *m, uint8_t nm, const bpe_enc
     else { if (j < n && last_c > i) j = last_c; *we = *ni = j; }
     return 0;
 }
+#endif
 static inline int bpe_emit_checked(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *s, const uint8_t *t, int64_t i, int64_t we, const uint8_t *re, int32_t tid, uint8_t *fb) {
     if (__builtin_expect(we - i > BPE_MAX_WORD_SYMS, 0)) { *fb = BPE_FB_WORD_TOO_LONG; return 1; }
     if (bpe_emit_word(m, w, s, t + i, we - i, re) != 0) return -1;
@@ -303,7 +309,7 @@ BPE_CROSS_UNIT int bpe_lex_qwen2_unicode(const bpe_model_t *m, bpe_worker_t *w, 
 #endif
 #endif
 
-#if BPE_FAMILY_O200K || BPE_FAMILY_TEKKEN
+#if BPE_FAMILY_ANY_CASED
 #if BPE_UNIT_HOLDS(5) || BPE_UNIT_HOLDS(6) || BPE_UNIT_HOLDS(7)
 static inline int64_t bpe_cased_ascii_word_end(const uint8_t *cls, const uint8_t *t, int64_t i, int64_t n, int o200k) {
     uint8_t c = t[i], k = cls[c]; int64_t j;
@@ -349,8 +355,8 @@ BPE_CROSS_UNIT int bpe_lex_o200k_ascii_plain(const bpe_model_t *m, bpe_worker_t 
 BPE_CROSS_UNIT int bpe_lex_tekken_ascii_plain(const bpe_model_t *m, bpe_worker_t *w, bpe_row_sink_t *s, const uint8_t *t, int64_t n, uint8_t *fb) { return bpe_lex_cased_ascii_impl(m, w, s, t, n, 0, fb); }
 #endif
 #endif
-#if BPE_UNIT_HOLDS(6) || BPE_UNIT_HOLDS(7)
-static inline int bpe_o200k_match_uw(const bpe_model_t *m, uint8_t nm, const uint8_t *t, int64_t start, int64_t n, int alt2, int o200k, int64_t *end, uint8_t *fberr) {
+#if (BPE_FAMILY_O200K && BPE_UNIT_HOLDS(6)) || (BPE_FAMILY_TEKKEN && BPE_UNIT_HOLDS(7))
+static int bpe_o200k_match_uw(const bpe_model_t *m, uint8_t nm, const uint8_t *t, int64_t start, int64_t n, int alt2, int o200k, int64_t *end, uint8_t *fberr) {
     int64_t j = start, last_uw = -1, step = 0; uint8_t kj = 0; int peek = 0;
     while (j < n) {
         uint8_t err = bpe_decode_utf8_cls(m, nm, t, j, n, &step, &kj);
@@ -504,7 +510,8 @@ bpe_model_t *bpe_model_create_ex(const int32_t *byte_ids, const int32_t *ml, con
                                  const uint8_t *s1, const uint8_t *s2, uint32_t n_blocks, int32_t has_nfc, int32_t pattern, int32_t ignore_merges) {
     if (!byte_ids || n_merges < 0 || n_added < 0 || !s1 || !s2 || !n_blocks ||
         (pattern != BPE_PATTERN_QWEN2 && pattern != BPE_PATTERN_O200K && pattern != BPE_PATTERN_TEKKEN) ||
-        (pattern == BPE_PATTERN_QWEN2 ? !BPE_FAMILY_QWEN2 : pattern == BPE_PATTERN_O200K ? !BPE_FAMILY_O200K : !BPE_FAMILY_TEKKEN) ||
+        (pattern == BPE_PATTERN_QWEN2 ? !BPE_FAMILY_QWEN2 :
+         pattern == BPE_PATTERN_O200K ? !BPE_FAMILY_O200K : !BPE_FAMILY_TEKKEN) ||
         (n_merges > 0 && (!ml || !mr || !mo)) || (n_added > 0 && (!ao || !ai))) return NULL;
     for (uint32_t i = 0; i < BPE_U16_STAGE1_SIZE; i++) if ((uint32_t)s1[i] >= n_blocks) return NULL;
     if (pattern == BPE_PATTERN_QWEN2) {

@@ -4,14 +4,22 @@
 #ifndef GEMMA_UNITS
 #define GEMMA_UNITS 0
 #endif
+#ifndef GEMMA_SPLIT_HOT
+#define GEMMA_SPLIT_HOT 0
+#endif
 #define GEMMA_UNIT_HOLDS(u) (GEMMA_UNITS == 0 || ((GEMMA_UNITS >> (u)) & 1))
+#define GEMMA_IN_SCAN (GEMMA_UNIT_HOLDS(1))
+#define GEMMA_IN_UNI (GEMMA_SPLIT_HOT ? GEMMA_UNIT_HOLDS(5) : GEMMA_UNIT_HOLDS(1))
+#define GEMMA_IN_MERGE (GEMMA_SPLIT_HOT ? GEMMA_UNIT_HOLDS(6) : GEMMA_UNIT_HOLDS(1))
 #if GEMMA_UNITS == 0
 #define GEMMA_CROSS_UNIT static
 #else
 #define GEMMA_CROSS_UNIT __attribute__((visibility("hidden")))
 #endif
-#if GEMMA_UNIT_HOLDS(1)
+#if GEMMA_IN_SCAN
 #define BPE_RT_NEED_SCAN
+#endif
+#if GEMMA_IN_MERGE
 #define BPE_RT_NEED_MERGE
 #endif
 #if GEMMA_UNIT_HOLDS(2)
@@ -42,26 +50,50 @@ typedef struct { bpe_l1_slot_t cache[BPE_L1_CACHE_SLOTS]; gemma_l2_slot_t cache1
 void gemma_model_free(gemma_model_t *m);
 GEMMA_CROSS_UNIT int gemma_is_self_ascii_token(const void *, bpe_merge_scratch_t *, const uint8_t *, int64_t, int32_t);
 GEMMA_CROSS_UNIT int gemma_encode_one_row(const void *, void *, bpe_row_sink_t *, const uint8_t *, int64_t, const bpe_encode_opts_t *, uint8_t *);
+#if GEMMA_SPLIT_HOT
+GEMMA_CROSS_UNIT int gemma_merge_piece(const gemma_model_t *, gemma_worker_t *, bpe_row_sink_t *, const uint8_t *, int64_t, const int32_t *, int32_t *, int32_t, int32_t *);
+GEMMA_CROSS_UNIT int gemma_encode_segment_unicode(const gemma_model_t *, gemma_worker_t *, bpe_row_sink_t *, const uint8_t *, int64_t, uint8_t *);
+#define GEMMA_DO_MERGE(m, w, s, syms, p, n, ct, cm, cn) gemma_merge_piece(m, w, s, p, n, syms, ct, cm, cn)
+#define GEMMA_UNI_DECL GEMMA_CROSS_UNIT
+#else
+#define GEMMA_DO_MERGE(m, w, s, syms, p, n, ct, cm, cn) bpe_merge_core(&(m)->merges, &(w)->scratch, s, (m)->ascii_init_id, syms, p, n, GEMMA_LINEAR_MERGE_MAX, ct, cm, cn)
+#define GEMMA_UNI_DECL static
+#endif
 
-#if GEMMA_UNIT_HOLDS(1)
-static inline int32_t gemma_find_char_vocab(const gemma_model_t *m, uint32_t cp) {
-    for (uint64_t h = bpe_mix64((uint64_t)cp) & m->char_mask;; h = (h + 1u) & m->char_mask) {
-        if (m->char_vocab[h].cp == cp) return m->char_vocab[h].id;
-        if (!m->char_vocab[h].cp) return -1;
-    }
+#if GEMMA_IN_MERGE
+GEMMA_CROSS_UNIT int gemma_is_self_ascii_token(const void *ctx, bpe_merge_scratch_t *sc, const uint8_t *p, int64_t n, int32_t id) {
+    const gemma_model_t *m = (const gemma_model_t *)ctx;
+    for (int64_t i = 0; i < n; i++) if (p[i] >= 0x80u) return 0;
+    return bpe_is_self_bytes(&m->merges, sc, m->ascii_init_id, p, n, id, GEMMA_LINEAR_MERGE_MAX);
 }
-static inline uint8_t gemma_sym_flag(const gemma_model_t *m, int32_t sym) { return (uint64_t)(uint32_t)sym < (uint64_t)m->ra_bits ? m->sym_flags[sym] : 0u; }
-static inline int gemma_ensure_seg_syms(gemma_worker_t *w, int64_t need) { return bpe_grow((void **)&w->seg_syms, &w->seg_syms_cap, need, 256, 4u) ? BPE_ERR_NOMEM : BPE_OK; }
+#if GEMMA_SPLIT_HOT
+GEMMA_CROSS_UNIT int gemma_merge_piece(const gemma_model_t *m, gemma_worker_t *w, bpe_row_sink_t *sink, const uint8_t *p, int64_t n,
+                                       const int32_t *syms, int32_t *ct, int32_t cmax, int32_t *cn) {
+    return bpe_merge_core(&m->merges, &w->scratch, sink, m->ascii_init_id, syms, p, n, GEMMA_LINEAR_MERGE_MAX, ct, cmax, cn);
+}
+#endif
+#endif
+
+#if GEMMA_IN_SCAN || GEMMA_IN_UNI
 static inline void gemma_l2_store(gemma_l2_slot_t *s0, uint64_t k0, uint64_t k1, int64_t len, const int32_t *toks, int32_t ntok) {
     s0->key0 = k0; s0->key1 = k1; s0->toks[0] = toks[0];
     if (ntok >= 2) s0->toks[1] = toks[1];
     if (ntok == 3) s0->toks[2] = toks[2];
     s0->len = (uint8_t)len; s0->ntok = (uint8_t)ntok;
 }
-GEMMA_CROSS_UNIT int gemma_is_self_ascii_token(const void *ctx, bpe_merge_scratch_t *sc, const uint8_t *p, int64_t n, int32_t id) {
-    const gemma_model_t *m = (const gemma_model_t *)ctx;
-    for (int64_t i = 0; i < n; i++) if (p[i] >= 0x80u) return 0;
-    return bpe_is_self_bytes(&m->merges, sc, m->ascii_init_id, p, n, id, GEMMA_LINEAR_MERGE_MAX);
+static int gemma_emit_piece_long(const gemma_model_t *m, gemma_worker_t *w, bpe_row_sink_t *sink, const uint8_t *p, int64_t blen, const uint8_t *end, const int32_t *syms, int64_t n) {
+    if (__builtin_expect(blen > BPE_L1_KEY_MAX && blen <= GEMMA_L2_KEY_MAX, 1)) {
+        uint64_t k0 = bpe_load_key8(p, 8, end), k1 = bpe_load_key8(p + 8, blen - 8, end), h2 = bpe_hash_u128(k0, k1, (uint32_t)blen);
+        gemma_l2_slot_t *s0 = &w->cache16[h2 & GEMMA_L2_CACHE_MASK];
+        if (__builtin_expect(s0->len == (uint8_t)blen && s0->key0 == k0 && s0->key1 == k1, 1)) return bpe_sink_push_small(sink, s0->toks, s0->ntok);
+        if (!syms) { int32_t id = bpe_vocab_find_ext(&m->vocab, k0, k1, h2, p, blen); if (id >= 0) { gemma_l2_store(s0, k0, k1, blen, &id, 1); return bpe_sink_push1(sink, id); } }
+        int32_t ct[3], cn = 0;
+        if (GEMMA_DO_MERGE(m, w, sink, syms, p, n, ct, 3, &cn) != 0) return -1;
+        if (cn >= 1 && cn <= 3) gemma_l2_store(s0, k0, k1, blen, ct, cn);
+        return 0;
+    }
+    if (!syms && blen <= BPE_VOCAB_MAX_KEY_LEN) { int32_t id = bpe_vocab_find_ext(&m->vocab, 0, 0, bpe_hash_bytes_long(p, blen), p, blen); if (id >= 0) return bpe_sink_push1(sink, id); }
+    return GEMMA_DO_MERGE(m, w, sink, syms, p, n, NULL, 0, NULL);
 }
 static inline int gemma_emit_piece(const gemma_model_t *m, gemma_worker_t *w, bpe_row_sink_t *sink, const uint8_t *p, int64_t blen, const uint8_t *end, const int32_t *syms, int64_t slen) {
     if (syms && slen == 1) return bpe_sink_push1(sink, syms[0]);
@@ -75,22 +107,11 @@ static inline int gemma_emit_piece(const gemma_model_t *m, gemma_worker_t *w, bp
             if (id >= 0) { if (bpe_l1_can_pack(1, &id)) { l1->packed_key = key; l1->payload = bpe_l1_pack((uint32_t)blen, 1, &id); } return bpe_sink_push1(sink, id); }
         }
         int32_t ct[3], cn = 0;
-        if (bpe_merge_core(&m->merges, &w->scratch, sink, m->ascii_init_id, syms, p, n, GEMMA_LINEAR_MERGE_MAX, ct, 3, &cn) != 0) return -1;
+        if (GEMMA_DO_MERGE(m, w, sink, syms, p, n, ct, 3, &cn) != 0) return -1;
         if (bpe_l1_can_pack(cn, ct)) { l1->packed_key = key; l1->payload = bpe_l1_pack((uint32_t)blen, cn, ct); }
         return 0;
     }
-    if (__builtin_expect(blen > BPE_L1_KEY_MAX && blen <= GEMMA_L2_KEY_MAX, 1)) {
-        uint64_t k0 = bpe_load_key8(p, 8, end), k1 = bpe_load_key8(p + 8, blen - 8, end), h2 = bpe_hash_u128(k0, k1, (uint32_t)blen);
-        gemma_l2_slot_t *s0 = &w->cache16[h2 & GEMMA_L2_CACHE_MASK];
-        if (__builtin_expect(s0->len == (uint8_t)blen && s0->key0 == k0 && s0->key1 == k1, 1)) return bpe_sink_push_small(sink, s0->toks, s0->ntok);
-        if (!syms) { int32_t id = bpe_vocab_find_ext(&m->vocab, k0, k1, h2, p, blen); if (id >= 0) { gemma_l2_store(s0, k0, k1, blen, &id, 1); return bpe_sink_push1(sink, id); } }
-        int32_t ct[3], cn = 0;
-        if (bpe_merge_core(&m->merges, &w->scratch, sink, m->ascii_init_id, syms, p, n, GEMMA_LINEAR_MERGE_MAX, ct, 3, &cn) != 0) return -1;
-        if (cn >= 1 && cn <= 3) gemma_l2_store(s0, k0, k1, blen, ct, cn);
-        return 0;
-    }
-    if (!syms && blen <= BPE_VOCAB_MAX_KEY_LEN) { int32_t id = bpe_vocab_find_ext(&m->vocab, 0, 0, bpe_hash_bytes_long(p, blen), p, blen); if (id >= 0) return bpe_sink_push1(sink, id); }
-    return bpe_merge_core(&m->merges, &w->scratch, sink, m->ascii_init_id, syms, p, n, GEMMA_LINEAR_MERGE_MAX, NULL, 0, NULL);
+    return gemma_emit_piece_long(m, w, sink, p, blen, end, syms, n);
 }
 #if BPE_HAVE_X86_SIMD
 #define GEMMA_SPLAT16(c) {c,c,c,c,c,c,c,c,c,c,c,c,c,c,c,c}
@@ -121,7 +142,23 @@ static inline int gemma_emit_ascii_checked(const gemma_model_t *m, gemma_worker_
     if (__builtin_expect(plen > BPE_MAX_WORD_SYMS, 0)) { *fb = BPE_FB_WORD_TOO_LONG; return 1; }
     return gemma_emit_piece(m, w, s, p, plen, end, NULL, 0);
 }
-static inline int gemma_flush_checked(const gemma_model_t *m, gemma_worker_t *w, bpe_row_sink_t *s, const uint8_t *p, int64_t blen, const uint8_t *end, int64_t slen, uint8_t *fb) {
+#endif
+
+#if GEMMA_IN_UNI
+static inline int32_t gemma_find_char_vocab(const gemma_model_t *m, uint32_t cp) {
+    for (uint64_t h = bpe_mix64((uint64_t)cp) & m->char_mask;; h = (h + 1u) & m->char_mask) {
+        if (m->char_vocab[h].cp == cp) return m->char_vocab[h].id;
+        if (!m->char_vocab[h].cp) return -1;
+    }
+}
+static inline uint8_t gemma_sym_flag(const gemma_model_t *m, int32_t sym) { return (uint64_t)(uint32_t)sym < (uint64_t)m->ra_bits ? m->sym_flags[sym] : 0u; }
+static inline int gemma_ensure_seg_syms(gemma_worker_t *w, int64_t need) {
+    if (need <= w->seg_syms_cap) return BPE_OK;
+    int64_t c = w->seg_syms_cap ? w->seg_syms_cap : 256; while (c < need) c *= 2;
+    int32_t *nb = (int32_t *)realloc(w->seg_syms, (size_t)c * 4u); if (!nb) return BPE_ERR_NOMEM;
+    w->seg_syms = nb; w->seg_syms_cap = c; return BPE_OK;
+}
+static int gemma_flush_checked(const gemma_model_t *m, gemma_worker_t *w, bpe_row_sink_t *s, const uint8_t *p, int64_t blen, const uint8_t *end, int64_t slen, uint8_t *fb) {
     if (__builtin_expect(slen > BPE_MAX_WORD_SYMS, 0)) { *fb = BPE_FB_WORD_TOO_LONG; return 1; }
     return gemma_emit_piece(m, w, s, p, blen, end, w->seg_syms, slen);
 }
@@ -132,16 +169,7 @@ static inline int gemma_decode_nonascii(const gemma_model_t *m, const uint8_t *s
     else { for (int64_t b = 0; b < *st; b++) cur[b] = m->byte_fb_ids[seg[pos + b]]; *nc = (int32_t)*st; }
     return 0;
 }
-static int gemma_encode_segment_ascii(const gemma_model_t *m, gemma_worker_t *w, bpe_row_sink_t *s, const uint8_t *seg, int64_t len, uint8_t *fb) {
-    const uint8_t *end = seg + len, *cm = m->ascii_can_merge;
-    for (int64_t i = 0, j; i < len; i = j) {
-        uint8_t prev = seg[i]; j = gemma_scan_fast_lower_run(m, seg, i, len, &prev);
-        while (j < len && cm[((uint32_t)prev << 7) | seg[j]]) prev = seg[j++];
-        int rc = gemma_emit_ascii_checked(m, w, s, seg + i, j - i, prev, end, fb); if (__builtin_expect(rc != 0, 0)) return rc;
-    }
-    return 0;
-}
-static int gemma_encode_segment_unicode(const gemma_model_t *m, gemma_worker_t *w, bpe_row_sink_t *s, const uint8_t *seg, int64_t len, uint8_t *fb) {
+GEMMA_UNI_DECL int gemma_encode_segment_unicode(const gemma_model_t *m, gemma_worker_t *w, bpe_row_sink_t *s, const uint8_t *seg, int64_t len, uint8_t *fb) {
     const uint8_t *end = seg + len, *cm = m->ascii_can_merge;
     int64_t sym_len = 0, pstart = 0; int32_t prev_sym = -1; int prev_ascii = 0; uint8_t prev_ab = 0;
     for (int64_t pos = 0; pos < len;) {
@@ -193,6 +221,18 @@ static int gemma_encode_segment_unicode(const gemma_model_t *m, gemma_worker_t *
         prev_sym = cur[nc - 1]; prev_ascii = 0; pos += step;
     }
     return sym_len > 0 ? gemma_flush_checked(m, w, s, seg + pstart, len - pstart, end, sym_len, fb) : 0;
+}
+#endif
+
+#if GEMMA_IN_SCAN
+static int gemma_encode_segment_ascii(const gemma_model_t *m, gemma_worker_t *w, bpe_row_sink_t *s, const uint8_t *seg, int64_t len, uint8_t *fb) {
+    const uint8_t *end = seg + len, *cm = m->ascii_can_merge;
+    for (int64_t i = 0, j; i < len; i = j) {
+        uint8_t prev = seg[i]; j = gemma_scan_fast_lower_run(m, seg, i, len, &prev);
+        while (j < len && cm[((uint32_t)prev << 7) | seg[j]]) prev = seg[j++];
+        int rc = gemma_emit_ascii_checked(m, w, s, seg + i, j - i, prev, end, fb); if (__builtin_expect(rc != 0, 0)) return rc;
+    }
+    return 0;
 }
 static inline int gemma_encode_seg(const gemma_model_t *m, gemma_worker_t *w, bpe_row_sink_t *s, const uint8_t *seg, int64_t len, int ascii, uint8_t *fb) {
     return len <= 0 ? 0 : (ascii ? gemma_encode_segment_ascii(m, w, s, seg, len, fb) : gemma_encode_segment_unicode(m, w, s, seg, len, fb));

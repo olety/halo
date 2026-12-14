@@ -13,7 +13,7 @@ import numpy as np
 import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
-from halo.env import BPE_MODEL_JSON, DP_COLD_COLLAPSE, GEMMA_SPM_BPE, env_flag
+from halo.env import BPE_MODEL_JSON, DATA_PROCESSING_FAST, GEMMA_SPM_BPE, env_flag
 from halo.hardware import available_cpu_count
 from halo.model_loading.bpe_model_json import (
     ParsedBpeModel,
@@ -36,7 +36,6 @@ from halo.model_loading.native_build import (
     build_error_reason,
     column_rows,
     encode_rust_rows,
-    find_native_bundle,
     pack_added_tokens,
     peek_tokenizer_json_fields,
     row_texts,
@@ -56,6 +55,14 @@ _SIGNATURES = {
     "gemma_encode_chunks": "i:pipppi",
 }
 _UNITS = tuple((f"-DGEMMA_UNITS={1 << u}",) for u in (1, 2, 3, 4))
+_FAST_UNITS = (
+    ("-O1", "-DGEMMA_UNITS=2"),
+    ("-O0", "-DGEMMA_UNITS=4"),
+    ("-O1", "-DGEMMA_UNITS=8"),
+    ("-O1", "-DGEMMA_UNITS=16"),
+    ("-O1", "-DGEMMA_UNITS=32"),
+    ("-O1", "-DGEMMA_UNITS=64"),
+)
 
 
 def _leaves_text_whole(pre: dict | None) -> bool:
@@ -150,15 +157,18 @@ def _encoder_tables(spec: dict, model: ParsedBpeModel) -> dict:
 
 
 def start_gemma_spm_compile() -> concurrent.futures.Future:
-    """Starts compiling the 4-unit Gemma SPM C encoder at ``-O1 -pipe`` once per process."""
-    if env_flag(DP_COLD_COLLAPSE, default=True) and (bundled := find_native_bundle("gemma_spm_bpe")) is not None:
-        return bundled
+    """Starts compiling the Gemma SPM C encoder in parallel units once per process."""
+    if env_flag(DATA_PROCESSING_FAST, default=False):
+        return start_c_library_compile(
+            "gemma_spm_bpe", [_SOURCE], ("-pipe", _INCLUDE_FLAG, "-DGEMMA_SPLIT_HOT=1"), _FAST_UNITS
+        )
     return start_c_library_compile("gemma_spm_bpe", [_SOURCE], ("-O1", "-pipe", _INCLUDE_FLAG), _UNITS)
 
 
-def start_gemma_spm_compile_for(tokenizer_json: Path) -> bool:
+def start_gemma_spm_compile_for(tokenizer_json: Path, *, fields: dict | None = None) -> bool:
     """Starts compiling ``gemma_spm_bpe.c`` (and ``bpe_model_json.c``) if ``tokenizer_json`` has Gemma 4's shape."""
-    fields = peek_tokenizer_json_fields(tokenizer_json, ("normalizer", "pre_tokenizer"))
+    if fields is None:
+        fields = peek_tokenizer_json_fields(tokenizer_json, ("normalizer", "pre_tokenizer"))
     if (
         fields is None
         or fields["normalizer"] != _NORMALIZER

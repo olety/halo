@@ -6,6 +6,7 @@ import contextlib
 import ctypes
 import itertools
 import json
+import mmap
 import os
 import re
 import shutil
@@ -19,18 +20,17 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 
+from halo.env import DATA_PROCESSING_FAST, ENCODER_HUGE_PAGES, env_flag
+
 COMPACT_ID_MAX = (1 << 20) - 2
 COMPACT_RANK_MAX = (1 << 24) - 2
 _HUGE_PAGE_BYTES = 2 << 20
 _RANGES_PER_THREAD, _RANGE_BYTES = 4, 1 << 30
 _STATUS_NO_MEMORY = -2
 _LINK_FLAGS = ("-shared", "--build-id", "--eh-frame-hdr", "--hash-style=gnu", "-z", "relro")
-_FAST_LINK_FLAGS = ("-shared",)
-_FAST_COMPILE_FLAGS = ("-pipe", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables", "-fno-ident")
 _libgcc_archives: dict[str, str] = {}
 _libgcc_lock = threading.Lock()
 _compiles: dict[tuple, concurrent.futures.Future] = {}
-_bundles: dict[str, concurrent.futures.Future] = {}
 _compiles_lock = threading.Lock()
 _CTYPES = {
     "v": None,
@@ -78,10 +78,15 @@ def build_error_reason(source_name: str, exc: BaseException) -> str:
 
 
 def start_c_library_compile(
-    name: str, sources: Sequence[Path], flags: Sequence[str] = ("-O3",), units: Sequence[Sequence[str]] = ()
+    name: str,
+    sources: Sequence[Path],
+    flags: Sequence[str] = ("-O3",),
+    units: Sequence[Sequence[str]] = (),
+    *,
+    needs_libgcc: bool = True,
 ) -> concurrent.futures.Future:
     """Compiles ``sources`` into shared library ``name`` on a daemon thread, cached once per process."""
-    key = (name, tuple(map(str, sources)), tuple(flags), tuple(tuple(unit) for unit in units))
+    key = (name, tuple(map(str, sources)), tuple(flags), tuple(tuple(unit) for unit in units), bool(needs_libgcc))
     with _compiles_lock:
         if (compiled := _compiles.get(key)) is None:
             compiled = _compiles[key] = concurrent.futures.Future()
@@ -99,56 +104,10 @@ def _run_compile(
     sources: tuple[str, ...],
     flags: tuple[str, ...],
     units: tuple[tuple[str, ...], ...],
+    needs_libgcc: bool,
 ) -> None:
     try:
-        compiled.set_result(_compile_library(name, sources, flags, units))
-    except (OSError, subprocess.CalledProcessError) as exc:
-        compiled.set_exception(exc)
-    except Exception as exc:
-        compiled.set_exception(OSError(f"the compile of {name} failed ({exc!r})"))
-
-
-def register_native_bundle(roles: Sequence[str], compiled: concurrent.futures.Future) -> None:
-    """Registers ``compiled`` as the bundle serving each role name in ``roles``."""
-    with _compiles_lock:
-        for role in roles:
-            _bundles[role] = compiled
-
-
-def find_native_bundle(role: str) -> concurrent.futures.Future | None:
-    """Returns the registered bundle future serving ``role``, or ``None``."""
-    with _compiles_lock:
-        return _bundles.get(role)
-
-
-def start_c_bundle_compile(
-    name: str,
-    unit_specs: Sequence[tuple[Path, Sequence[str]]],
-    *,
-    need_libgcc: bool = True,
-) -> concurrent.futures.Future:
-    """Compiles ``unit_specs`` ``(source, flags)`` in parallel and links one shared library, cached per process."""
-    specs = tuple((str(source), tuple(flags)) for source, flags in unit_specs)
-    key = ("bundle", name, specs, bool(need_libgcc))
-    with _compiles_lock:
-        if (compiled := _compiles.get(key)) is None:
-            compiled = _compiles[key] = concurrent.futures.Future()
-            try:
-                args = (compiled, name, specs, bool(need_libgcc))
-                threading.Thread(target=_run_bundle_compile, args=args, name=f"{name}-compile", daemon=True).start()
-            except RuntimeError as exc:
-                compiled.set_exception(OSError(f"the compile thread of {name} did not start ({exc})"))
-        return compiled
-
-
-def _run_bundle_compile(
-    compiled: concurrent.futures.Future,
-    name: str,
-    specs: tuple[tuple[str, tuple[str, ...]], ...],
-    need_libgcc: bool,
-) -> None:
-    try:
-        compiled.set_result(_compile_bundle(name, specs, need_libgcc))
+        compiled.set_result(_compile_library(name, sources, flags, units, needs_libgcc=needs_libgcc))
     except (OSError, subprocess.CalledProcessError) as exc:
         compiled.set_exception(exc)
     except Exception as exc:
@@ -161,29 +120,18 @@ def _forget_unfinished_compiles() -> None:
     _libgcc_lock = threading.Lock()
     for key in [k for k, f in _compiles.items() if not f.done()]:
         del _compiles[key]
-    for role in [r for r, f in _bundles.items() if not f.done()]:
-        del _bundles[role]
 
 
 os.register_at_fork(after_in_child=_forget_unfinished_compiles)
 
 
-def _compile_bundle(name: str, specs: tuple[tuple[str, tuple[str, ...]], ...], need_libgcc: bool) -> ctypes.CDLL:
-    compiler = shutil.which("cc") or shutil.which("gcc")
-    if compiler is None:
-        raise OSError("no C compiler (cc or gcc) on PATH")
-    with tempfile.TemporaryDirectory(prefix=f"halo-{name}-") as directory:
-        target = str(Path(directory) / f"{name}.so")
-        objects = [str(Path(directory) / f"{name}-{i}.o") for i in range(len(specs))]
-        _run_at_once(
-            [compiler, *_FAST_COMPILE_FLAGS, *flags, "-c", "-fPIC", "-std=c11", "-pthread", "-o", obj, src]
-            for (src, flags), obj in zip(specs, objects, strict=True)
-        )
-        return link_shared_library(compiler, objects, target, need_libgcc=need_libgcc, fast=True)
-
-
 def _compile_library(
-    name: str, sources: tuple[str, ...], flags: tuple[str, ...], units: tuple[tuple[str, ...], ...]
+    name: str,
+    sources: tuple[str, ...],
+    flags: tuple[str, ...],
+    units: tuple[tuple[str, ...], ...],
+    *,
+    needs_libgcc: bool = True,
 ) -> ctypes.CDLL:
     compiler = shutil.which("cc") or shutil.which("gcc")
     if compiler is None:
@@ -195,21 +143,25 @@ def _compile_library(
             [compiler, *flags, *unit, "-c", "-fPIC", "-std=c11", "-pthread", "-o", obj, *sources]
             for unit, obj in zip(units or [()], objects, strict=True)
         )
-        return link_shared_library(compiler, objects, target)
+        return link_shared_library(compiler, objects, target, needs_libgcc=needs_libgcc)
 
 
 def link_shared_library(
-    compiler: str, objects: Sequence[str], target: str, *, need_libgcc: bool = True, fast: bool = False
+    compiler: str, objects: Sequence[str], target: str, *, needs_libgcc: bool = True
 ) -> ctypes.CDLL:
-    """Links ``objects`` via ``ld`` + ``libgcc.a`` when available (faster than the compiler driver), else ``compiler``."""
+    """Links ``objects`` via ``ld`` (+ ``libgcc.a`` when needed), else falls back to ``compiler``."""
     linker = shutil.which("ld")
-    archive = _libgcc_archive(compiler) if need_libgcc else ""
-    link_flags = _FAST_LINK_FLAGS if fast else _LINK_FLAGS
-    if linker is not None and archive is not None:
-        ld_cmd = [linker, *link_flags, "-o", target, *objects, *([archive] if archive else ())]
-        if subprocess.run(ld_cmd, capture_output=True).returncode == 0:
-            with contextlib.suppress(OSError):
-                return ctypes.CDLL(target)
+    archive = _libgcc_archive(compiler) if needs_libgcc else ""
+    if (
+        linker is not None
+        and archive is not None
+        and subprocess.run(
+            [linker, *_LINK_FLAGS, "-o", target, *objects, *([archive] if archive else ())], capture_output=True
+        ).returncode
+        == 0
+    ):
+        with contextlib.suppress(OSError):
+            return ctypes.CDLL(target)
     cmd = [compiler, "-shared", "-pthread", "-o", target, *objects]
     subprocess.run(cmd, check=True, capture_output=True, text=True, errors="replace")
     return ctypes.CDLL(target)
@@ -255,20 +207,36 @@ def row_ranges(sizes: np.ndarray, threads: int, per_thread: int = 4, max_bytes: 
 
 def column_rows(column: pa.Array | pa.ChunkedArray) -> tuple[np.ndarray, list[pa.Array]]:
     """Non-null, non-empty string views ``(ptr, len)`` into ``column`` chunks, plus those chunks kept alive."""
-    chunks = (pa.chunked_array([column]) if isinstance(column, pa.Array) else column).cast(pa.large_string()).chunks
+    chunked = pa.chunked_array([column]) if isinstance(column, pa.Array) else column
+    if env_flag(DATA_PROCESSING_FAST, default=False) and (
+        pa.types.is_string(chunked.type) or pa.types.is_large_string(chunked.type)
+    ):
+        chunks = chunked.chunks
+        off_dtype = np.int64 if pa.types.is_large_string(chunked.type) else np.int32
+    else:
+        chunks = chunked.cast(pa.large_string()).chunks
+        off_dtype = np.int64
     parts = []
     for chunk in chunks:
         _, offsets_buf, data = chunk.buffers()
         if not len(chunk) or data is None:
             continue
-        offsets = np.frombuffer(offsets_buf, np.int64)[chunk.offset : chunk.offset + len(chunk) + 1]
-        keep = offsets[1:] > offsets[:-1]
+        offsets = np.frombuffer(offsets_buf, off_dtype)[chunk.offset : chunk.offset + len(chunk) + 1]
+        lengths = offsets[1:] - offsets[:-1]
+        keep = lengths > 0
         if chunk.null_count:
             keep &= chunk.is_valid().to_numpy(zero_copy_only=False)
-        part = np.empty((int(keep.sum()), 2), np.int64)
-        part[:, 0], part[:, 1] = data.address + offsets[:-1][keep], (offsets[1:] - offsets[:-1])[keep]
+        if keep.all():
+            part = np.empty((len(lengths), 2), np.int64)
+            part[:, 0], part[:, 1] = data.address + offsets[:-1].astype(np.int64, copy=False), lengths
+        else:
+            part = np.empty((int(keep.sum()), 2), np.int64)
+            part[:, 0] = data.address + offsets[:-1][keep].astype(np.int64, copy=False)
+            part[:, 1] = lengths[keep]
         parts.append(part)
-    return (np.concatenate(parts) if parts else np.empty((0, 2), np.int64)), chunks
+    if not parts:
+        return np.empty((0, 2), np.int64), chunks
+    return (parts[0] if len(parts) == 1 else np.concatenate(parts)), chunks
 
 
 def row_texts(rows: np.ndarray) -> list[str]:
@@ -277,9 +245,23 @@ def row_texts(rows: np.ndarray) -> list[str]:
 
 
 def id_buffer(count: int) -> np.ndarray:
-    """Uninitialised int32 buffer; >= 2 MiB uses Arrow's mimalloc pool to avoid THP compaction stalls."""
+    """Uninitialised int32 buffer; >= 2 MiB uses MADV_HUGEPAGE if opted in, else Arrow's mimalloc pool."""
     if 4 * count < _HUGE_PAGE_BYTES:
         return np.empty(count, np.int32)
+    if env_flag(ENCODER_HUGE_PAGES, default=False):
+        advice = getattr(mmap, "MADV_HUGEPAGE", None)
+        if advice is not None:
+            try:
+                region = mmap.mmap(
+                    -1, 4 * count + _HUGE_PAGE_BYTES, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+                )
+            except OSError:
+                region = None
+            if region is not None:
+                start = -np.frombuffer(region, np.uint8, 1).ctypes.data % _HUGE_PAGE_BYTES
+                with contextlib.suppress(OSError):
+                    region.madvise(advice, start, 4 * count)
+                return np.frombuffer(region, np.int32, count, start)
     return np.frombuffer(pa.allocate_buffer(4 * count), np.int32, count)
 
 

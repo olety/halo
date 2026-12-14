@@ -1,4 +1,15 @@
-/* Exact BFD sequence packer with vectored Arrow IPC stream emission (HALO_PACK_VECTOR_SINK). */
+/* Exact BFD sequence packer with vectored Arrow IPC stream emission (HALO_PACK_VECTOR_SINK).
+ * VP_UNITS bitmask (0 = whole file): unit 1 (1<<1) I/O + driver, unit 2 (1<<2) BFD planner (header-free). */
+#ifndef VP_UNITS
+#define VP_UNITS 0
+#endif
+#define VP_UNIT_HOLDS(u) (VP_UNITS == 0 || ((VP_UNITS >> (u)) & 1))
+#if VP_UNITS == 0
+#define VP_CROSS_UNIT static
+#else
+#define VP_CROSS_UNIT __attribute__((visibility("hidden")))
+#endif
+#if VP_UNIT_HOLDS(1) || !defined(__GNUC__) || defined(VP_USE_STD_HEADERS)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -11,9 +22,22 @@
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
-
 #ifndef IOV_MAX
 #define IOV_MAX 1024
+#endif
+#else
+typedef __SIZE_TYPE__ size_t;
+typedef __UINT8_TYPE__ uint8_t;
+typedef __INT32_TYPE__ int32_t;
+typedef __INT64_TYPE__ int64_t;
+typedef __UINT64_TYPE__ uint64_t;
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+void *calloc(size_t, size_t) __attribute__((__nothrow__, __leaf__, __malloc__));
+void *realloc(void *, size_t) __attribute__((__nothrow__, __leaf__));
+void free(void *) __attribute__((__nothrow__, __leaf__));
+#define memset __builtin_memset
 #endif
 #define IPC_ALIGNMENT 64
 
@@ -57,6 +81,12 @@ typedef struct {
     int32_t *buf; /* 7 contiguous cap-length arrays: tok_len, doc_cnt, doc_head, doc_tail, next_q, doc_next, sorted */
 } vp_plan_t;
 
+VP_CROSS_UNIT int bfd_init(vp_bfd_t *s, int32_t seq_length);
+VP_CROSS_UNIT void bfd_free(vp_bfd_t *s);
+VP_CROSS_UNIT int plan_ensure(vp_plan_t *p, int32_t need);
+VP_CROSS_UNIT void plan_bfd_batch(vp_bfd_t *s, vp_plan_t *p, const vp_span_t *spans, int32_t n_docs);
+
+#if VP_UNIT_HOLDS(1)
 static inline int64_t align_up(int64_t n, int64_t a) { return (n + a - 1) & ~(a - 1); }
 
 static inline int64_t read_off(const vp_chunk_t *c, int64_t idx) {
@@ -152,8 +182,10 @@ static int write_all_buf(int fd, const uint8_t *p, size_t n) {
     }
     return 0;
 }
+#endif
 
-static int bfd_init(vp_bfd_t *s, int32_t seq_length) {
+#if VP_UNIT_HOLDS(2)
+VP_CROSS_UNIT int bfd_init(vp_bfd_t *s, int32_t seq_length) {
     s->seq_length = seq_length;
     s->n_words = (seq_length + 64) / 64;
     s->n_sum = (s->n_words + 63) / 64;
@@ -167,7 +199,7 @@ static int bfd_init(vp_bfd_t *s, int32_t seq_length) {
     return 0;
 }
 
-static void bfd_free(vp_bfd_t *s) {
+VP_CROSS_UNIT void bfd_free(vp_bfd_t *s) {
     free(s->bits);
     free(s->counts);
 }
@@ -204,7 +236,7 @@ static inline int32_t bs_search(const vp_bfd_t *s, int32_t v) {
     return s->seq_length;
 }
 
-static int plan_ensure(vp_plan_t *p, int32_t need) {
+VP_CROSS_UNIT int plan_ensure(vp_plan_t *p, int32_t need) {
     if (need <= p->cap) return 0;
     int32_t cap = p->cap ? p->cap : 1024;
     while (cap < need) cap *= 2;
@@ -215,7 +247,7 @@ static int plan_ensure(vp_plan_t *p, int32_t need) {
     return 0;
 }
 
-static void plan_bfd_batch(vp_bfd_t *s, vp_plan_t *p, const vp_span_t *spans, int32_t n_docs) {
+VP_CROSS_UNIT void plan_bfd_batch(vp_bfd_t *s, vp_plan_t *p, const vp_span_t *spans, int32_t n_docs) {
     int32_t L = s->seq_length, cap = p->cap;
     p->n_bins = 0;
     if (n_docs == 0) return;
@@ -274,7 +306,9 @@ static void plan_bfd_batch(vp_bfd_t *s, vp_plan_t *p, const vp_span_t *spans, in
     }
     p->n_bins = n_bins;
 }
+#endif
 
+#if VP_UNIT_HOLDS(1)
 static int flush_record_batch(
     int fd, int64_t *cur_off, int32_t ow, int32_t vw, int64_t rows, int64_t toks, int64_t docs,
     const void *tok_off, const int32_t *doc_off32, const void *seq_lens,
@@ -466,11 +500,7 @@ static void *shard_worker(void *arg) {
     if (!eos_written && write_all_buf(fd, EOS, 8) < 0) { task->status = -3; task->err_no = errno; goto cleanup; }
     if (close(fd) < 0) { fd = -1; task->status = -4; task->err_no = errno; goto cleanup; }
     fd = -1;
-    if (strcmp(task->partial_path, task->final_path) != 0 && rename(task->partial_path, task->final_path) < 0) {
-        task->status = -5;
-        task->err_no = errno;
-        goto cleanup;
-    }
+    if (rename(task->partial_path, task->final_path) < 0) { task->status = -5; task->err_no = errno; goto cleanup; }
     task->out_rows = shard_rows;
     task->out_tokens = shard_toks;
     task->status = 0;
@@ -511,3 +541,4 @@ int vector_pack_run(vp_job_t *job) {
     free(args);
     return rc;
 }
+#endif

@@ -173,7 +173,9 @@ TEXT_BAKE_ONE_CALL = "HALO_TEXT_BAKE_ONE_CALL"
 ARTIFACT_HARDLINKS = "HALO_ARTIFACT_HARDLINKS"
 PACK_POOL = "HALO_PACK_POOL"
 PACK_VECTOR_SINK = "HALO_PACK_VECTOR_SINK"
-DP_COLD_COLLAPSE = "HALO_DP_COLD_COLLAPSE"
+# Default-off CPU16 data-processing fast path and opt-in huge-page encoder buffers (``0``/unset = stock 2cc33e2f).
+DATA_PROCESSING_FAST = "HALO_DATA_PROCESSING_FAST"
+ENCODER_HUGE_PAGES = "HALO_ENCODER_HUGE_PAGES"
 
 
 # Toolkit scratch only (HF caches follow HF_HOME); ``or`` stops an exported-empty value resolving against the cwd.

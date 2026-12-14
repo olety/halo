@@ -1,15 +1,39 @@
 /* bpe_model_json.c: strict JSON reader for a BPE tokenizer's "vocab" and "merges".
  * Single-pass top-level scan descends into "model", decodes vocab & merges on 2 threads, maps merges across n_threads. */
 #define _POSIX_C_SOURCE 200809L
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 #ifndef BMJ_UNITS
 #define BMJ_UNITS 0
 #endif
 #define BMJ_UNIT_HOLDS(u) (BMJ_UNITS == 0 || ((BMJ_UNITS >> (u)) & 1))
+#if defined(__GNUC__) && !defined(BMJ_USE_STD_HEADERS) && !BMJ_UNIT_HOLDS(1) && !BMJ_UNIT_HOLDS(2)
+typedef __SIZE_TYPE__ size_t;
+typedef __UINT8_TYPE__ uint8_t;
+typedef __INT32_TYPE__ int32_t;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __INT64_TYPE__ int64_t;
+typedef __UINT64_TYPE__ uint64_t;
+#define INT64_MAX __INT64_MAX__
+#define UINT64_MAX __UINT64_MAX__
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+void *malloc(size_t) __attribute__((__nothrow__, __leaf__, __malloc__));
+void *calloc(size_t, size_t) __attribute__((__nothrow__, __leaf__, __malloc__));
+void *realloc(void *, size_t) __attribute__((__nothrow__, __leaf__));
+void free(void *) __attribute__((__nothrow__, __leaf__));
+#define memcpy __builtin_memcpy
+#define memmove __builtin_memmove
+#define memset __builtin_memset
+#define memcmp __builtin_memcmp
+#define strlen __builtin_strlen
+#define memchr __builtin_memchr
+#else
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #if BMJ_UNIT_HOLDS(1) || BMJ_UNIT_HOLDS(2)
 #include <pthread.h>
+#endif
 #endif
 #if BMJ_UNITS == 0
 #define BMJ_CROSS_UNIT static

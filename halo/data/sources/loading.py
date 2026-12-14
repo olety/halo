@@ -39,7 +39,7 @@ from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS
-from halo.env import PARQUET_IN_MEMORY, env_flag
+from halo.env import DATA_PROCESSING_FAST, PARQUET_IN_MEMORY, env_flag
 from halo.hardware import available_cpu_count, available_memory_bytes
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
@@ -127,11 +127,16 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
 def load_parquet_in_memory(path: str, *, columns: Sequence[str] | None = None) -> DatasetDict | None:
     """COLLECTIVE: read a local plain-column Parquet file into memory when it fits ``_IN_MEMORY_PARQUET_SHARE``."""
     source_type, _bucket, key = parse_dataset_source(path)
-    local, budget, selected = "", None, None
+    local, budget, selected, opened = "", None, None, None
     on = env_flag(PARQUET_IN_MEMORY, default=True)
     if on and source_type == "local" and data_file_builder(key) == "parquet" and os.path.isfile(key):
-        metadata, stat = pq.read_metadata(key), os.stat(key)
-        arrow_schema = metadata.schema.to_arrow_schema()
+        stat = os.stat(key)
+        if env_flag(DATA_PROCESSING_FAST, default=False):
+            opened = pq.ParquetFile(key, memory_map=True)
+            metadata, arrow_schema = opened.metadata, opened.schema_arrow
+        else:
+            metadata = pq.read_metadata(key)
+            arrow_schema = metadata.schema.to_arrow_schema()
         names = arrow_schema.names
         if (
             columns is not None
@@ -170,7 +175,7 @@ def load_parquet_in_memory(path: str, *, columns: Sequence[str] | None = None) -
     if is_global_main_process():
         logger.info(f"Loading dataset from local file: {key}")
     try:
-        table = read_parquet_table(key, available_cpu_count(), budget, columns=selected)
+        table = read_parquet_table(key, available_cpu_count(), budget, columns=selected, parquet=opened)
     except DecodedPastBound as exc:
         table = None
         logger.info(f"Loading {key} through datasets, not in memory: {exc}.")

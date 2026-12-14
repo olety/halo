@@ -2,6 +2,45 @@
  * Units opt into sections via BPE_RT_NEED_{SCAN,MERGE,MODEL_BUILD,VOCAB_BUILD,DISPATCH,ATOMIC}. */
 #ifndef HALO_BPE_RUNTIME_H
 #define HALO_BPE_RUNTIME_H
+#if defined(__GNUC__) && !defined(BPE_RT_USE_STD_HEADERS) && !defined(BPE_RT_NEED_VOCAB_BUILD) && !defined(BPE_RT_NEED_DISPATCH)
+#if defined(BPE_RT_NEED_ATOMIC)
+#include <stdatomic.h>
+#endif
+typedef __SIZE_TYPE__ size_t;
+typedef __INT8_TYPE__ int8_t;
+typedef __UINT8_TYPE__ uint8_t;
+typedef __INT16_TYPE__ int16_t;
+typedef __UINT16_TYPE__ uint16_t;
+typedef __INT32_TYPE__ int32_t;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __INT64_TYPE__ int64_t;
+typedef __UINT64_TYPE__ uint64_t;
+#ifndef INT32_MAX
+#define INT32_MAX __INT32_MAX__
+#endif
+#ifndef UINT16_MAX
+#define UINT16_MAX __UINT16_MAX__
+#endif
+#ifndef UINT32_MAX
+#define UINT32_MAX __UINT32_MAX__
+#endif
+#ifndef UINT64_MAX
+#define UINT64_MAX __UINT64_MAX__
+#endif
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+void *malloc(size_t) __attribute__((__nothrow__, __leaf__, __malloc__));
+void *calloc(size_t, size_t) __attribute__((__nothrow__, __leaf__, __malloc__));
+void *realloc(void *, size_t) __attribute__((__nothrow__, __leaf__));
+void free(void *) __attribute__((__nothrow__, __leaf__));
+int posix_memalign(void **, size_t, size_t) __attribute__((__nothrow__, __leaf__));
+void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
+void *memchr(const void *, int, size_t) __attribute__((__nothrow__, __leaf__, __pure__));
+#define memcpy __builtin_memcpy
+#define memset __builtin_memset
+#define memcmp __builtin_memcmp
+#else
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -11,6 +50,7 @@
 #endif
 #if defined(BPE_RT_NEED_DISPATCH) || defined(BPE_RT_NEED_ATOMIC)
 #include <stdatomic.h>
+#endif
 #endif
 _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "little-endian host required");
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))

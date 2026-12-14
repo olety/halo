@@ -10,43 +10,25 @@ import json
 import logging
 import os
 import subprocess
-from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
-from datasets import Dataset, DatasetInfo, Features, config
+from datasets import Dataset, DatasetInfo, Features
+from datasets import config as datasets_config
 from datasets.utils.py_utils import asdict
 
-from halo.env import DP_COLD_COLLAPSE, PACK_VECTOR_SINK, env_flag
-from halo.model_loading.native_build import (
-    bind_library,
-    build_error_reason,
-    c_fields,
-    find_native_bundle,
-    start_c_library_compile,
-)
+from halo.env import DATA_PROCESSING_FAST, PACK_VECTOR_SINK, env_flag, env_str
+from halo.model_loading.native_build import bind_library, build_error_reason, c_fields, start_c_library_compile
 
 logger = logging.getLogger(__name__)
 _SOURCE = Path(__file__).with_suffix(".c")
+_FAST_UNITS = (("-DVP_UNITS=2",), ("-DVP_UNITS=4",))
 _SIGNATURES = {"vector_pack_run": "i:p"}
 _STRATEGIES = {"bfd": 0, "bfd_split": 1}
 _MAX_SEQ_LENGTH = 65_536
 _EOS_MARKER = b"\xff\xff\xff\xff\x00\x00\x00\x00"
 _schema_cache: dict[tuple[str, pa.DataType], tuple[bytes, dict]] = {}
-
-
-@dataclass(frozen=True)
-class DirectPackedSplit:
-    """A packed split whose Arrow shards, ``state.json``, and ``dataset_info.json`` were written directly to disk."""
-
-    path: str
-    split: str
-    num_rows: int
-
-    def __len__(self) -> int:
-        return self.num_rows
 
 
 class _ChunkDesc(ctypes.Structure):
@@ -87,6 +69,7 @@ def _build_schema_msg_and_info(field: pa.Field) -> tuple[bytes, dict]:
     seq_len_type = pa.int64() if pa.types.is_large_list(field.type) else pa.int32()
     schema = pa.schema([pa.field(field.name, field.type), pa.field("seq_lengths", pa.list_(seq_len_type))])
     info = asdict(DatasetInfo(features=Features.from_arrow_schema(schema)))
+    sorted_info = {k: info[k] for k in sorted(info)}
     schema = schema.with_metadata({"huggingface": json.dumps({"info": {"features": info["features"]}})})
     sink = pa.BufferOutputStream()
     with pa.ipc.new_stream(sink, schema):
@@ -94,9 +77,9 @@ def _build_schema_msg_and_info(field: pa.Field) -> tuple[bytes, dict]:
     raw = sink.getvalue().to_pybytes()
     if not raw.endswith(_EOS_MARKER):
         raise RuntimeError("pyarrow.ipc.new_stream did not terminate its empty stream with the IPC EOS marker")
-    result = (raw[: -len(_EOS_MARKER)], info)
-    _schema_cache[cache_key] = result
-    return result
+    built = (raw[: -len(_EOS_MARKER)], sorted_info)
+    _schema_cache[cache_key] = built
+    return built
 
 
 def _build_schema_msg(field: pa.Field) -> bytes:
@@ -108,24 +91,21 @@ def _balanced_batch_bounds(
 ) -> list[int] | None:
     n_batches = -(-len(column) // batch_rows)
     groups = min(n_batches, max(1, workers))
-    weights = np.zeros(n_batches, dtype=np.int64)
-    row_start = 0
-    for chunk in column.chunks:
-        if not len(chunk):
-            continue
-        off_dtype = np.int64 if pa.types.is_large_list(chunk.type) else np.int32
-        offsets = np.frombuffer(chunk.buffers()[1], dtype=off_dtype)[chunk.offset : chunk.offset + len(chunk) + 1]
-        lens = np.diff(offsets)
-        if not split_overflow:
-            lens = np.minimum(lens, seq_length)
-        batch = row_start // batch_rows
-        pos = 0
-        while pos < len(lens):
-            stop = min((batch + 1) * batch_rows - row_start, len(lens))
-            weights[batch] += int(lens[pos:stop].sum())
-            pos = stop
-            batch += 1
-        row_start += len(chunk)
+    parts = [
+        np.diff(
+            np.frombuffer(
+                chunk.buffers()[1], dtype=np.int64 if pa.types.is_large_list(chunk.type) else np.int32
+            )[chunk.offset : chunk.offset + len(chunk) + 1]
+        )
+        for chunk in column.chunks
+        if len(chunk)
+    ]
+    if not parts:
+        return None
+    lens = parts[0] if len(parts) == 1 else np.concatenate(parts)
+    if not split_overflow:
+        lens = np.minimum(lens, seq_length)
+    weights = np.add.reduceat(lens.astype(np.int64, copy=False), np.arange(0, len(lens), batch_rows))
     # TRL's _pack_bfd raises on an all-empty 1,000-row batch; fall back so error behavior matches.
     if not np.all(weights > 0):
         return None
@@ -160,16 +140,21 @@ def _build_chunk_descriptors(column: pa.ChunkedArray) -> tuple[ctypes.Array, lis
 
 
 def is_vector_pack_sink_enabled() -> bool:
-    """Whether ``HALO_PACK_VECTOR_SINK`` is enabled (off by default, or on under ``HALO_DP_COLD_COLLAPSE``)."""
-    return env_flag(PACK_VECTOR_SINK, default=env_flag(DP_COLD_COLLAPSE, default=True))
+    """Whether ``HALO_PACK_VECTOR_SINK`` is enabled (off by default unless ``HALO_DATA_PROCESSING_FAST`` is on)."""
+    raw = env_str(PACK_VECTOR_SINK)
+    if raw is not None and raw.strip():
+        return env_flag(PACK_VECTOR_SINK, default=False)
+    return env_flag(DATA_PROCESSING_FAST, default=False)
 
 
 def start_vector_pack_sink_compile() -> concurrent.futures.Future | None:
     """Start compiling ``vector_pack_sink.c`` on a background thread when ``HALO_PACK_VECTOR_SINK`` is on."""
     if not is_vector_pack_sink_enabled():
         return None
-    if env_flag(DP_COLD_COLLAPSE, default=True) and (bundled := find_native_bundle("vector_pack_sink")) is not None:
-        return bundled
+    if env_flag(DATA_PROCESSING_FAST, default=False):
+        return start_c_library_compile(
+            "vector_pack_sink", [_SOURCE], ("-O1", "-pipe"), _FAST_UNITS, needs_libgcc=False
+        )
     return start_c_library_compile("vector_pack_sink", [_SOURCE], ("-O1", "-pipe"))
 
 
@@ -181,10 +166,6 @@ def pack_documents_to_vector_sink(
     stem: str,
     workers: int,
     batch_rows: int,
-    *,
-    skip_partial: bool = False,
-    create_folder: bool = False,
-    on_start: Callable[[], None] | None = None,
 ) -> list[tuple[str, int]] | None:
     """Pack single-column ``documents`` into Arrow IPC shards via C BFD + ``writev``; returns None if ineligible."""
     if strategy not in _STRATEGIES or not (1 <= seq_length <= _MAX_SEQ_LENGTH) or documents._indices is not None:
@@ -210,10 +191,6 @@ def pack_documents_to_vector_sink(
     bounds = _balanced_batch_bounds(column, batch_rows, workers, seq_length, bool(split_overflow))
     if bounds is None:
         return None
-    if on_start is not None:
-        on_start()
-    if create_folder:
-        os.makedirs(folder, exist_ok=True)
     schema_msg = _build_schema_msg(field)
     descs, keepalive = _build_chunk_descriptors(column)
     n_tasks = len(bounds) - 1
@@ -222,7 +199,7 @@ def pack_documents_to_vector_sink(
     pid = os.getpid()
     for index in range(n_tasks):
         final = os.path.join(folder, f"{stem}-{index:05d}-of-{n_tasks:05d}.arrow")
-        partial = final if skip_partial else f"{final}.{pid}.partial"
+        partial = f"{final}.{pid}.partial"
         partial_b, final_b = os.fsencode(partial), os.fsencode(final)
         paths.append((partial, final, partial_b, final_b))
         tasks[index] = _ShardTask(bounds[index], bounds[index + 1], partial_b, final_b)
@@ -258,57 +235,41 @@ def pack_documents_to_vector_sink(
         del keepalive
 
 
-def pack_documents_to_staged_dir(
+def pack_documents_to_artifact_split(
     documents: Dataset,
     seq_length: int,
     strategy: str,
-    target_dir: str,
-    split: str,
+    split_dir: str,
     workers: int,
     batch_rows: int,
-    *,
-    on_start: Callable[[], None] | None = None,
-) -> DirectPackedSplit | None:
-    """Packs ``documents`` straight into ``target_dir`` as a ``save_to_disk`` split, skipping open/concat/hardlink."""
-    written = pack_documents_to_vector_sink(
-        documents,
-        seq_length,
-        strategy,
-        target_dir,
-        "data",
-        workers,
-        batch_rows,
-        skip_partial=True,
-        create_folder=True,
-        on_start=on_start,
-    )
+) -> int | None:
+    """Pack ``documents`` directly into ``split_dir`` as a ``load_from_disk`` split (zero double-open/hardlink)."""
+    os.makedirs(split_dir, exist_ok=True)
+    written = pack_documents_to_vector_sink(documents, seq_length, strategy, split_dir, "data", workers, batch_rows)
     if written is None:
         return None
-    field = documents.data.table.schema.field(0)
-    _, info = _build_schema_msg_and_info(field)
     names = [os.path.basename(path) for path, _ in written]
-    total_rows = sum(rows for _, rows in written)
-    fingerprint = hashlib.md5(f"{documents._fingerprint}|{strategy}|{seq_length}|{total_rows}".encode()).hexdigest()
-    source_format = documents.format
-    fmt_type = source_format["type"]
+    _, info_dict = _build_schema_msg_and_info(documents.data.table.schema.field(0))
+    src_fmt = documents.format
+    fp = hashlib.md5(f"{documents._fingerprint}|vsink|{strategy}|{seq_length}".encode()).hexdigest()[:16]
     fmt_cols = (
         None
-        if fmt_type is None and not source_format["output_all_columns"]
-        else [*source_format["columns"], "seq_lengths"]
+        if src_fmt["type"] is None and not src_fmt["output_all_columns"]
+        else [*src_fmt["columns"], "seq_lengths"]
     )
     state = {
         "_data_files": [{"filename": name} for name in names],
-        "_fingerprint": fingerprint,
+        "_fingerprint": fp,
         "_format_columns": fmt_cols,
-        "_format_kwargs": source_format["format_kwargs"],
-        "_format_type": fmt_type,
-        "_output_all_columns": source_format["output_all_columns"],
+        "_format_kwargs": src_fmt["format_kwargs"],
+        "_format_type": src_fmt["type"],
+        "_output_all_columns": src_fmt["output_all_columns"],
         "_split": None,
     }
-    Path(target_dir, config.DATASET_STATE_JSON_FILENAME).write_text(
+    Path(split_dir, datasets_config.DATASET_STATE_JSON_FILENAME).write_text(
         json.dumps(state, indent=2, sort_keys=True), encoding="utf-8"
     )
-    Path(target_dir, config.DATASET_INFO_FILENAME).write_text(
-        json.dumps({k: info[k] for k in sorted(info)}, indent=2), encoding="utf-8"
+    Path(split_dir, datasets_config.DATASET_INFO_FILENAME).write_text(
+        json.dumps(info_dict, indent=2), encoding="utf-8"
     )
-    return DirectPackedSplit(path=target_dir, split=split, num_rows=total_rows)
+    return sum(rows for _, rows in written)

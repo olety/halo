@@ -50,7 +50,7 @@ from halo.data.vlm_render import (
     resolve_image_token_ids,
     run_vlm_processor,
 )
-from halo.env import DP_COLD_COLLAPSE, TEXT_BAKE_ONE_CALL, env_flag
+from halo.env import DATA_PROCESSING_FAST, TEXT_BAKE_ONE_CALL, env_flag
 from halo.hardware import available_memory_bytes
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.byte_level_bpe import (
@@ -280,33 +280,25 @@ def _one_call_reason(dataset: Dataset, config: PreprocessingConfig, tokenizer: P
     column = dataset.data.column(text_field)
     if not (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
         return f"its column {text_field!r} holds {column.type}, not strings"
-    if env_flag(DP_COLD_COLLAPSE, default=True) and column.null_count == 0:
-        text_bytes = 0
+    if env_flag(DATA_PROCESSING_FAST, default=False) and column.null_count == 0:
+        off_dtype = np.int64 if pa.types.is_large_string(column.type) else np.int32
+        text_bytes, max_len = 0, 0
         for chunk in column.chunks:
             if not len(chunk):
                 continue
-            off_dtype = np.int64 if pa.types.is_large_string(chunk.type) else np.int32
-            offs = np.frombuffer(chunk.buffers()[1], dtype=off_dtype)
-            text_bytes += int(offs[chunk.offset + len(chunk)]) - int(offs[chunk.offset])
-        if not text_bytes:
-            return "it holds no text"
-        if 3 * text_bytes + eos >= _ONE_CALL_BOUND:
-            max_len = 0
-            for chunk in column.chunks:
-                if not len(chunk):
-                    continue
-                off_dtype = np.int64 if pa.types.is_large_string(chunk.type) else np.int32
-                offs = np.frombuffer(chunk.buffers()[1], dtype=off_dtype)[chunk.offset : chunk.offset + len(chunk) + 1]
-                max_len = max(max_len, int(np.diff(offs).max()))
-            if 3 * max_len + eos >= _ONE_CALL_BOUND:
-                return "a text and its EOS id may reach 2**31 ids"
+            offsets = np.frombuffer(chunk.buffers()[1], off_dtype)[chunk.offset : chunk.offset + len(chunk) + 1]
+            span = int(offsets[-1]) - int(offsets[0])
+            text_bytes += span
+            if span > max_len:
+                max_len = max(max_len, int((offsets[1:] - offsets[:-1]).max()))
     else:
         lengths = pc.binary_length(column)
         text_bytes = pc.sum(lengths).as_py() or 0
-        if not text_bytes:
-            return "it holds no text"
-        if 3 * pc.max(lengths).as_py() + eos >= _ONE_CALL_BOUND:
-            return "a text and its EOS id may reach 2**31 ids"
+        max_len = pc.max(lengths).as_py() if text_bytes else 0
+    if not text_bytes:
+        return "it holds no text"
+    if 3 * max_len + eos >= _ONE_CALL_BOUND:
+        return "a text and its EOS id may reach 2**31 ids"
     reserved = 4 * (text_bytes + eos * len(column)) + _ONE_CALL_ROW_BYTES * len(column)
     available = available_memory_bytes()
     if available is not None and reserved > _ONE_CALL_MEMORY_SHARE * available:
@@ -323,6 +315,7 @@ def _bake_in_one_call(
     split_name: str,
     keep_rows_in_memory: bool = False,
     allocate: Callable[[int, type], np.ndarray] | None = None,
+    *,
     include_attention_mask: bool = True,
 ) -> Dataset:
     knobs = {
@@ -382,7 +375,14 @@ def tokenize_dataset(
     one_call = text and rank_consensus(encoder is not None and reason is None).all_ok
     if one_call:
         tokenized = _bake_in_one_call(
-            dataset, tokenizer, encoder, config, split_name, keep_rows_in_memory, allocate, include_attention_mask
+            dataset,
+            tokenizer,
+            encoder,
+            config,
+            split_name,
+            keep_rows_in_memory,
+            allocate,
+            include_attention_mask=include_attention_mask,
         )
     else:
         join_byte_level_bpe_prebuilds()

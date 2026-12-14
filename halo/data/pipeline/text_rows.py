@@ -195,13 +195,16 @@ def build_text_row_features(value_types: dict[str, str]) -> Features:
     return Features({name: List(Value(dtype)) for name, dtype in value_types.items()})
 
 
-def _text_rows_table(pieces: list[tuple[np.ndarray, np.ndarray]], value_types: dict[str, str]) -> pa.Table:
-    schema = build_text_row_features(value_types).arrow_schema
+def _text_rows_table(
+    pieces: list[tuple[np.ndarray, np.ndarray]], value_types: dict[str, str], *, include_attention_mask: bool = True
+) -> pa.Table:
+    active_types = value_types if include_attention_mask else {"input_ids": value_types["input_ids"]}
+    schema = build_text_row_features(active_types).arrow_schema
     id_type = schema.field("input_ids").type
     chunks = [
         pa.ListArray.from_arrays(pa.array(at, pa.int32()), pa.array(ids, id_type.value_type)) for ids, at in pieces
     ]
-    if "attention_mask" not in value_types:
+    if not include_attention_mask:
         return pa.Table.from_arrays([pa.chunked_array(chunks, id_type)], schema=schema)
     ones = pa.array(
         np.ones(max((len(chunk.values) for chunk in chunks), default=0), np.dtype(value_types["attention_mask"]))
@@ -222,14 +225,17 @@ def bake_text_rows(
     truncate: bool,
     threads: int,
     allocate: Callable[[int, type], np.ndarray] | None = None,
+    *,
     include_attention_mask: bool = True,
 ) -> Dataset:
     """Encode ``dataset[text_field]`` in one native threaded call directly over its Arrow buffers."""
     eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
     cap = max_length - len(eos) if truncate else None
     pieces = byte_level_bpe_encoder.encode_column(dataset.data.column(text_field), eos, cap, threads, allocate)
-    value_types = TEXT_ROW_VALUE_TYPES if include_attention_mask else {"input_ids": TEXT_ROW_VALUE_TYPES["input_ids"]}
-    table = _text_rows_table(pieces, value_types)
-    info = DatasetInfo(features=build_text_row_features(value_types))
+    active_types = TEXT_ROW_VALUE_TYPES if include_attention_mask else {"input_ids": TEXT_ROW_VALUE_TYPES["input_ids"]}
+    table = _text_rows_table(pieces, TEXT_ROW_VALUE_TYPES, include_attention_mask=include_attention_mask)
+    info = DatasetInfo(features=build_text_row_features(active_types))
     key = f"{dataset._fingerprint}|{byte_level_bpe_encoder.identity}|{text_field}|{eos}|{cap}"
+    if not include_attention_mask:
+        key += "|no_mask"
     return Dataset(table, info=info, fingerprint=hashlib.md5(key.encode()).hexdigest())

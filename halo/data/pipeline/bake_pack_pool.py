@@ -35,9 +35,8 @@ from halo.data.pipeline.coordinated_map import (
 )
 from halo.data.pipeline.map_cache_key import packed_cache_file_name, stamp_cache_key
 from halo.data.pipeline.vector_pack_sink import (
-    DirectPackedSplit,
     is_vector_pack_sink_enabled,
-    pack_documents_to_staged_dir,
+    pack_documents_to_artifact_split,
     pack_documents_to_vector_sink,
     start_vector_pack_sink_compile,
 )
@@ -410,36 +409,25 @@ def _pack_split_vector_sink(
 
 
 def pack_split_direct(
-    dataset: Dataset,
-    seq_length: int,
-    strategy: str,
-    split: str,
-    num_proc: int,
-    target_dir: str,
-) -> DirectPackedSplit | None:
-    """Packs ``dataset`` directly into ``target_dir`` via the vector sink when eligible, else returns ``None``."""
+    dataset: Dataset, seq_length: int, strategy: str, split: str, num_proc: int, split_dir: str
+) -> int | None:
+    """Pack ``dataset`` straight into ``split_dir`` via the vector sink; returns row count or None on fallback."""
     if not (is_vector_pack_sink_enabled() and len(dataset) and strategy in ("bfd", "bfd_split")):
         return None
     documents = pack_documents(dataset)
     label = f"[packing the {split} split] Main (rank {get_global_rank()})"
+    logger.info(f"{label}...")
     try:
-        direct = pack_documents_to_staged_dir(
-            documents,
-            seq_length,
-            strategy,
-            target_dir,
-            split,
-            num_proc,
-            _PACK_BATCH_ROWS,
-            on_start=lambda: logger.info(f"{label}..."),
+        total_rows = pack_documents_to_artifact_split(
+            documents, seq_length, strategy, split_dir, num_proc, _PACK_BATCH_ROWS
         )
     except Exception as error:
         logger.warning(f"The direct vector pack sink failed; the {split} split packs on the fallback path: {error}")
         return None
-    if direct is None:
+    if total_rows is None:
         return None
     logger.info(f"{label} completed")
-    return direct
+    return total_rows
 
 
 def pack_split(

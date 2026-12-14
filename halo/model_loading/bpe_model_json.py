@@ -12,8 +12,8 @@ from pathlib import Path
 
 import numpy as np
 
-from halo.env import BPE_MODEL_JSON, DP_COLD_COLLAPSE, env_flag
-from halo.model_loading.native_build import bind_library, c_fields, find_native_bundle, start_c_library_compile
+from halo.env import BPE_MODEL_JSON, DATA_PROCESSING_FAST, env_flag
+from halo.model_loading.native_build import bind_library, c_fields, start_c_library_compile
 
 _SOURCE = Path(__file__).with_suffix(".c")
 _READ, _NO_MEMORY = 0, -1
@@ -46,9 +46,8 @@ class ParsedBpeModel:
 
 def start_bpe_model_json_compile() -> concurrent.futures.Future:
     """Starts compiling the 4-unit C JSON reader at ``-O1 -pipe`` once per process."""
-    if env_flag(DP_COLD_COLLAPSE, default=True) and (bundled := find_native_bundle("bpe_model_json")) is not None:
-        return bundled
-    return start_c_library_compile("bpe_model_json", [_SOURCE], ("-O1", "-pipe"), _UNITS)
+    needs_libgcc = not env_flag(DATA_PROCESSING_FAST, default=False)
+    return start_c_library_compile("bpe_model_json", [_SOURCE], ("-O1", "-pipe"), _UNITS, needs_libgcc=needs_libgcc)
 
 
 def parse_bpe_model(serialized: str, threads: int) -> ParsedBpeModel:
@@ -102,13 +101,11 @@ class _Reading:
     def array(self, address: int, dtype: type, count: int) -> np.ndarray:
         if not count:
             return np.zeros(0, dtype)
-        raw = (ctypes.c_char * (count * np.dtype(dtype).itemsize)).from_address(address)
-        if env_flag(DP_COLD_COLLAPSE, default=True):
-            weakref.finalize(raw, lambda _owner=self: None).atexit = False
-            view = np.frombuffer(raw, dtype)
-            view.setflags(write=False)
-            return view
-        return np.frombuffer(raw, dtype).copy()
+        buf = (ctypes.c_char * (count * np.dtype(dtype).itemsize)).from_address(address)
+        if env_flag(DATA_PROCESSING_FAST, default=False):
+            buf._halo_owner = self
+            return np.frombuffer(buf, dtype)
+        return np.frombuffer(buf, dtype).copy()
 
 
 def _read(library: ctypes.CDLL, data: bytes, threads: int) -> ParsedBpeModel | None:

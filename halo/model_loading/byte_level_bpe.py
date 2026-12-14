@@ -22,7 +22,7 @@ import pyarrow as pa
 from tokenizers import normalizers
 from transformers import PreTrainedTokenizer
 
-from halo.env import BPE_MODEL_JSON, BYTE_LEVEL_BPE, DP_COLD_COLLAPSE, GEMMA_SPM_BPE, env_flag
+from halo.env import BPE_MODEL_JSON, BYTE_LEVEL_BPE, DATA_PROCESSING_FAST, GEMMA_SPM_BPE, env_flag
 from halo.hardware import available_cpu_count
 from halo.model_loading.bpe_model_json import (
     ParsedBpeModel,
@@ -58,7 +58,6 @@ from halo.model_loading.native_build import (
     build_error_reason,
     column_rows,
     encode_rust_rows,
-    find_native_bundle,
     pack_added_tokens,
     peek_tokenizer_json_fields,
     row_texts,
@@ -70,9 +69,9 @@ from halo.model_loading.tokenizer_backend import encode_text_batches, is_stock_f
 
 logger = logging.getLogger(__name__)
 _SPLIT_PATTERNS = {
-    QWEN2_SPLIT_PATTERN: (0, "qwen2", "qwen2"),
-    O200K_SPLIT_PATTERN: (1, "cased", "o200k"),
-    TEKKEN_SPLIT_PATTERN: (2, "cased", "tekken"),
+    QWEN2_SPLIT_PATTERN: (0, "qwen2"),
+    O200K_SPLIT_PATTERN: (1, "cased"),
+    TEKKEN_SPLIT_PATTERN: (2, "cased"),
 }
 _LONGEST_TOKEN, _STATUS_NO_MEMORY, _FALLBACK_NFC_UNSAFE, _INT32_MAX = 65535, -2, 1, (1 << 31) - 1
 _A_BUILD_FAILED = re.compile(r"\w+\.c did not build \(")
@@ -80,8 +79,15 @@ _SOURCE, _INCLUDE_FLAG = Path(__file__).with_suffix(".c"), f"-I{Path(__file__).p
 _FAMILY_FLAGS = {
     "qwen2": ("-DBPE_FAMILY_QWEN2=1", "-DBPE_FAMILY_CASED=0"),
     "cased": ("-DBPE_FAMILY_QWEN2=0", "-DBPE_FAMILY_CASED=1"),
+    "o200k": ("-DBPE_FAMILY_QWEN2=0", "-DBPE_FAMILY_CASED=0", "-DBPE_FAMILY_O200K=1", "-DBPE_FAMILY_TEKKEN=0"),
+    "tekken": ("-DBPE_FAMILY_QWEN2=0", "-DBPE_FAMILY_CASED=0", "-DBPE_FAMILY_O200K=0", "-DBPE_FAMILY_TEKKEN=1"),
 }
-_FAMILY_UNITS = {"qwen2": ((1,), (2,), (3,), (4,), (8,), (9,)), "cased": ((1,), (2,), (5,), (6,), (7,), (8,), (9,))}
+_FAMILY_UNITS = {
+    "qwen2": ((1,), (2,), (3,), (4,), (8,), (9,)),
+    "cased": ((1,), (2,), (5,), (6,), (7,), (8,), (9,)),
+    "o200k": ((1,), (2,), (5,), (6,), (8,), (9,)),
+    "tekken": ((1,), (2,), (5,), (7,), (8,), (9,)),
+}
 _SIGNATURES = {
     "bpe_model_create_ex": "p:ppppqppppippuiii",
     "bpe_model_build_vocab": "q:ppppqi",
@@ -138,30 +144,35 @@ def _gate(spec: dict, model: ParsedBpeModel) -> str | None:
     return None
 
 
-def start_byte_level_bpe_compile(classes: str, *, variant: str | None = None) -> concurrent.futures.Future:
+def _compile_family(pat: str) -> str:
+    if env_flag(DATA_PROCESSING_FAST, default=False):
+        if pat == O200K_SPLIT_PATTERN:
+            return "o200k"
+        if pat == TEKKEN_SPLIT_PATTERN:
+            return "tekken"
+    return _SPLIT_PATTERNS[pat][1]
+
+
+def start_byte_level_bpe_compile(classes: str) -> concurrent.futures.Future:
     """Starts compiling the family-pruned C encoder in parallel units at ``-O1 -pipe`` once per process."""
-    if env_flag(DP_COLD_COLLAPSE, default=True):
-        for key in (variant, classes):
-            if key and (bundled := find_native_bundle(f"byte_level_bpe:{key}")) is not None:
-                return bundled
     units = [(f"-DBPE_UNITS={functools.reduce(operator.or_, (1 << u for u in g))}",) for g in _FAMILY_UNITS[classes]]
     flags = ("-O1", "-pipe", _INCLUDE_FLAG, *_FAMILY_FLAGS[classes])
     return start_c_library_compile("byte_level_bpe", [_SOURCE], flags, units)
 
 
-def start_byte_level_bpe_compile_for(directory: str) -> None:
+def start_byte_level_bpe_compile_for(directory: str, *, fields: dict | None = None) -> None:
     """Starts compiling the C encoder (and JSON parser) if ``directory/tokenizer.json`` matches a served family."""
     if not env_flag(BYTE_LEVEL_BPE, default=True):
         return
-    fields = peek_tokenizer_json_fields(Path(directory) / "tokenizer.json", ("normalizer", "pre_tokenizer"))
+    if fields is None:
+        fields = peek_tokenizer_json_fields(Path(directory) / "tokenizer.json", ("normalizer", "pre_tokenizer"))
     if (
         fields is None
         or fields["normalizer"] not in (None, {"type": "NFC"})
         or (pat := _split_pattern(fields)) is None
     ):
         return
-    _, classes, variant = _SPLIT_PATTERNS[pat]
-    start_byte_level_bpe_compile(classes, variant=variant)
+    start_byte_level_bpe_compile(_compile_family(pat))
     if env_flag(BPE_MODEL_JSON, default=True):
         start_bpe_model_json_compile()
 
@@ -185,7 +196,7 @@ def _encoder_tables(spec: dict, model: ParsedBpeModel | None = None) -> dict:
     added, settings = spec["added_tokens"], spec["model"]
     ab, ao, ai, af = pack_added_tokens(added, ADDED_FLAGS)
     tokens, token_offsets, token_ids = _token_table(model)
-    pattern, classes, _ = _SPLIT_PATTERNS[_split_pattern(spec)]
+    pattern, classes = _SPLIT_PATTERNS[_split_pattern(spec)]
     return {
         "byte_ids": np.array([model.find(c) for c in _BYTE_CHARACTERS], np.int32),
         "merges": model.merges.astype(np.int32),
@@ -365,8 +376,7 @@ def _build_encoder_from(
         reason = f"{BYTE_LEVEL_BPE} is off"
     if reason is not None:
         return None, reason
-    _, classes, variant = _SPLIT_PATTERNS[_split_pattern(model.spec)]
-    compiled = start_byte_level_bpe_compile(classes, variant=variant)
+    compiled = start_byte_level_bpe_compile(_compile_family(_split_pattern(model.spec)))
     tables = _encoder_tables(model.spec, model)
     ident = identity if identity is not None else hashlib.md5(serialized.encode()).hexdigest()
     try:
@@ -382,13 +392,13 @@ def _build_from_lazy(
         if not (env_flag(BYTE_LEVEL_BPE, default=True) or env_flag(GEMMA_SPM_BPE, default=True)):
             return None, f"{BYTE_LEVEL_BPE} and {GEMMA_SPM_BPE} are off"
         with cyclic_gc_paused():
-            if env_flag(DP_COLD_COLLAPSE, default=True):
+            if env_flag(DATA_PROCESSING_FAST, default=False):
                 digest_box: list[str] = []
-                hasher = threading.Thread(
-                    target=lambda: digest_box.append(hashlib.sha256(raw).hexdigest()),
-                    name="tokenizer-sha256",
-                    daemon=True,
-                )
+
+                def _hash_raw() -> None:
+                    digest_box.append(hashlib.sha256(raw).hexdigest())
+
+                hasher = threading.Thread(target=_hash_raw, name="halo-tokenizer-sha256", daemon=True)
                 hasher.start()
                 try:
                     model = parse_bpe_model_bytes(raw, available_cpu_count())
@@ -396,10 +406,10 @@ def _build_from_lazy(
                     hasher.join()
                 digest = digest_box[0] if digest_box else hashlib.sha256(raw).hexdigest()
                 tokenizer.halo_lazy_set_file_sha256(digest)
-                return _build_encoder_from(tokenizer, None, model, identity=digest)
-            digest = hashlib.sha256(raw).hexdigest()
-            tokenizer.halo_lazy_set_file_sha256(digest)
-            model = parse_bpe_model_bytes(raw, available_cpu_count())
+            else:
+                digest = hashlib.sha256(raw).hexdigest()
+                tokenizer.halo_lazy_set_file_sha256(digest)
+                model = parse_bpe_model_bytes(raw, available_cpu_count())
             return _build_encoder_from(tokenizer, None, model, identity=digest)
     finally:
         with contextlib.suppress(Exception):

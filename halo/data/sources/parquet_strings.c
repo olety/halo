@@ -9,11 +9,30 @@
 #else
 #define PQ_CROSS_UNIT __attribute__((visibility("hidden")))
 #endif
+#if defined(__GNUC__) && !defined(PQ_USE_STD_HEADERS) && !PQ_UNIT_HOLDS(1)
+typedef __SIZE_TYPE__ size_t;
+typedef __INT8_TYPE__ int8_t;
+typedef __UINT8_TYPE__ uint8_t;
+typedef __INT16_TYPE__ int16_t;
+typedef __UINT16_TYPE__ uint16_t;
+typedef __INT32_TYPE__ int32_t;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __INT64_TYPE__ int64_t;
+typedef __UINT64_TYPE__ uint64_t;
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+void *malloc(size_t) __attribute__((__nothrow__, __leaf__, __malloc__));
+void *calloc(size_t, size_t) __attribute__((__nothrow__, __leaf__, __malloc__));
+void *realloc(void *, size_t) __attribute__((__nothrow__, __leaf__));
+void free(void *) __attribute__((__nothrow__, __leaf__));
+#else
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #if PQ_UNIT_HOLDS(1)
 #include <pthread.h>
+#endif
 #endif
 
 #define PQ_MEMCPY  __builtin_memcpy

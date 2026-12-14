@@ -27,7 +27,7 @@ from transformers.models.auto.tokenization_auto import (
     tokenizer_class_from_name,
 )
 
-from halo.env import DP_COLD_COLLAPSE, LAZY_TOKENIZER, env_flag
+from halo.env import DATA_PROCESSING_FAST, LAZY_TOKENIZER, env_flag
 from halo.model_loading.tokenizer_backend import is_stock_fast_tokenizer, is_stock_fast_tokenizer_class
 
 logger = logging.getLogger(__name__)
@@ -169,53 +169,6 @@ def extract_split_pattern(spec: dict) -> str | None:
     return pat if pat in SUPPORTED_SPLIT_PATTERNS else None
 
 
-def _count_unescaped_quotes(buf: bytes, stop: int) -> int:
-    total = buf.count(b'"', 0, stop)
-    if total == 0:
-        return 0
-    escaped, pos = 0, 0
-    while (hit := buf.find(b'\\"', pos, stop)) >= 0:
-        bs = hit
-        while bs > 0 and buf[bs - 1] == 92:
-            bs -= 1
-        if (hit + 1 - bs) & 1:
-            escaped += 1
-        pos = hit + 2
-    return total - escaped
-
-
-def _has_unescaped_pattern(buf: bytes, pattern: re.Pattern[bytes]) -> bool:
-    for match in pattern.finditer(buf):
-        hit = match.start()
-        bs = hit
-        while bs > 0 and buf[bs - 1] == 92:
-            bs -= 1
-        if ((hit - bs) & 1) == 0:
-            return True
-    return False
-
-
-def _vocab_contains_key(vocab_raw: bytes, needle: bytes) -> bool:
-    pat = b'"' + needle + b'"'
-    pos, end = 0, len(vocab_raw)
-    while (hit := vocab_raw.find(pat, pos)) >= 0:
-        bs = hit
-        while bs > 0 and vocab_raw[bs - 1] == 92:
-            bs -= 1
-        if ((hit - bs) & 1) == 0:
-            before = hit - 1
-            while before >= 0 and vocab_raw[before] in (32, 9, 10, 13):
-                before -= 1
-            if before >= 0 and vocab_raw[before] in (123, 44):
-                after = hit + len(pat)
-                while after < end and vocab_raw[after] in (32, 9, 10, 13):
-                    after += 1
-                if after < end and vocab_raw[after] == 58:
-                    return True
-        pos = hit + 1
-    return False
-
-
 def _strip_tokenizer_json_header(raw: bytes) -> tuple[dict, bytes, bytes, int] | None:
     n, head = len(raw), min(len(raw), _HEAD_SCAN_BYTES)
     if (m := _MODEL_OBJ_RE.search(raw, 0, head)) is None or (
@@ -226,27 +179,17 @@ def _strip_tokenizer_json_header(raw: bytes) -> tuple[dict, bytes, bytes, int] |
     if (tail := _TAIL_MERGES_RE.search(raw, max(v_start, n - 64))) is None:
         return None
     mg_end = tail.start() + 1
-    zero_alloc = env_flag(DP_COLD_COLLAPSE, default=True)
     for match in _MERGES_KEY_RE.finditer(raw, v_start):
         mg_start = match.end() - 1
         if mg_start >= mg_end:
             break
         vslice = raw[v_start : match.start()]
-        if zero_alloc:
-            close_rel = vslice.rfind(b"}")
-            if close_rel <= 0 or not _COMMA_WS_RE.fullmatch(vslice[close_rel + 1 :]):
-                continue
-            if (quotes := _count_unescaped_quotes(vslice, close_rel)) & 1:
-                continue
-            vclean_slice = b""
-        else:
-            vclean = vslice.replace(b"\\\\", b"  ").replace(b'\\"', b"  ")
-            close_rel = vclean.rfind(b"}")
-            if close_rel <= 0 or not _COMMA_WS_RE.fullmatch(vslice[close_rel + 1 :]):
-                continue
-            if (quotes := vclean.count(b'"', 0, close_rel)) & 1:
-                continue
-            vclean_slice = vclean[: close_rel + 1]
+        vclean = vslice.replace(b"\\\\", b"  ").replace(b'\\"', b"  ")
+        close_rel = vclean.rfind(b"}")
+        if close_rel <= 0 or not _COMMA_WS_RE.fullmatch(vslice[close_rel + 1 :]):
+            continue
+        if (quotes := vclean.count(b'"', 0, close_rel)) & 1:
+            continue
         v_end = v_start + close_rel + 1
         try:
             spec = json.loads(raw[:v_start] + b"{}" + raw[v_end:mg_start] + b"[]" + raw[mg_end:])
@@ -258,22 +201,61 @@ def _strip_tokenizer_json_header(raw: bytes) -> tuple[dict, bytes, bytes, int] |
             and spec["model"].get("vocab") == {}
             and spec["model"].get("merges") == []
         ):
-            return spec, raw[v_start:v_end], vclean_slice, quotes // 2
+            return spec, raw[v_start:v_end], vclean[: close_rel + 1], quotes // 2
     return None
+
+
+def _find_plain_in_vocab_bytes(vocab_cleaned: bytes, plain: dict[bytes, str]) -> set[str]:
+    by_pfx: dict[bytes, list[bytes]] = {}
+    short: list[bytes] = []
+    for needle in plain:
+        if len(needle) >= 2:
+            by_pfx.setdefault(b'"' + needle[:2], []).append(needle)
+        else:
+            short.append(needle)
+    if len(by_pfx) + len(short) > 32:
+        keys = set(vocab_cleaned.split(b'"')[1::2])
+        return {c for needle, c in plain.items() if needle in keys}
+    hits: list[tuple[int, str]] = []
+    for pfx, group in by_pfx.items():
+        if len(group) == 1:
+            needle = group[0]
+            pat = b'"' + needle + b'"'
+            i = vocab_cleaned.find(pat)
+            while i != -1:
+                hits.append((i + 1, plain[needle]))
+                i = vocab_cleaned.find(pat, i + 1)
+            continue
+        max_len, want = max(len(n) for n in group), set(group)
+        i = vocab_cleaned.find(pfx)
+        while i != -1:
+            q = vocab_cleaned.find(b'"', i + 1, i + 2 + max_len)
+            if q != -1 and (cand := vocab_cleaned[i + 1 : q]) in want:
+                hits.append((i + 1, plain[cand]))
+            i = vocab_cleaned.find(pfx, i + 1)
+    for needle in short:
+        pat = b'"' + needle + b'"'
+        i = vocab_cleaned.find(pat)
+        while i != -1:
+            hits.append((i + 1, plain[needle]))
+            i = vocab_cleaned.find(pat, i + 1)
+    if not hits:
+        return set()
+    hits.sort()
+    out, prev, quotes = set(), 0, 0
+    for pos, content in hits:
+        quotes += vocab_cleaned.count(b'"', prev, pos)
+        prev = pos
+        if quotes & 1:
+            out.add(content)
+    return out
 
 
 def _find_added_in_vocab_bytes(vocab_raw: bytes, vocab_cleaned: bytes, contents: list[str]) -> set[str] | None:
     if not contents:
         return set()
     non_ascii = any(not c.isascii() for c in contents)
-    if not vocab_cleaned:
-        if (b"\\u00" in vocab_raw or b"\\/" in vocab_raw) and _has_unescaped_pattern(
-            vocab_raw, _ASCII_UNICODE_ESCAPE_RE
-        ):
-            return None
-        if non_ascii and b"\\u" in vocab_raw and _has_unescaped_pattern(vocab_raw, _UPPER_HEX_ESCAPE_RE):
-            return None
-    elif _ASCII_UNICODE_ESCAPE_RE.search(vocab_cleaned) or (non_ascii and _UPPER_HEX_ESCAPE_RE.search(vocab_cleaned)):
+    if _ASCII_UNICODE_ESCAPE_RE.search(vocab_cleaned) or (non_ascii and _UPPER_HEX_ESCAPE_RE.search(vocab_cleaned)):
         return None
 
     def needles(s: str) -> set[bytes]:
@@ -281,9 +263,6 @@ def _find_added_in_vocab_bytes(vocab_raw: bytes, vocab_cleaned: bytes, contents:
         if not s.isascii():
             out.add(json.dumps(s, ensure_ascii=True).encode("ascii")[1:-1])
         return out
-
-    if not vocab_cleaned:
-        return {c for c in contents if any(_vocab_contains_key(vocab_raw, needle) for needle in needles(c))}
 
     found: set[str] = set()
     plain: dict[bytes, str] = {}
@@ -295,8 +274,11 @@ def _find_added_in_vocab_bytes(vocab_raw: bytes, vocab_cleaned: bytes, contents:
             for needle in needles(c):
                 plain[needle] = c
     if plain:
-        keys = set(vocab_cleaned.split(b'"')[1::2])
-        found.update(c for needle, c in plain.items() if needle in keys)
+        if env_flag(DATA_PROCESSING_FAST, default=False):
+            found.update(_find_plain_in_vocab_bytes(vocab_cleaned, plain))
+        else:
+            keys = set(vocab_cleaned.split(b'"')[1::2])
+            found.update(c for needle, c in plain.items() if needle in keys)
     if escaped:
         raw_keys, pos = set(), 0
         for idx, part in enumerate(vocab_cleaned.split(b'"')):

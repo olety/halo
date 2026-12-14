@@ -1,7 +1,6 @@
 """The offline preparation tool's run around the bake, behind ``scripts/before_training/prepare_dataset.py``:
 arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
-import concurrent.futures
 import contextlib
 import gc
 import hashlib
@@ -9,8 +8,6 @@ import logging
 import os
 import shutil
 import sys
-import threading
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,18 +22,13 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.bake_pack_pool import bake_pack_pool
-from halo.data.pipeline.vector_pack_sink import is_vector_pack_sink_enabled
 from halo.data.pipeline.coordinated_map import (
     dataset_num_proc_override,
     ensure_cache_dir,
     resolve_map_num_proc,
     scratch_dataset_maps,
 )
-from halo.data.preprocessed.cold_builds import (
-    is_cold_collapse_enabled,
-    is_local_config_known_packable,
-    start_cold_data_bundles,
-)
+from halo.data.pipeline.vector_pack_sink import is_vector_pack_sink_enabled, start_vector_pack_sink_compile
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -45,12 +37,13 @@ from halo.data.sources.parquet_strings import start_parquet_strings_build
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
-from halo.env import GC_PAUSE, env_flag
+from halo.env import DATA_PROCESSING_FAST, GC_PAUSE, env_flag
 from halo.hardware import available_cpu_count
 from halo.model_loading.byte_level_bpe import prebuild_byte_level_bpe_encoder, start_byte_level_bpe_compile_for
 from halo.model_loading.gc_pause import cyclic_gc_paused
 from halo.model_loading.gemma_spm_bpe import start_gemma_spm_compile_for
 from halo.model_loading.lazy_tokenizer import maybe_load_lazy_tokenizer
+from halo.model_loading.native_build import peek_tokenizer_json_fields
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
 logger = logging.getLogger(__name__)
@@ -119,17 +112,40 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
 
+def _start_encoder_compiles(model_name_or_path: str) -> None:
+    tok_json = Path(model_name_or_path) / "tokenizer.json"
+    if env_flag(DATA_PROCESSING_FAST, default=False):
+        fields = peek_tokenizer_json_fields(tok_json, ("normalizer", "pre_tokenizer"))
+        if fields is None:
+            return
+        start_byte_level_bpe_compile_for(model_name_or_path, fields=fields)
+        start_gemma_spm_compile_for(tok_json, fields=fields)
+        return
+    start_byte_level_bpe_compile_for(model_name_or_path)
+    start_gemma_spm_compile_for(tok_json)
+
+
+def _start_early_text_bake_compiles(config: PreprocessingConfig) -> None:
+    if not (
+        env_flag(DATA_PROCESSING_FAST, default=False)
+        and not config.is_vlm
+        and config.mode == "text"
+        and is_vector_pack_sink_enabled()
+    ):
+        return
+    start_parquet_strings_build()
+    if config.pack_sequences:
+        start_vector_pack_sink_compile()
+    _start_encoder_compiles(config.model_name_or_path)
+
+
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     """Load the bake's tokenizer while starting native compiles ahead and freezing imported objects out of GC."""
     global _pending_input_columns
     _pending_input_columns = _text_input_columns(config)
-    if is_cold_collapse_enabled() and config.mode == "text":
-        start_cold_data_bundles(config.model_name_or_path, with_pack=False)
-    else:
-        start_parquet_strings_build()
-        if config.mode == "text":
-            start_byte_level_bpe_compile_for(config.model_name_or_path)
-            start_gemma_spm_compile_for(Path(config.model_name_or_path) / "tokenizer.json")
+    start_parquet_strings_build()
+    if config.mode == "text":
+        _start_encoder_compiles(config.model_name_or_path)
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     with cyclic_gc_paused():
         tokenizer = maybe_load_lazy_tokenizer(config)
@@ -167,13 +183,10 @@ def load_vlm_processor(config: PreprocessingConfig):
     return processor
 
 
-def load_input_dataset(
-    args: PrepareDatasetArguments, *, columns: Sequence[str] | None = None
-) -> DatasetDict:
+def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
     """A DatasetDict with a ``train`` split, its test split cut by ``test_size`` when set."""
     global _pending_input_columns
-    if columns is None:
-        columns, _pending_input_columns = _pending_input_columns, None
+    columns, _pending_input_columns = _pending_input_columns, None
     logger.info(f"Loading dataset from {args.input}")
 
     dataset = load_parquet_in_memory(args.input, columns=columns) or load_dataset_from_source(args.input)
@@ -330,17 +343,12 @@ def bake(
     logger.info(f"Processing dataset into {output_dir}")
     shutil.rmtree(scratch, ignore_errors=True)
     with scratch_dataset_maps(scratch):
-        extra = (
-            {"return_splits": False}
-            if is_cold_collapse_enabled() and preprocess_dataset is _STOCK_PREPROCESS_DATASET
-            else {}
-        )
         metadata = preprocess_dataset(
             dataset=dataset,
             tokenizer_or_processor=tokenizer_or_processor,
             config=config,
             output_dir=output_dir,
-            **extra,
+            _direct_write=True,
         )["metadata"]
 
     logger.info("=" * 60)
@@ -373,20 +381,9 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
 
     if args.allow_cross_document_linear_attention and not config.pack_sequences:
         raise ValueError("--allow_cross_document_linear_attention needs --pack_sequences: only packed rows cross.")
-    if (
-        not args.dry_run
-        and not config.is_vlm
-        and config.mode == "text"
-        and is_cold_collapse_enabled()
-        and (not config.pack_sequences or is_vector_pack_sink_enabled())
-    ):
-        start_cold_data_bundles(config.model_name_or_path, with_pack=config.pack_sequences)
-    if config.pack_sequences and not (
-        is_cold_collapse_enabled()
-        and AutoConfig is _STOCK_AUTO_CONFIG
-        and not config.trust_remote_code
-        and is_local_config_known_packable(config.model_name_or_path)
-    ):
+    if not args.dry_run:
+        _start_early_text_bake_compiles(config)
+    if config.pack_sequences:
         hf_config = AutoConfig.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
         reject_unpackable_family(
             hf_config,
@@ -433,35 +430,8 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_remote_output(output_type, output_key, scratch, args)
         # Started before the tokenizer load starts any thread, so its one fork copies no held lock.
         with bake_pack_pool(resolve_map_num_proc(config.num_proc) if config.pack_sequences else 0):
-            if (
-                is_cold_collapse_enabled()
-                and not config.is_vlm
-                and config.mode == "text"
-                and not args.test_size
-                and load_tokenizer is _STOCK_LOAD_TOKENIZER
-                and load_input_dataset is _STOCK_LOAD_INPUT_DATASET
-            ):
-                input_future: concurrent.futures.Future[DatasetDict] = concurrent.futures.Future()
-                cols = _text_input_columns(config)
-
-                def _load_input_bg() -> None:
-                    try:
-                        input_future.set_result(load_input_dataset(args, columns=cols))
-                    except BaseException as exc:
-                        input_future.set_exception(exc)
-
-                loader = threading.Thread(target=_load_input_bg, name="parquet-input-load", daemon=True)
-                loader.start()
-                try:
-                    tokenizer_or_processor = load_tokenizer(config)
-                finally:
-                    global _pending_input_columns
-                    _pending_input_columns = None
-                    loader.join()
-                dataset = input_future.result()
-            else:
-                tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-                dataset = load_input_dataset(args)
+            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            dataset = load_input_dataset(args)
             require_declared_columns(dataset, config, args.input)
             try:
                 bake(dataset, tokenizer_or_processor, config, staged, scratch)
@@ -474,9 +444,3 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             publish_remote_output(staged, output_type, output_key, args)
 
     logger.info("Done!")
-
-
-_STOCK_AUTO_CONFIG = AutoConfig
-_STOCK_LOAD_TOKENIZER = load_tokenizer
-_STOCK_LOAD_INPUT_DATASET = load_input_dataset
-_STOCK_PREPROCESS_DATASET = preprocess_dataset

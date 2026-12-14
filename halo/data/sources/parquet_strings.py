@@ -11,8 +11,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from halo.env import DP_COLD_COLLAPSE, PARQUET_C_DECODER, env_flag
-from halo.model_loading.native_build import bind_library, find_native_bundle, start_c_library_compile
+from halo.env import DATA_PROCESSING_FAST, PARQUET_C_DECODER, env_flag
+from halo.model_loading.native_build import bind_library, start_c_library_compile
 
 logger = logging.getLogger(__name__)
 _SOURCE = Path(__file__).with_suffix(".c")
@@ -32,9 +32,8 @@ def start_parquet_strings_build() -> concurrent.futures.Future | None:
     """Start compiling ``parquet_strings.c`` in five parallel units when ``HALO_PARQUET_C_DECODER`` is on."""
     if not env_flag(PARQUET_C_DECODER, default=True):
         return None
-    if env_flag(DP_COLD_COLLAPSE, default=True) and (bundled := find_native_bundle("parquet_strings")) is not None:
-        return bundled
-    return start_c_library_compile("parquet_strings", [_SOURCE], ("-pipe",), _UNITS)
+    needs_libgcc = not env_flag(DATA_PROCESSING_FAST, default=False)
+    return start_c_library_compile("parquet_strings", [_SOURCE], ("-pipe",), _UNITS, needs_libgcc=needs_libgcc)
 
 
 class DecodedPastBound(Exception):
@@ -52,13 +51,18 @@ def _load_library() -> ctypes.CDLL | None:
 
 
 def read_parquet_table(
-    path: str, threads: int, max_bytes: int | None = None, columns: Sequence[str] | None = None
+    path: str,
+    threads: int,
+    max_bytes: int | None = None,
+    columns: Sequence[str] | None = None,
+    *,
+    parquet: pq.ParquetFile | None = None,
 ) -> pa.Table:
     """Read ``path`` as ``pq.read_table(..., memory_map=True)``, decoding flat string/binary columns in C."""
     requested = list(columns) if columns is not None else None
     if not env_flag(PARQUET_C_DECODER, default=True) or (library := _load_library()) is None:
         return pq.read_table(path, columns=requested, memory_map=True)
-    parquet = pq.ParquetFile(path, memory_map=True)
+    parquet = parquet if parquet is not None else pq.ParquetFile(path, memory_map=True)
     schema, metadata = parquet.schema_arrow, parquet.metadata
     if requested is not None:
         by_name = {schema.field(i).name: i for i in range(len(schema))}
